@@ -1,0 +1,3712 @@
+mod branches;
+mod merge;
+mod resume;
+pub use resume::{CheckpointBinding, PreparedWorkResume, ReviewedCheckpoint};
+mod workflow;
+#[cfg(test)]
+mod workspace_review_tests;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use openo1_core::ApprovalBroker;
+use openo1_core::ContextManager;
+use openo1_core::ModelClient;
+use openo1_core::ModelRequest;
+use openo1_core::ModelResponse;
+use openo1_core::SessionConfig;
+use openo1_core::SessionHandle;
+use openo1_core::TurnHook;
+use openo1_core::TurnParams;
+use openo1_core::run_turn_with_hooks;
+use openo1_protocol::ApprovalPolicy;
+use openo1_protocol::BudgetMode;
+use openo1_protocol::CapabilityPolicy;
+use openo1_protocol::Event;
+use openo1_protocol::EventMsg;
+use openo1_protocol::Op;
+use openo1_protocol::OrchestrationProfileKind;
+use openo1_protocol::ResponseItem;
+use openo1_protocol::Role;
+use openo1_protocol::SandboxPolicy;
+use openo1_protocol::Submission;
+use openo1_protocol::TokenUsage;
+use openo1_protocol::TruncationPolicy;
+use openo1_protocol::TurnAbortReason;
+use openo1_protocol::UserInputItem;
+use openo1_protocol::WorkerControlAction;
+use openo1_tools::BinaryArtifactWriter;
+use openo1_tools::CapabilityBundleConfig;
+use openo1_tools::CapabilityRegistry;
+use openo1_tools::ConcurrencyDomain;
+use openo1_tools::ExecutionTier as CapabilityExecutionTier;
+use openo1_tools::RawOutputRecorder;
+use openo1_tools::ResourceCoordinator;
+use openo1_tools::ResourceGuard;
+use openo1_tools::ResourcePriority;
+use openo1_tools::SessionApprovals;
+use openo1_tools::ToolCall;
+use openo1_tools::ToolCallRuntime;
+use openo1_tools::ToolContext;
+use openo1_tools::ToolResult;
+use openo1_tools::ToolRouter;
+use openo1_tools::VerificationShellPolicy;
+use openo1_tools::WorkspaceCleanlinessSnapshot;
+use openo1_tools::WorkspaceLockManager;
+use openo1_tools::handlers::ApplyPatchHandler;
+use openo1_tools::sha256_hex;
+use thiserror::Error;
+use tokio::sync::Mutex;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::boost::model_router::ModelRouter;
+use crate::boost::spawn_policy::SpawnPolicyEngine;
+use crate::boost::supervisor::SubagentSupervisor;
+use crate::boost::supervisor::SupervisorEvent;
+use crate::boost::supervisor::WorkerDispatchSpec;
+use crate::boost::triage::ExecutionRouteDecision;
+use crate::boost::triage::IntakeTriage;
+use crate::boost::verifiers::CodeTestVerifier;
+use crate::boost::verifiers::InvestigationCitationVerifier;
+use crate::boost::workspace_lease::LeaseError;
+use crate::boost::workspace_lease::LeaseRequest;
+use crate::boost::workspace_lease::LedgerPatchObserver;
+use crate::boost::workspace_lease::ObservedFileChange;
+use crate::boost::workspace_lease::RollbackConflict;
+use crate::boost::workspace_lease::WorkDiffSummary;
+use crate::boost::workspace_lease::WorkFileChangeLedger;
+use crate::boost::workspace_lease::WorkRollbackOutcome;
+use crate::boost::workspace_lease::WorkRollbackPartial;
+use crate::boost::workspace_lease::WorkspaceLease;
+use crate::boost::workspace_lease::WorkspaceLeaseManager;
+use crate::budget::EffectiveBudget;
+use crate::gates::DecompositionGate;
+use crate::gates::DelegationGate;
+use crate::gates::DelegationPlan;
+use crate::gates::NoRepeatGuard;
+use crate::gates::PostSynthesisVerifierGate;
+use crate::gates::ProgressMetricSnapshot;
+use crate::gates::ReorganizationAction;
+use crate::gates::ReorganizationGate;
+use crate::gates::TerminationGate;
+use crate::math_verifier::MathClaimSpec;
+use crate::math_verifier::MathDomainVerifier;
+use crate::state::FinalCandidate;
+use crate::state::ModuleResult;
+use crate::state::SharedState;
+use crate::state::StatePatch;
+use crate::store::ArtifactStore;
+use crate::store::CheckpointMeta;
+use crate::store::CheckpointStore;
+use crate::store::ContextSnapshot;
+use crate::store::StandardRunCheckpoint;
+use crate::store::StoreError;
+use crate::store::WorkCheckpoint;
+use crate::store::WorkLedgerSnapshot;
+use crate::tree::ReasoningNode;
+use crate::types::BudgetSlice;
+use crate::types::ExecutionReceipt;
+use crate::types::NegativeMemoryEntry;
+use crate::types::OrchestrationPhase;
+use crate::types::OrchestrationProfile;
+use crate::types::PlanNode;
+use crate::types::PlanNodeStatus;
+use crate::types::RouteContext;
+use crate::types::RouteStatus;
+use crate::types::SpawnPolicy;
+use crate::types::ToolAccessScope;
+use crate::types::VerificationMode;
+use crate::types::WorkExecutionTier;
+use crate::types::WorkInjection;
+use crate::types::WorkPacket;
+use crate::types::WorkerArchetype;
+use crate::types::WorkspaceIsolationMode;
+use crate::types::now_epoch_ms;
+
+#[derive(Clone)]
+pub struct HeraclitusEngineConfig {
+    pub workspace_root: PathBuf,
+    pub cwd: PathBuf,
+    /// Directory for checkpoints, artifacts, and ephemeral scratch/worktrees.
+    /// Defaults to a run-scoped temp directory to keep the user's repository clean.
+    pub runtime_dir: Option<PathBuf>,
+    pub approval_policy: ApprovalPolicy,
+    pub sandbox_policy: SandboxPolicy,
+    pub truncation_policy: TruncationPolicy,
+    pub budget: EffectiveBudget,
+    pub workflow: Option<Arc<crate::WorkflowRuntime>>,
+    /// Optional deterministic verification shell commands for `CodeTestVerifier`.
+    /// When empty, `HeraclitusEngine` dispatches an independent LLM `Verifier` worker
+    /// constrained by `VerificationShellPolicy`.
+    pub code_verification_commands: Vec<String>,
+    /// Optional explicit mathematical claims to verify via `MathDomainVerifier`.
+    pub math_claims: Vec<MathClaimSpec>,
+    /// Whether to invoke an LLM Synthesizer worker (true) or assemble verified synthesis
+    /// directly when workers already produced verified reports (false).
+    pub use_llm_synthesizer: bool,
+    /// Optional per-turn step cap overriding profile's default_worker_step_limit.
+    pub max_turns_override: Option<usize>,
+    /// Explicit product-level execution tier (`Auto | Standard | Boost | Pro`), decoupled from
+    /// internal prompt complexity scoring.
+    pub execution_tier: WorkExecutionTier,
+    /// Fine-grained capability permission policy aligned with the 3-tier model (PRD §6.4).
+    pub capability_policy: CapabilityPolicy,
+    /// Optional shared content-addressed artifact store (defaults to `<runtime_dir>/artifacts`).
+    pub artifact_store: Option<Arc<ArtifactStore>>,
+    /// Optional daemon-level shared [`CapabilityRegistry`] (defaults to full 6-package bundle).
+    pub capability_registry: Option<Arc<CapabilityRegistry>>,
+    /// Optional daemon-level shared [`ResourceCoordinator`] (defaults to engine lock manager coordinator).
+    pub resource_coordinator: Option<Arc<ResourceCoordinator>>,
+    /// Optional loopback port of `openo1d` blocked by the SSRF guard on outbound web/browser requests.
+    pub daemon_loopback_port: Option<u16>,
+    /// Optional pluggable binary artifact writer (defaults to the Work's [`ArtifactStore`]).
+    pub binary_artifact_writer: Option<Arc<dyn BinaryArtifactWriter>>,
+}
+
+impl std::fmt::Debug for HeraclitusEngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeraclitusEngineConfig")
+            .field("workspace_root", &self.workspace_root)
+            .field("cwd", &self.cwd)
+            .field("runtime_dir", &self.runtime_dir)
+            .field("approval_policy", &self.approval_policy)
+            .field("sandbox_policy", &self.sandbox_policy)
+            .field("budget", &self.budget)
+            .field("execution_tier", &self.execution_tier)
+            .field("capability_policy", &self.capability_policy)
+            .field("daemon_loopback_port", &self.daemon_loopback_port)
+            .field(
+                "has_capability_registry",
+                &self.capability_registry.is_some(),
+            )
+            .field(
+                "has_resource_coordinator",
+                &self.resource_coordinator.is_some(),
+            )
+            .finish()
+    }
+}
+
+impl HeraclitusEngineConfig {
+    pub fn new(cwd: PathBuf, workspace_root: PathBuf) -> Self {
+        Self {
+            workspace_root,
+            cwd,
+            runtime_dir: None,
+            approval_policy: ApprovalPolicy::default(),
+            sandbox_policy: SandboxPolicy::default(),
+            truncation_policy: TruncationPolicy::default(),
+            budget: EffectiveBudget::default(),
+            workflow: None,
+            code_verification_commands: Vec::new(),
+            math_claims: Vec::new(),
+            use_llm_synthesizer: true,
+            max_turns_override: None,
+            execution_tier: WorkExecutionTier::Auto,
+            capability_policy: CapabilityPolicy::default(),
+            artifact_store: None,
+            capability_registry: None,
+            resource_coordinator: None,
+            daemon_loopback_port: None,
+            binary_artifact_writer: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResumeOptions {
+    /// When `false` (default), resuming fails fast with [`ResumeError::WorkspaceFingerprintDrift`]
+    /// if the workspace changed since the checkpoint.
+    pub allow_workspace_drift: bool,
+    /// Must identify the persisted Diff the user reviewed for a review stop.
+    pub reviewed_checkpoint: Option<ReviewedCheckpoint>,
+    /// Optional user steering/guidance injected immediately on resume.
+    pub inject_guidance: Option<String>,
+}
+
+#[derive(Debug, Error)]
+pub enum ResumeError {
+    #[error("请先核对工作区和当前检查点的文件差异。")]
+    WorkspaceReviewRequired,
+    #[error("checkpoint identity changed since it was recorded or reviewed")]
+    CheckpointChanged,
+    #[error("无法恢复工作流。{reason}")]
+    InvalidWorkflow { reason: String },
+    #[error("checkpoint store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("work '{run_id}' is already completed; nothing to resume")]
+    AlreadyCompleted { run_id: String },
+    #[error(
+        "workspace fingerprint drift detected before resume (checkpoint='{checkpoint_fp}', current='{current_fp}')"
+    )]
+    WorkspaceFingerprintDrift {
+        checkpoint_fp: String,
+        current_fp: String,
+    },
+    #[error("failed capturing workspace fingerprint: {0}")]
+    WorkspaceIo(#[from] std::io::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum WorkControlError {
+    #[error("Work checkpoint changed from {expected} to {actual}")]
+    CheckpointChanged { expected: u64, actual: u64 },
+    #[error("rollback stopped after writing files, review the workspace before continuing")]
+    RollbackPartial {
+        partial: Box<WorkRollbackPartial>,
+        snapshot: Box<WorkLedgerSnapshot>,
+    },
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Lease(#[from] LeaseError),
+    #[error(transparent)]
+    Resume(#[from] ResumeError),
+}
+
+struct StandardHookState {
+    seq: u64,
+    step_offset: usize,
+    current_step: usize,
+    usage: TokenUsage,
+    tool_calls_count: usize,
+    receipts: Vec<ExecutionReceipt>,
+    file_change_ledger: WorkFileChangeLedger,
+    // Even a net-zero pair that leaves no ledger entry invalidates an older scan.
+    receipt_revision: u64,
+    step_baseline_hashes: Option<BTreeMap<String, String>>,
+}
+
+/// Per-step checkpoint, receipt, budget, injection, and file-change-ledger hook for
+/// `Standard` (`FastPathSingleAgent`) single-loop Work.
+pub struct CheckpointTurnHook {
+    run_id: String,
+    prompt: String,
+    profile_kind: OrchestrationProfileKind,
+    workspace_root: PathBuf,
+    history: Arc<Mutex<ContextManager>>,
+    checkpoint_store: Option<CheckpointStore>,
+    artifact_store: Option<Arc<ArtifactStore>>,
+    budget_mode: BudgetMode,
+    capability_policy: CapabilityPolicy,
+    daemon_loopback_port: Option<u16>,
+    binary_artifact_writer: Option<Arc<dyn BinaryArtifactWriter>>,
+    total_tool_call_limit: Option<usize>,
+    initial_tool_calls: usize,
+    started_at: Instant,
+    wall_ms_limit: Option<u64>,
+    inject_rx: Mutex<Option<mpsc::UnboundedReceiver<WorkInjection>>>,
+    state: Arc<StdMutex<StandardHookState>>,
+}
+
+impl CheckpointTurnHook {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        run_id: String,
+        prompt: String,
+        profile_kind: OrchestrationProfileKind,
+        workspace_root: PathBuf,
+        history: Arc<Mutex<ContextManager>>,
+        checkpoint_store: Option<CheckpointStore>,
+        artifact_store: Option<Arc<ArtifactStore>>,
+        budget: &EffectiveBudget,
+        capability_policy: CapabilityPolicy,
+        daemon_loopback_port: Option<u16>,
+        binary_artifact_writer: Option<Arc<dyn BinaryArtifactWriter>>,
+        started_at: Instant,
+        inject_rx: Option<mpsc::UnboundedReceiver<WorkInjection>>,
+        initial_step: usize,
+        initial_seq: u64,
+        initial_usage: TokenUsage,
+        initial_tool_calls: usize,
+        initial_receipts: Vec<ExecutionReceipt>,
+        initial_ledger: WorkFileChangeLedger,
+    ) -> Self {
+        let budget_mode = budget.effective_mode();
+        let (total_tool_call_limit, wall_ms_limit) = match budget_mode {
+            BudgetMode::Unlimited => (None, None),
+            BudgetMode::OutputTokens(_) | BudgetMode::TotalTokens(_) => (
+                Some(budget.total_tool_call_limit),
+                Some(budget.total_wall_ms_limit),
+            ),
+        };
+        Self {
+            run_id,
+            prompt,
+            profile_kind,
+            workspace_root,
+            history,
+            checkpoint_store,
+            artifact_store,
+            budget_mode,
+            capability_policy,
+            daemon_loopback_port,
+            binary_artifact_writer,
+            total_tool_call_limit,
+            initial_tool_calls,
+            started_at,
+            wall_ms_limit,
+            inject_rx: Mutex::new(inject_rx),
+            state: Arc::new(StdMutex::new(StandardHookState {
+                seq: initial_seq,
+                step_offset: initial_step,
+                current_step: initial_step,
+                usage: initial_usage,
+                tool_calls_count: initial_tool_calls,
+                receipts: initial_receipts,
+                file_change_ledger: initial_ledger,
+                receipt_revision: 0,
+                step_baseline_hashes: None,
+            })),
+        }
+    }
+
+    pub async fn persist_checkpoint(
+        &self,
+        step_override: Option<usize>,
+        completed: bool,
+        abort_reason: Option<TurnAbortReason>,
+        final_message: Option<String>,
+    ) -> StandardRunCheckpoint {
+        self.persist_with_meta(step_override, completed, abort_reason, final_message)
+            .await
+            .0
+    }
+
+    async fn persist_with_meta(
+        &self,
+        step_override: Option<usize>,
+        completed: bool,
+        abort_reason: Option<TurnAbortReason>,
+        final_message: Option<String>,
+    ) -> (StandardRunCheckpoint, Option<CheckpointMeta>) {
+        let ctx_snap = {
+            let h = self.history.lock().await;
+            ContextSnapshot::from_manager(&h)
+        };
+        // Reconciliation and checkpointing use exactly the same observation,
+        // including for an empty pre-step workspace and a cancelled tool batch.
+        let root = self.workspace_root.clone();
+        let state = Arc::clone(&self.state);
+        let artifacts = self.artifact_store.clone();
+        let observation = tokio::task::spawn_blocking(move || {
+            Self::capture_and_reconcile(&root, &state, artifacts.as_deref())
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let ckpt = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A writer may have published between the blocking job and this lock.
+            let ws_fp = observation
+                .filter(|(revision, _)| *revision == st.receipt_revision)
+                .map(|(_, fingerprint)| fingerprint)
+                .unwrap_or_else(|| "fp_unavailable".to_owned());
+            st.seq += 1;
+            if let Some(step) = step_override {
+                st.current_step = st.step_offset.saturating_add(step);
+            }
+            let mut ckpt = StandardRunCheckpoint::new(
+                self.run_id.clone(),
+                self.prompt.clone(),
+                self.profile_kind,
+                st.current_step,
+                st.seq,
+                ws_fp,
+                ctx_snap,
+                st.usage,
+                st.tool_calls_count,
+                st.receipts.clone(),
+                st.file_change_ledger.clone(),
+            );
+            ckpt.completed = completed;
+            ckpt.abort_reason = abort_reason;
+            ckpt.final_message = final_message;
+            ckpt
+        };
+
+        let meta = self.checkpoint_store.as_ref().and_then(|store| {
+            store.save_standard(&ckpt).inspect_err(|err| {
+                tracing::warn!(run_id = %self.run_id, seq = ckpt.seq, %err, "checkpoint write failed");
+            }).ok()
+        });
+        (ckpt, meta)
+    }
+
+    pub fn reconcile_workspace_changes(&self) {
+        let _ = Self::capture_and_reconcile(
+            &self.workspace_root,
+            &self.state,
+            self.artifact_store.as_deref(),
+        );
+    }
+
+    fn capture_and_reconcile(
+        root: &Path,
+        state: &StdMutex<StandardHookState>,
+        artifacts: Option<&ArtifactStore>,
+    ) -> Option<(u64, String)> {
+        let (baseline, revision) = {
+            let mut st = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (st.step_baseline_hashes.take(), st.receipt_revision)
+        };
+        let snapshot = WorkspaceCleanlinessSnapshot::capture(root).ok()?;
+        // The lock only covers bounded batches of ledger lookups and
+        // conditional updates. Never replace a receipt published during I/O.
+        if let (Some(before), Some(store)) = (baseline, artifacts) {
+            if let Err(err) = WorkFileChangeLedger::reconcile_snapshot_files(
+                root,
+                &before,
+                &snapshot.files,
+                &BTreeMap::new(),
+                store,
+                |visit| {
+                    let mut st = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if st.receipt_revision != revision {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "workspace receipt arrived during snapshot",
+                        )
+                        .into());
+                    }
+                    visit(&mut st.file_change_ledger);
+                    Ok(())
+                },
+                |_, _| {},
+            ) {
+                tracing::warn!(%err, "incomplete read-only workspace diff");
+            }
+        }
+        Some((revision, snapshot.fingerprint))
+    }
+
+    pub fn file_change_ledger(&self) -> WorkFileChangeLedger {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .file_change_ledger
+            .clone()
+    }
+
+    pub fn cumulative_usage(&self) -> TokenUsage {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .usage
+    }
+
+    pub fn cumulative_tool_calls(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tool_calls_count
+    }
+}
+
+#[async_trait]
+impl TurnHook for CheckpointTurnHook {
+    fn configure_tool_context(&self, ctx: &mut ToolContext) {
+        ctx.work_id = Some(self.run_id.clone());
+        if let Some(artifacts) = &self.artifact_store {
+            let state = Arc::clone(&self.state);
+            ctx.patch_observer = Some(Arc::new(LedgerPatchObserver {
+                workspace_root: std::fs::canonicalize(&self.workspace_root)
+                    .unwrap_or_else(|_| self.workspace_root.clone()),
+                artifacts: Arc::clone(artifacts),
+                publish: move |change: ObservedFileChange| {
+                    let mut st = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.receipt_revision = st.receipt_revision.wrapping_add(1);
+                    st.file_change_ledger.record_change_pairs(
+                        &change.rel_path,
+                        change.before,
+                        change.after,
+                    );
+                },
+            }));
+        }
+        ctx.capability_policy = self.capability_policy.clone();
+        ctx.daemon_loopback_port = self.daemon_loopback_port;
+        if let Some(ref writer) = self.binary_artifact_writer {
+            ctx.binary_artifact_writer = Some(Arc::clone(writer));
+        } else if let Some(ref store) = self.artifact_store {
+            ctx.binary_artifact_writer = Some(Arc::clone(store) as Arc<dyn BinaryArtifactWriter>);
+        }
+    }
+
+    async fn before_model_step(&self, _step: usize, req: &mut ModelRequest) {
+        // 1. Drain any pending mid-run user injections (`/v1/works/:id/inject`).
+        let mut injected_items = Vec::new();
+        {
+            let mut rx_guard = self.inject_rx.lock().await;
+            if let Some(rx) = rx_guard.as_mut() {
+                while let Ok(inj) = rx.try_recv() {
+                    injected_items.push(format_injection_text(&inj));
+                }
+            }
+        }
+        if !injected_items.is_empty() {
+            let mut h = self.history.lock().await;
+            for text in injected_items {
+                let item = ResponseItem::message(Role::Developer, text);
+                req.input.push(item.clone());
+                h.record_item(item);
+            }
+        }
+
+        // 2. Enforce 3-mode BudgetMode remaining output token cap (never sending Some(0)).
+        let usage = self.cumulative_usage();
+        if let Some(remaining) = self.budget_mode.remaining(usage) {
+            if remaining > 0 {
+                let rem_u32 = u32::try_from(remaining).unwrap_or(u32::MAX);
+                req.max_output_tokens =
+                    Some(req.max_output_tokens.unwrap_or(rem_u32).min(rem_u32).max(1));
+            } else {
+                req.max_output_tokens = Some(1);
+            }
+        }
+    }
+
+    async fn on_model_response(&self, _step: usize, resp: &ModelResponse) {
+        // Avoid scanning before a model-only answer. Never speculate about
+        // target paths or infer write ownership from model-supplied arguments.
+        let baseline = if self.artifact_store.is_some()
+            && resp.items.iter().any(|item| {
+                matches!(
+                    item,
+                    ResponseItem::FunctionCall { .. } | ResponseItem::CustomToolCall { .. }
+                )
+            }) {
+            let root = self.workspace_root.clone();
+            tokio::task::spawn_blocking(move || WorkspaceCleanlinessSnapshot::capture(&root))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|s| s.files)
+        } else {
+            None
+        };
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.usage += resp.usage;
+        st.step_baseline_hashes = baseline;
+    }
+
+    async fn on_tool_result(
+        &self,
+        _step: usize,
+        call: &ToolCall,
+        result: &ToolResult,
+    ) -> Option<String> {
+        let receipt_id = format!("rcpt_{}", Uuid::new_v4().simple());
+        let receipt = ExecutionReceipt {
+            receipt_id: receipt_id.clone(),
+            run_id: self.run_id.clone(),
+            worker_id: "standard_agent".to_string(),
+            call_id: call.call_id.clone(),
+            tool_name: call.name.clone(),
+            success: result.success,
+            exit_code: result
+                .metadata
+                .get("exit_code")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok()),
+            command: result
+                .metadata
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .map(String::from),
+            workdir: result
+                .metadata
+                .get("workdir")
+                .and_then(serde_json::Value::as_str)
+                .map(String::from),
+            workspace_fingerprint_after: None,
+            workspace_remained_clean: result
+                .metadata
+                .get("workspace_remained_clean")
+                .and_then(serde_json::Value::as_bool),
+            raw_output_artifact_id: result
+                .metadata
+                .get("raw_artifact_ref")
+                .and_then(serde_json::Value::as_str)
+                .map(String::from),
+            output_sha256: sha256_hex(result.content.as_bytes()),
+            recorded_at_ms: now_epoch_ms(),
+        };
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.tool_calls_count += 1;
+            st.receipts.push(receipt);
+        }
+        Some(format!("[runtime_receipt_id: {receipt_id}]"))
+    }
+
+    fn permits_batch(&self, _turn_usage: TokenUsage, proposed_turn_calls: usize) -> bool {
+        if matches!(self.budget_mode, BudgetMode::Unlimited) {
+            return true;
+        }
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.budget_mode.is_exceeded(st.usage) {
+            return false;
+        }
+        if let Some(max_calls) = self.total_tool_call_limit {
+            let projected_calls = self.initial_tool_calls.saturating_add(proposed_turn_calls);
+            if projected_calls > max_calls {
+                return false;
+            }
+        }
+        if let Some(wall_limit) = self.wall_ms_limit {
+            let elapsed = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if elapsed >= wall_limit {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn should_stop_after_step(&self, step: usize) -> bool {
+        let _ = self
+            .persist_checkpoint(Some(step + 1), false, None, None)
+            .await;
+        false
+    }
+}
+
+fn format_injection_text(inj: &WorkInjection) -> String {
+    if inj.artifact_ids.is_empty() {
+        format!("[User Steering Injection]\n{}", inj.message)
+    } else {
+        format!(
+            "[User Steering Injection]\n{}\n[Attached Artifacts: {}]",
+            inj.message,
+            inj.artifact_ids.join(", ")
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HeraclitusRunOutcome {
+    pub run_id: String,
+    pub completed: bool,
+    /// Independent of checkpoint availability. Only a persisted stop can be resumed.
+    pub workspace_review_required: bool,
+    pub fast_path: bool,
+    pub final_message: Option<String>,
+    pub usage: TokenUsage,
+    pub tool_calls_count: usize,
+    pub abort_reason: Option<TurnAbortReason>,
+    pub checkpoint_dir: PathBuf,
+    /// Present only when the final checkpoint and latest pointer were both installed.
+    pub final_checkpoint: Option<CheckpointMeta>,
+    pub workspace_fingerprint: Option<String>,
+    pub artifact_dir: PathBuf,
+    pub shared_state: Option<SharedState>,
+    pub file_change_ledger: WorkFileChangeLedger,
+}
+
+#[derive(Clone)]
+pub struct HeraclitusEngine {
+    config: HeraclitusEngineConfig,
+    model_router: Arc<ModelRouter>,
+    lock_manager: Arc<WorkspaceLockManager>,
+    coordinator: Arc<ResourceCoordinator>,
+    capabilities: Arc<CapabilityRegistry>,
+    approvals: Arc<SessionApprovals>,
+    approval_broker: Arc<ApprovalBroker>,
+}
+
+impl HeraclitusEngine {
+    pub fn new(
+        config: HeraclitusEngineConfig,
+        model_router: Arc<ModelRouter>,
+        lock_manager: Arc<WorkspaceLockManager>,
+        approvals: Arc<SessionApprovals>,
+        approval_broker: Arc<ApprovalBroker>,
+    ) -> Self {
+        let coordinator = config
+            .resource_coordinator
+            .clone()
+            .or_else(|| {
+                config
+                    .capability_registry
+                    .as_ref()
+                    .map(|c| Arc::clone(c.coordinator()))
+            })
+            .unwrap_or_else(|| Arc::clone(lock_manager.coordinator()));
+        let capabilities = config.capability_registry.clone().unwrap_or_else(|| {
+            Arc::new(CapabilityRegistry::build_default(CapabilityBundleConfig {
+                resource_coordinator: Some(Arc::clone(&coordinator)),
+                ..Default::default()
+            }))
+        });
+        let lock_manager = Arc::new(WorkspaceLockManager::from_coordinator(Arc::clone(
+            &coordinator,
+        )));
+        Self {
+            config,
+            model_router,
+            lock_manager,
+            coordinator,
+            capabilities,
+            approvals,
+            approval_broker,
+        }
+    }
+
+    pub fn with_capabilities(
+        config: HeraclitusEngineConfig,
+        model_router: Arc<ModelRouter>,
+        capabilities: Arc<CapabilityRegistry>,
+        approvals: Arc<SessionApprovals>,
+        approval_broker: Arc<ApprovalBroker>,
+    ) -> Self {
+        let coordinator = Arc::clone(capabilities.coordinator());
+        let lock_manager = Arc::new(WorkspaceLockManager::from_coordinator(Arc::clone(
+            &coordinator,
+        )));
+        Self {
+            config,
+            model_router,
+            lock_manager,
+            coordinator,
+            capabilities,
+            approvals,
+            approval_broker,
+        }
+    }
+
+    pub fn coordinator(&self) -> &Arc<ResourceCoordinator> {
+        &self.coordinator
+    }
+
+    pub fn capabilities(&self) -> &Arc<CapabilityRegistry> {
+        &self.capabilities
+    }
+
+    pub async fn run(
+        &self,
+        run_id: String,
+        prompt: String,
+        profile_kind: OrchestrationProfileKind,
+        event_tx: mpsc::UnboundedSender<Event>,
+        worker_control_rx: mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
+        cancel: CancellationToken,
+    ) -> HeraclitusRunOutcome {
+        self.run_with_inject(
+            run_id,
+            prompt,
+            profile_kind,
+            event_tx,
+            worker_control_rx,
+            None,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_with_inject(
+        &self,
+        run_id: String,
+        prompt: String,
+        profile_kind: OrchestrationProfileKind,
+        event_tx: mpsc::UnboundedSender<Event>,
+        worker_control_rx: mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
+        inject_rx: Option<mpsc::UnboundedReceiver<WorkInjection>>,
+        cancel: CancellationToken,
+    ) -> HeraclitusRunOutcome {
+        let mut profile = OrchestrationProfile::for_kind(profile_kind);
+        if let Some(max_turns) = self.config.max_turns_override {
+            profile.default_worker_step_limit = max_turns.max(1);
+        }
+
+        let (base_runtime_dir, artifact_dir, checkpoint_dir, scratch_dir) =
+            self.runtime_paths(&run_id);
+        let _ = std::fs::create_dir_all(&scratch_dir);
+        let artifact_store = self.resolve_artifact_store(&artifact_dir);
+        let checkpoint_store = CheckpointStore::new(checkpoint_dir.clone()).ok();
+
+        let _ = event_tx.send(Event {
+            id: run_id.clone(),
+            msg: EventMsg::TurnStarted {
+                turn_id: run_id.clone(),
+            },
+        });
+
+        let triage = IntakeTriage::triage_with_tier(&prompt, &profile, self.config.execution_tier);
+
+        // Fast path / Standard single-agent loop (now with full CheckpointTurnHook + ledger + budget!)
+        if self.config.workflow.is_none()
+            && let ExecutionRouteDecision::FastPathSingleAgent { reason } = triage.route_decision
+        {
+            let _ = event_tx.send(Event {
+                id: run_id.clone(),
+                msg: EventMsg::OrchestrationPhaseChanged {
+                    run_id: run_id.clone(),
+                    from_phase: OrchestrationPhase::Intake.as_str().to_string(),
+                    to_phase: OrchestrationPhase::FastPath.as_str().to_string(),
+                    reason,
+                },
+            });
+            return self
+                .run_standard_loop(
+                    run_id.clone(),
+                    prompt.clone(),
+                    vec![UserInputItem::text(prompt)],
+                    profile,
+                    ContextManager::new(),
+                    0,
+                    0,
+                    TokenUsage::default(),
+                    0,
+                    Vec::new(),
+                    WorkFileChangeLedger::new(run_id),
+                    artifact_dir,
+                    checkpoint_dir,
+                    artifact_store,
+                    checkpoint_store,
+                    event_tx,
+                    inject_rx,
+                    cancel,
+                )
+                .await;
+        }
+
+        // Full Heraclitus orchestrated path (Boost / Pro / Workflow).
+        let initial_fp = WorkspaceCleanlinessSnapshot::capture(&self.config.workspace_root)
+            .map(|s| s.fingerprint)
+            .unwrap_or_else(|_| "fp_unavailable".to_string());
+
+        let mut budget_cfg = self.config.budget.clone();
+        budget_cfg.verifier_reserve_bps = profile.verifier_reserve_bps;
+
+        let mut state = SharedState::new(
+            run_id.clone(),
+            triage.goal,
+            profile.clone(),
+            budget_cfg,
+            initial_fp,
+        );
+        state.workflow_checkpoint = self
+            .config
+            .workflow
+            .as_ref()
+            .map(|runtime| Box::new(runtime.checkpoint(&self.config.sandbox_policy)));
+        save_checkpoint(&checkpoint_store, &mut state);
+
+        let _ = base_runtime_dir;
+        self.run_orchestrated_loop(
+            state,
+            false,
+            artifact_dir,
+            checkpoint_dir,
+            scratch_dir,
+            artifact_store,
+            checkpoint_store,
+            event_tx,
+            worker_control_rx,
+            inject_rx,
+            cancel,
+        )
+        .await
+    }
+
+    /// Resumes an interrupted `Standard`, `Boost`, or `Workflow` Work from its latest atomic
+    /// checkpoint after verifying workspace fingerprint drift (unless `options.allow_workspace_drift`).
+    pub async fn resume_from_checkpoint(
+        &self,
+        run_id: String,
+        options: ResumeOptions,
+        event_tx: mpsc::UnboundedSender<Event>,
+        worker_control_rx: mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
+        cancel: CancellationToken,
+    ) -> Result<HeraclitusRunOutcome, ResumeError> {
+        self.resume_from_checkpoint_with_inject(
+            run_id,
+            options,
+            event_tx,
+            worker_control_rx,
+            None,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_from_checkpoint_with_inject(
+        &self,
+        run_id: String,
+        options: ResumeOptions,
+        event_tx: mpsc::UnboundedSender<Event>,
+        worker_control_rx: mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
+        inject_rx: Option<mpsc::UnboundedReceiver<WorkInjection>>,
+        cancel: CancellationToken,
+    ) -> Result<HeraclitusRunOutcome, ResumeError> {
+        self.resume_inner(
+            resume::ResumeSource::Disk { run_id, options },
+            event_tx,
+            worker_control_rx,
+            inject_rx,
+            cancel,
+        )
+        .await
+    }
+
+    /// Loads the latest persisted Work checkpoint (`Standard` or `Orchestrated`) from `runtime_dir`.
+    pub fn load_work_checkpoint(
+        runtime_dir: &Path,
+        run_id: &str,
+    ) -> Result<(u64, WorkCheckpoint), StoreError> {
+        let store = CheckpointStore::new(runtime_dir.join("checkpoints"))?;
+        store.load_latest_work_checkpoint(run_id)
+    }
+
+    /// Computes a structured per-file unified diff for a persisted Work (`/v1/works/:id/diff`).
+    pub fn inspect_work_diff(
+        runtime_dir: &Path,
+        run_id: &str,
+        shared_artifacts: Option<&ArtifactStore>,
+    ) -> Result<WorkDiffSummary, WorkControlError> {
+        Self::inspect_bound_work_diff(
+            runtime_dir,
+            run_id,
+            shared_artifacts,
+            &CheckpointBinding::default(),
+        )
+    }
+
+    pub fn inspect_bound_work_diff(
+        runtime_dir: &Path,
+        run_id: &str,
+        shared_artifacts: Option<&ArtifactStore>,
+        binding: &CheckpointBinding,
+    ) -> Result<WorkDiffSummary, WorkControlError> {
+        let snapshot =
+            CheckpointStore::new(runtime_dir.join("checkpoints"))?.load_work_ledger(run_id)?;
+        binding.check_identity(&snapshot.meta)?;
+        let owned_store;
+        let artifacts = match shared_artifacts {
+            Some(s) => s,
+            None => {
+                owned_store = ArtifactStore::new(runtime_dir.join("artifacts"))?;
+                &owned_store
+            }
+        };
+        let mut summary = snapshot.ledger.compute_structured_diff(artifacts)?;
+        if summary.work_id.is_empty() {
+            summary.work_id = run_id.to_owned();
+        }
+        summary.checkpoint_seq = Some(snapshot.meta.seq);
+        summary.checkpoint_sha256 = Some(snapshot.meta.payload_sha256);
+        summary.workspace_review_required = snapshot.workspace_review_required;
+        Ok(summary)
+    }
+
+    /// Performs a Work-scoped CAS conflict-checked rollback for `/v1/works/:id/rollback`.
+    pub fn rollback_work(
+        workspace_root: &Path,
+        runtime_dir: &Path,
+        run_id: &str,
+        shared_artifacts: Option<&ArtifactStore>,
+        target_paths: Option<&[String]>,
+        force: bool,
+    ) -> Result<WorkRollbackOutcome, WorkControlError> {
+        Self::rollback_work_at_checkpoint(
+            workspace_root,
+            runtime_dir,
+            run_id,
+            shared_artifacts,
+            target_paths,
+            force,
+            None,
+            None,
+        )
+    }
+
+    /// Use the same verified payload for the revision check and the actual rollback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rollback_work_at_checkpoint(
+        workspace_root: &Path,
+        runtime_dir: &Path,
+        run_id: &str,
+        shared_artifacts: Option<&ArtifactStore>,
+        target_paths: Option<&[String]>,
+        force: bool,
+        expected_checkpoint_seq: Option<u64>,
+        expected_conflicts: Option<&[RollbackConflict]>,
+    ) -> Result<WorkRollbackOutcome, WorkControlError> {
+        Self::rollback_with_ledger(
+            workspace_root,
+            runtime_dir,
+            run_id,
+            shared_artifacts,
+            target_paths,
+            force,
+            expected_checkpoint_seq,
+            expected_conflicts,
+        )
+        .map(|(outcome, _)| outcome)
+    }
+
+    /// Return the exact ledger used on disk so the caller can update SQLite
+    /// even when an interrupted Work never reached its final state transition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rollback_with_ledger(
+        workspace_root: &Path,
+        runtime_dir: &Path,
+        run_id: &str,
+        shared_artifacts: Option<&ArtifactStore>,
+        target_paths: Option<&[String]>,
+        force: bool,
+        expected_checkpoint_seq: Option<u64>,
+        expected_conflicts: Option<&[RollbackConflict]>,
+    ) -> Result<(WorkRollbackOutcome, WorkLedgerSnapshot), WorkControlError> {
+        Self::rollback_bound_with_ledger(
+            workspace_root,
+            runtime_dir,
+            run_id,
+            shared_artifacts,
+            target_paths,
+            force,
+            expected_checkpoint_seq,
+            expected_conflicts,
+            &CheckpointBinding::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rollback_bound_with_ledger(
+        workspace_root: &Path,
+        runtime_dir: &Path,
+        run_id: &str,
+        shared_artifacts: Option<&ArtifactStore>,
+        target_paths: Option<&[String]>,
+        force: bool,
+        expected_checkpoint_seq: Option<u64>,
+        expected_conflicts: Option<&[RollbackConflict]>,
+        binding: &CheckpointBinding,
+        reviewed_checkpoint: Option<&ReviewedCheckpoint>,
+    ) -> Result<(WorkRollbackOutcome, WorkLedgerSnapshot), WorkControlError> {
+        if force && expected_checkpoint_seq.is_none() {
+            return Err(LeaseError::InvalidRollbackRequest(
+                "force requires a reviewed checkpoint sequence".into(),
+            )
+            .into());
+        }
+        let snapshot =
+            CheckpointStore::new(runtime_dir.join("checkpoints"))?.load_work_ledger(run_id)?;
+        binding.check_identity(&snapshot.meta)?;
+        ReviewedCheckpoint::check(
+            reviewed_checkpoint,
+            &snapshot.meta,
+            snapshot.workspace_review_required,
+        )?;
+        if snapshot.workspace_review_required
+            && (expected_checkpoint_seq.is_none() || target_paths.is_none_or(<[String]>::is_empty))
+        {
+            return Err(ResumeError::WorkspaceReviewRequired.into());
+        }
+        let actual = snapshot.meta.seq;
+        if let Some(expected) = expected_checkpoint_seq
+            && expected != actual
+        {
+            return Err(WorkControlError::CheckpointChanged { expected, actual });
+        }
+        if snapshot.ledger.work_id != run_id {
+            return Err(StoreError::WrongWork(run_id.to_owned()).into());
+        }
+        let owned_store;
+        let artifacts = match shared_artifacts {
+            Some(s) => s,
+            None => {
+                owned_store = ArtifactStore::new(runtime_dir.join("artifacts"))?;
+                &owned_store
+            }
+        };
+        match snapshot.ledger.rollback_reviewed(
+            workspace_root,
+            artifacts,
+            target_paths,
+            force,
+            expected_conflicts,
+        ) {
+            Ok(outcome) => Ok((outcome, snapshot)),
+            Err(LeaseError::RollbackPartial(partial)) => Err(WorkControlError::RollbackPartial {
+                partial,
+                snapshot: Box::new(snapshot),
+            }),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Instance convenience hook serving `/v1/works/:id/diff`.
+    pub fn inspect_diff(&self, run_id: &str) -> Result<WorkDiffSummary, WorkControlError> {
+        let (base_dir, _, _, _) = self.runtime_paths(run_id);
+        Self::inspect_work_diff(&base_dir, run_id, self.config.artifact_store.as_deref())
+    }
+
+    /// Instance convenience hook serving `/v1/works/:id/rollback`.
+    pub fn rollback(
+        &self,
+        run_id: &str,
+        target_paths: Option<&[String]>,
+        force: bool,
+    ) -> Result<WorkRollbackOutcome, WorkControlError> {
+        let (base_dir, _, _, _) = self.runtime_paths(run_id);
+        Self::rollback_work(
+            &self.config.workspace_root,
+            &base_dir,
+            run_id,
+            self.config.artifact_store.as_deref(),
+            target_paths,
+            force,
+        )
+    }
+
+    fn runtime_paths(&self, run_id: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let base_runtime_dir = self
+            .config
+            .runtime_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("openo1-heraclitus").join(run_id));
+        let artifact_dir = base_runtime_dir.join("artifacts");
+        let checkpoint_dir = base_runtime_dir.join("checkpoints");
+        let scratch_dir = base_runtime_dir.join("scratch");
+        (base_runtime_dir, artifact_dir, checkpoint_dir, scratch_dir)
+    }
+
+    fn resolve_artifact_store(&self, artifact_dir: &Path) -> Option<Arc<ArtifactStore>> {
+        if let Some(ref shared) = self.config.artifact_store {
+            return Some(Arc::clone(shared));
+        }
+        ArtifactStore::new(artifact_dir.to_path_buf())
+            .ok()
+            .map(Arc::new)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_standard_loop(
+        &self,
+        run_id: String,
+        prompt: String,
+        items: Vec<UserInputItem>,
+        profile: OrchestrationProfile,
+        initial_history: ContextManager,
+        initial_step: usize,
+        initial_seq: u64,
+        initial_usage: TokenUsage,
+        initial_tool_calls: usize,
+        initial_receipts: Vec<ExecutionReceipt>,
+        initial_ledger: WorkFileChangeLedger,
+        artifact_dir: PathBuf,
+        checkpoint_dir: PathBuf,
+        artifact_store: Option<Arc<ArtifactStore>>,
+        checkpoint_store: Option<CheckpointStore>,
+        event_tx: mpsc::UnboundedSender<Event>,
+        inject_rx: Option<mpsc::UnboundedReceiver<WorkInjection>>,
+        cancel: CancellationToken,
+    ) -> HeraclitusRunOutcome {
+        let started_at = Instant::now();
+        let emit = |msg: EventMsg| {
+            let _ = event_tx.send(Event {
+                id: run_id.clone(),
+                msg,
+            });
+        };
+
+        let resolved = self
+            .model_router
+            .resolve(WorkerArchetype::Implementer, OrchestrationPhase::FastPath);
+        let apply_patch_mode = resolved.client.preferred_apply_patch_mode();
+        let mut effective_cap_policy = self.config.capability_policy.clone();
+        if matches!(self.config.sandbox_policy, SandboxPolicy::ReadOnly) {
+            effective_cap_policy.allow_workspace_write = false;
+            effective_cap_policy.allow_web_write = false;
+            effective_cap_policy.allow_browser_interact = false;
+            effective_cap_policy.allow_computer_use = false;
+        }
+        let mut registry = self.capabilities.build_tool_registry(
+            &effective_cap_policy,
+            CapabilityExecutionTier::WorkStandard,
+            None,
+        );
+        if registry.get("apply_patch").is_some() {
+            registry.register(Arc::new(ApplyPatchHandler::new(apply_patch_mode)));
+        }
+        let runtime = ToolCallRuntime::with_coordinator(
+            Arc::new(ToolRouter::new(registry)),
+            Arc::clone(&self.coordinator),
+        );
+        let raw_recorder: Option<Arc<dyn RawOutputRecorder>> = artifact_store
+            .as_ref()
+            .map(|a| Arc::clone(a) as Arc<dyn RawOutputRecorder>);
+
+        let mut instructions = openo1_core::DEFAULT_INSTRUCTIONS.to_string();
+        let cap_appendix = self.capabilities.render_prompt_appendix(
+            &effective_cap_policy,
+            CapabilityExecutionTier::WorkStandard,
+            None,
+        );
+        if !cap_appendix.is_empty() {
+            instructions.push_str("\n\n");
+            instructions.push_str(&cap_appendix);
+        }
+
+        let history = Arc::new(Mutex::new(initial_history));
+        let ckpt_hook = Arc::new(CheckpointTurnHook::new(
+            run_id.clone(),
+            prompt,
+            profile.kind,
+            self.config.workspace_root.clone(),
+            Arc::clone(&history),
+            checkpoint_store,
+            artifact_store,
+            &self.config.budget,
+            effective_cap_policy,
+            self.config.daemon_loopback_port,
+            self.config.binary_artifact_writer.clone(),
+            started_at,
+            inject_rx,
+            initial_step,
+            initial_seq,
+            initial_usage,
+            initial_tool_calls,
+            initial_receipts,
+            initial_ledger,
+        ));
+
+        // Persist initial step-0 checkpoint before the first model call so crash recovery
+        // always finds a valid checkpoint even on step 0!
+        if initial_seq == 0 {
+            let _ = ckpt_hook.persist_checkpoint(None, false, None, None).await;
+        }
+
+        if self
+            .config
+            .budget
+            .effective_mode()
+            .is_exceeded(initial_usage)
+        {
+            self.capabilities.dispose_scope(&run_id).await;
+            let (final_ckpt, final_checkpoint) = ckpt_hook
+                .persist_with_meta(None, false, Some(TurnAbortReason::BudgetExhausted), None)
+                .await;
+            emit(EventMsg::TurnAborted {
+                turn_id: run_id.clone(),
+                reason: TurnAbortReason::BudgetExhausted,
+            });
+            return HeraclitusRunOutcome {
+                run_id,
+                completed: false,
+                workspace_review_required: false,
+                fast_path: true,
+                final_message: None,
+                usage: initial_usage,
+                tool_calls_count: initial_tool_calls,
+                abort_reason: Some(TurnAbortReason::BudgetExhausted),
+                checkpoint_dir,
+                artifact_dir,
+                shared_state: None,
+                final_checkpoint,
+                workspace_fingerprint: Some(final_ckpt.workspace_fingerprint),
+                file_change_ledger: final_ckpt.file_change_ledger,
+            };
+        }
+
+        self.approval_broker.set_scope_context(
+            run_id.clone(),
+            self.approval_broker.work_scope_context(&run_id),
+        );
+
+        let outcome = run_turn_with_hooks(
+            TurnParams {
+                submission_id: run_id.clone(),
+                items,
+                cwd: self.config.cwd.clone(),
+                workspace_root: self.config.workspace_root.clone(),
+                role_tag: "fast_path".to_string(),
+                scope_id: run_id.clone(),
+                model: resolved.model,
+                instructions,
+                approval_policy: self.config.approval_policy,
+                sandbox_policy: self.config.sandbox_policy.clone(),
+                truncation_policy: self.config.truncation_policy,
+                max_turns: profile.default_worker_step_limit,
+                max_history_tokens: 100_000,
+                max_output_tokens: resolved.max_output_tokens,
+                reasoning_effort: resolved.reasoning_effort,
+                temperature: resolved.temperature,
+                model_client: resolved.client,
+                runtime,
+                history,
+                approvals: Arc::clone(&self.approvals),
+                approval_broker: Arc::clone(&self.approval_broker),
+                plan_state: Arc::new(Mutex::new(None)),
+                access_policy: None,
+                verification_shell_policy: None,
+                raw_output_recorder: raw_recorder,
+                event_tx: event_tx.clone(),
+                cancel,
+                emit_turn_lifecycle: false,
+                emit_agent_messages: true,
+            },
+            vec![Arc::clone(&ckpt_hook) as Arc<dyn TurnHook>],
+        )
+        .await;
+
+        self.approval_broker.clear_scope_context(&run_id);
+        self.capabilities.dispose_scope(&run_id).await;
+        let (final_ckpt, final_checkpoint) = ckpt_hook
+            .persist_with_meta(
+                None,
+                outcome.completed,
+                outcome.abort_reason,
+                outcome.last_agent_message.clone(),
+            )
+            .await;
+
+        let total_usage = ckpt_hook.cumulative_usage();
+        let total_tool_calls = ckpt_hook.cumulative_tool_calls();
+
+        if outcome.completed {
+            emit(EventMsg::TurnComplete {
+                turn_id: run_id.clone(),
+                last_agent_message: outcome.last_agent_message.clone(),
+                usage: total_usage,
+                tool_calls_count: total_tool_calls,
+            });
+        } else {
+            emit(EventMsg::TurnAborted {
+                turn_id: run_id.clone(),
+                reason: outcome.abort_reason.unwrap_or(TurnAbortReason::Error),
+            });
+        }
+
+        HeraclitusRunOutcome {
+            run_id,
+            completed: outcome.completed,
+            workspace_review_required: false,
+            fast_path: true,
+            final_message: outcome.last_agent_message,
+            usage: total_usage,
+            tool_calls_count: total_tool_calls,
+            abort_reason: outcome.abort_reason,
+            checkpoint_dir,
+            artifact_dir,
+            shared_state: None,
+            final_checkpoint,
+            workspace_fingerprint: Some(final_ckpt.workspace_fingerprint),
+            file_change_ledger: final_ckpt.file_change_ledger,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_orchestrated_loop(
+        &self,
+        mut state: SharedState,
+        skip_decomposition: bool,
+        artifact_dir: PathBuf,
+        checkpoint_dir: PathBuf,
+        scratch_dir: PathBuf,
+        artifact_store: Option<Arc<ArtifactStore>>,
+        checkpoint_store: Option<CheckpointStore>,
+        event_tx: mpsc::UnboundedSender<Event>,
+        mut worker_control_rx: mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
+        mut inject_rx: Option<mpsc::UnboundedReceiver<WorkInjection>>,
+        cancel: CancellationToken,
+    ) -> HeraclitusRunOutcome {
+        let ordinary_pro = crate::gates::uses_pro_branches(&state);
+        let enforce_budget = ordinary_pro || self.config.workflow.is_some();
+        let initial_exhaustions = state.budget.exhaustion_events.len();
+        // Resume counts all previous active time, excluding downtime. Both
+        // commit_worker_budget and the supervisor share this origin.
+        let now = Instant::now();
+        let started_at = if ordinary_pro {
+            now.checked_sub(std::time::Duration::from_millis(
+                state.budget.elapsed_wall_ms,
+            ))
+            .unwrap_or(now)
+        } else {
+            now
+        };
+        let run_id = state.run_id.clone();
+        let profile = state.profile.clone();
+        let emit = |msg: EventMsg| {
+            let _ = event_tx.send(Event {
+                id: run_id.clone(),
+                msg,
+            });
+        };
+
+        let lease_manager = WorkspaceLeaseManager::with_coordinator(
+            self.config.workspace_root.clone(),
+            scratch_dir.clone(),
+            Arc::clone(&self.coordinator),
+        );
+        let mut supervisor = SubagentSupervisor::with_capabilities(
+            run_id.clone(),
+            Arc::clone(&self.model_router),
+            Arc::clone(&self.capabilities),
+            Arc::clone(&self.approvals),
+            Arc::clone(&self.approval_broker),
+            event_tx.clone(),
+            cancel.clone(),
+        );
+
+        let raw_recorder: Option<Arc<dyn RawOutputRecorder>> = artifact_store
+            .as_ref()
+            .map(|a| Arc::clone(a) as Arc<dyn RawOutputRecorder>);
+
+        if enforce_budget && !matches!(state.budget.effective_mode(), BudgetMode::Unlimited) {
+            supervisor.set_workflow_clock(started_at, state.budget.budget.total_wall_ms_limit);
+        }
+        let mut total_usage = state.accumulated_usage;
+        let mut total_tool_calls = state.accumulated_tool_calls;
+
+        // ===== Phase 1: Decomposition =====
+        let mut decomp_passed = skip_decomposition;
+        let mut planning_issue = String::new();
+        if !decomp_passed {
+            transition_phase(
+                &mut state,
+                OrchestrationPhase::Decomposition,
+                "Entering DecompositionGate to structure ProblemMap",
+                &emit,
+            );
+        }
+
+        for attempt in 0..2 {
+            if decomp_passed || cancel.is_cancelled() {
+                break;
+            }
+            let planner_packet = WorkPacket {
+                packet_id: format!("pkt_plan_{attempt}"),
+                run_id: run_id.clone(),
+                route_id: state.active_route_id.clone(),
+                node_id: "node_plan".to_string(),
+                archetype: WorkerArchetype::Planner,
+                objective: if attempt == 0 {
+                    format!(
+                        "Analyze the user goal and call `submit_problem_map`: {}",
+                        state.goal.raw_prompt
+                    )
+                } else {
+                    format!(
+                        "Your previous response did not pass DecompositionGate ({planning_issue}). Call `submit_problem_map` again with corrected objectives, unknowns, hypotheses, evidence_needs, verification_needs, and independent_branches (or single_branch_justification)."
+                    )
+                },
+                constraints: vec![
+                    "Read-only Tier 0 planning phase; do not edit files.".to_string(),
+                ],
+                tool_scope: ToolAccessScope::tier0_read_only(),
+                budget_slice: BudgetSlice {
+                    max_tokens: 16_000,
+                    max_tool_calls: 8,
+                    max_steps: 4,
+                },
+                spawn_policy: SpawnPolicy::SpawnFreshWorker {
+                    archetype: WorkerArchetype::Planner,
+                },
+                context_brief: match &self.config.workflow {
+                    Some(runtime) => format!(
+                        "Planning attempt {}\n{}",
+                        attempt + 1,
+                        runtime.planning_brief()
+                    ),
+                    None if ordinary_pro => format!(
+                        "Planning attempt {}. Each independent_branches item needs a unique, nonblank branch_id, title, objective, archetype (investigator, implementer or math_prover), target_paths and depends_on. Use only declared branch IDs in depends_on. No cycles. The runtime verifies and synthesizes separately.",
+                        attempt + 1
+                    ),
+                    None => format!("Planning attempt {}", attempt + 1),
+                },
+                required_receipts: false,
+            };
+
+            let plan_res_id = format!("res_plan_{attempt}");
+            let plan_req_tok = planner_packet
+                .budget_slice
+                .max_tokens
+                .min(state.budget.available_tokens_for(WorkerArchetype::Planner));
+            let plan_req_calls = planner_packet.budget_slice.max_tool_calls.min(
+                state
+                    .budget
+                    .available_tool_calls_for(WorkerArchetype::Planner),
+            );
+            let plan_reserved = plan_req_tok > 0
+                && plan_req_calls > 0
+                && state
+                    .budget
+                    .reserve(
+                        plan_res_id.clone(),
+                        WorkerArchetype::Planner,
+                        plan_req_tok,
+                        plan_req_calls,
+                    )
+                    .is_ok();
+
+            if (!matches!(state.budget.effective_mode(), BudgetMode::Unlimited) && !plan_reserved)
+                || (enforce_budget && state.budget.is_wall_time_exhausted())
+            {
+                if plan_reserved {
+                    let _ = state.budget.release(&plan_res_id);
+                }
+                state
+                    .budget
+                    .exhaustion_events
+                    .push("planner budget exhausted".into());
+                return abort_run(
+                    &mut state,
+                    &mut supervisor,
+                    &self.capabilities,
+                    &lease_manager,
+                    &checkpoint_store,
+                    TurnAbortReason::BudgetExhausted,
+                    total_usage,
+                    total_tool_calls,
+                    checkpoint_dir,
+                    artifact_dir,
+                    &emit,
+                )
+                .await;
+            }
+            let mut planner_packet = planner_packet;
+            planner_packet.budget_slice.max_tokens = plan_req_tok;
+            planner_packet.budget_slice.max_tool_calls = plan_req_calls;
+            let wid = supervisor.dispatch_one(WorkerDispatchSpec {
+                worker_id: None,
+                packet: planner_packet,
+                effective_workdir: self.config.workspace_root.clone(),
+                workspace_root: self.config.workspace_root.clone(),
+                phase: OrchestrationPhase::Decomposition,
+                goal: state.goal.clone(),
+                negative_memory: state.negative_memory.clone(),
+                approval_policy: self.config.approval_policy,
+                sandbox_policy: SandboxPolicy::ReadOnly,
+                capability_policy: CapabilityPolicy::for_read_only(),
+                truncation_policy: self.config.truncation_policy,
+                verification_shell_policy: None,
+                raw_output_recorder: raw_recorder.clone(),
+                binary_artifact_writer: self.config.binary_artifact_writer.clone(),
+                daemon_loopback_port: self.config.daemon_loopback_port,
+                initial_history: None,
+                artifact_store: None,
+                track_file_changes: false,
+                budget_mode: state.budget.effective_mode(),
+            });
+
+            drain_supervisor_until_idle(
+                &mut supervisor,
+                &mut state,
+                &self.config.workspace_root,
+                &mut worker_control_rx,
+                &mut inject_rx,
+                &mut total_usage,
+                &mut total_tool_calls,
+                &emit,
+                None,
+            )
+            .await;
+            if plan_reserved {
+                commit_worker_budget(&supervisor, &wid, &plan_res_id, &mut state, started_at);
+            }
+            supervisor.reclaim_resources(&wid).await;
+
+            if (self.config.workflow.is_some() && !state.budget.exhaustion_events.is_empty())
+                || (ordinary_pro && state.budget.exhaustion_events.len() > initial_exhaustions)
+            {
+                return abort_run(
+                    &mut state,
+                    &mut supervisor,
+                    &self.capabilities,
+                    &lease_manager,
+                    &checkpoint_store,
+                    TurnAbortReason::BudgetExhausted,
+                    total_usage,
+                    total_tool_calls,
+                    checkpoint_dir,
+                    artifact_dir,
+                    &emit,
+                )
+                .await;
+            }
+            let gate = DecompositionGate::evaluate(&state);
+            emit(EventMsg::GateEvaluated {
+                run_id: run_id.clone(),
+                gate_name: gate.gate_name.clone(),
+                passed: gate.passed,
+                score_bps: gate.score_bps,
+                reason: gate.reason.clone(),
+            });
+            if gate.passed {
+                decomp_passed = true;
+                break;
+            }
+            planning_issue = gate.reason;
+        }
+
+        if cancel.is_cancelled() {
+            return abort_run(
+                &mut state,
+                &mut supervisor,
+                &self.capabilities,
+                &lease_manager,
+                &checkpoint_store,
+                TurnAbortReason::Interrupted,
+                total_usage,
+                total_tool_calls,
+                checkpoint_dir,
+                artifact_dir,
+                &emit,
+            )
+            .await;
+        }
+
+        if !decomp_passed {
+            return abort_run(
+                &mut state,
+                &mut supervisor,
+                &self.capabilities,
+                &lease_manager,
+                &checkpoint_store,
+                TurnAbortReason::VerificationFailed,
+                total_usage,
+                total_tool_calls,
+                checkpoint_dir,
+                artifact_dir,
+                &emit,
+            )
+            .await;
+        }
+        if !skip_decomposition {
+            state.accumulated_usage = total_usage;
+            state.accumulated_tool_calls = total_tool_calls;
+            save_checkpoint(&checkpoint_store, &mut state);
+        }
+
+        // ===== Phase 2: Execution / Verification / Reorganization Loop =====
+        let mut budget_terminated = ordinary_pro && state.budget.is_wall_time_exhausted();
+        let max_rounds = profile.max_reorg_rounds.saturating_add(1);
+        let start_round = state.current_round;
+        let resume_synthesis = skip_decomposition && branches::can_resume_synthesis(&state);
+        let mut verified_round = !ordinary_pro || resume_synthesis;
+
+        for round in start_round..max_rounds {
+            if cancel.is_cancelled() || resume_synthesis || budget_terminated {
+                break;
+            }
+            state.current_round = round;
+
+            if let Some(runtime) = self.config.workflow.as_deref() {
+                // A restart during synthesis must not replay the completed
+                // workflow or consume another independent verification budget.
+                if state
+                    .workflow_checkpoint
+                    .as_ref()
+                    .and_then(|saved| saved.current_root.as_ref())
+                    .and_then(|id| state.workflow_invocations.get(id))
+                    .is_some_and(|root| root.status == crate::WorkflowStatus::Completed)
+                    && TerminationGate::evaluate_readiness(&state).passed
+                {
+                    break;
+                }
+                let guidance_snapshot = state.round_guidance.clone();
+                let mut turn = workflow::WorkflowTurn {
+                    runtime,
+                    config: &self.config,
+                    state: &mut state,
+                    supervisor: &mut supervisor,
+                    controls: &mut worker_control_rx,
+                    leases: &lease_manager,
+                    artifacts: artifact_store.as_deref(),
+                    artifact_arc: artifact_store.clone(),
+                    recorder: raw_recorder.clone(),
+                    scratch: &scratch_dir,
+                    usage: &mut total_usage,
+                    calls: &mut total_tool_calls,
+                    started: started_at,
+                    emit: &emit,
+                    cancel: &cancel,
+                    checkpoints: &checkpoint_store,
+                    workspace_review_required: false,
+                };
+                if let Err(stop) = turn.execute(guidance_snapshot.as_deref()).await {
+                    return abort_run(
+                        &mut state,
+                        &mut supervisor,
+                        &self.capabilities,
+                        &lease_manager,
+                        &checkpoint_store,
+                        stop,
+                        total_usage,
+                        total_tool_calls,
+                        checkpoint_dir,
+                        artifact_dir,
+                        &emit,
+                    )
+                    .await;
+                }
+            } else {
+                // Delegation Gate
+                if ordinary_pro {
+                    branches::begin_pro_round(&mut state);
+                }
+                transition_phase(
+                    &mut state,
+                    OrchestrationPhase::Delegation,
+                    &format!("Round {}: evaluating DelegationGate", round + 1),
+                    &emit,
+                );
+                let (del_gate, del_plan) = DelegationGate::evaluate(&state);
+                emit(EventMsg::GateEvaluated {
+                    run_id: run_id.clone(),
+                    gate_name: del_gate.gate_name.clone(),
+                    passed: del_gate.passed,
+                    score_bps: del_gate.score_bps,
+                    reason: del_gate.reason.clone(),
+                });
+
+                transition_phase(
+                    &mut state,
+                    OrchestrationPhase::Execution,
+                    "Executing ready branches before independent verification",
+                    &emit,
+                );
+                let mut execution = merge::ExecutionRound {
+                    config: &self.config,
+                    state: &mut state,
+                    supervisor: &mut supervisor,
+                    controls: &mut worker_control_rx,
+                    inject_rx: &mut inject_rx,
+                    leases: &lease_manager,
+                    artifacts: artifact_store.as_ref(),
+                    recorder: raw_recorder.as_ref(),
+                    usage: &mut total_usage,
+                    calls: &mut total_tool_calls,
+                    started: started_at,
+                    emit: &emit,
+                    cancel: &cancel,
+                };
+                if let Err(stop) = execution
+                    .execute_batches(&del_plan, &self.capabilities, &checkpoint_store)
+                    .await
+                {
+                    return abort_run(
+                        &mut state,
+                        &mut supervisor,
+                        &self.capabilities,
+                        &lease_manager,
+                        &checkpoint_store,
+                        stop,
+                        total_usage,
+                        total_tool_calls,
+                        checkpoint_dir,
+                        artifact_dir,
+                        &emit,
+                    )
+                    .await;
+                }
+            }
+            if cancel.is_cancelled() {
+                break;
+            }
+            // ===== Independent Verification Phase =====
+            transition_phase(
+                &mut state,
+                OrchestrationPhase::Verification,
+                "Running independent verification on active route",
+                &emit,
+            );
+            self.run_independent_verification(
+                &mut state,
+                &mut supervisor,
+                &mut worker_control_rx,
+                &scratch_dir,
+                artifact_store.as_deref(),
+                raw_recorder.clone(),
+                &mut total_usage,
+                &mut total_tool_calls,
+                started_at,
+                &emit,
+                cancel.clone(),
+            )
+            .await;
+
+            if enforce_budget && cancel.is_cancelled() {
+                break;
+            }
+            if (self.config.workflow.is_some() && !state.budget.exhaustion_events.is_empty())
+                || (ordinary_pro
+                    && (state.budget.exhaustion_events.len() > initial_exhaustions
+                        || state.budget.is_wall_time_exhausted()))
+            {
+                budget_terminated = true;
+                break;
+            }
+
+            if let Some(verdict) = state.latest_valid_verdict_for(&state.active_route_id) {
+                emit(EventMsg::VerificationRecorded {
+                    run_id: run_id.clone(),
+                    route_id: verdict.route_id.clone(),
+                    verifier_id: verdict.verifier_id.clone(),
+                    passed: verdict.passed,
+                    score_bps: verdict.score_bps,
+                    workspace_remained_clean: verdict.workspace_remained_clean,
+                    summary: verdict.summary.clone(),
+                });
+            }
+
+            // ===== Reorganization Gate =====
+            transition_phase(
+                &mut state,
+                OrchestrationPhase::Reorganization,
+                "Evaluating ReorganizationGate",
+                &emit,
+            );
+            let snap = ProgressMetricSnapshot::capture(round, &state);
+            state.stagnation_detector.record(snap);
+            let active_hyp = state
+                .active_route()
+                .map(|r| r.hypothesis.clone())
+                .unwrap_or_default();
+            let active_fp = state
+                .active_route()
+                .map(|r| r.latest_workspace_fingerprint.clone())
+                .unwrap_or_default();
+            let round_sig = NoRepeatGuard::signature_for(&active_hyp, &active_fp);
+
+            let mut no_repeat = std::mem::take(&mut state.no_repeat_guard);
+            let (reorg_gate, reorg_action) = ReorganizationGate::evaluate(
+                &state,
+                Some(&round_sig),
+                &mut no_repeat,
+                &state.stagnation_detector,
+            );
+            state.no_repeat_guard = no_repeat;
+            emit(EventMsg::GateEvaluated {
+                run_id: run_id.clone(),
+                gate_name: reorg_gate.gate_name.clone(),
+                passed: reorg_gate.passed,
+                score_bps: reorg_gate.score_bps,
+                reason: reorg_gate.reason.clone(),
+            });
+            state.reorg_rounds += 1;
+            state.current_round = round + 1;
+            if ordinary_pro && matches!(&reorg_action, ReorganizationAction::ProceedToSynthesis) {
+                // The checkpoint now describes the verified round. Only new
+                // guidance received on resume should force another round.
+                state.round_guidance = None;
+            }
+            state.accumulated_usage = total_usage;
+            state.accumulated_tool_calls = total_tool_calls;
+            if (state.workflow_checkpoint.is_none() && !ordinary_pro)
+                || matches!(
+                    &reorg_action,
+                    ReorganizationAction::ProceedToSynthesis
+                        | ReorganizationAction::TerminateForBudget { .. }
+                )
+            {
+                save_checkpoint(&checkpoint_store, &mut state);
+            }
+
+            match reorg_action {
+                ReorganizationAction::ProceedToSynthesis => {
+                    verified_round = true;
+                    break;
+                }
+                ReorganizationAction::Continue { guidance } => {
+                    state.round_guidance = guidance;
+                }
+                ReorganizationAction::InvokeRepairPlanner { guidance, .. } => {
+                    state.round_guidance = Some(format!("Repair required: {guidance}"));
+                    let mut neg = ModuleResult::runtime("reorg_gate");
+                    neg.state_patches.push(StatePatch::AddNegativeMemory {
+                        entry: NegativeMemoryEntry {
+                            entry_id: format!("neg_{}", Uuid::new_v4().simple()),
+                            route_id: state.active_route_id.clone(),
+                            signature_hash: round_sig,
+                            failure_kind: "verification_or_blocker".to_string(),
+                            reason: guidance,
+                            artifact_id: None,
+                            recorded_at_ms: now_epoch_ms(),
+                        },
+                    });
+                    let _ = state.apply_module_result(neg);
+                }
+                ReorganizationAction::ForkNewRoute {
+                    parent_route_id,
+                    new_hypothesis,
+                    archive_diff_artifact_id,
+                    rollback_to_snapshot_id,
+                } => {
+                    let Some(guard) = lock_workspace(&lease_manager, &cancel).await else {
+                        break;
+                    };
+                    // A failed route cannot prove who made a change. Only a no-op
+                    // transition is safe, even if the ledger could pass CAS today.
+                    let fingerprint = observe_workspace(&lease_manager);
+                    let stop = if can_fork_route(
+                        &state,
+                        &parent_route_id,
+                        &rollback_to_snapshot_id,
+                        fingerprint.as_deref(),
+                    ) {
+                        fork_route(&mut state, new_hypothesis, round_sig)
+                            .err()
+                            .map(|error| {
+                                emit(EventMsg::Error {
+                                    message: format!("无法切换执行路线，已保留原路线。{error}"),
+                                });
+                                RunStop::from(TurnAbortReason::Error)
+                            })
+                    } else {
+                        Some(record_workspace_review(
+                            &mut state,
+                            artifact_store.as_deref(),
+                            fingerprint,
+                            archive_diff_artifact_id,
+                            TurnAbortReason::VerificationFailed,
+                            "工作区与原路线基线不一致、有文件变更记录或无法核实基线，已停止自动换路。".into(),
+                            &emit,
+                        ))
+                    };
+                    drop(guard);
+                    if let Some(stop) = stop {
+                        return abort_run(
+                            &mut state,
+                            &mut supervisor,
+                            &self.capabilities,
+                            &lease_manager,
+                            &checkpoint_store,
+                            stop,
+                            total_usage,
+                            total_tool_calls,
+                            checkpoint_dir,
+                            artifact_dir,
+                            &emit,
+                        )
+                        .await;
+                    }
+                }
+                ReorganizationAction::TerminateForBudget { .. } => {
+                    budget_terminated = true;
+                    break;
+                }
+            }
+            // Commit the next round and its guidance/route atomically. Until
+            // then the latest root still owns the pending verification.
+            if let Some(saved) = &mut state.workflow_checkpoint {
+                saved.current_root = None;
+                saved.accepted_workspace_fingerprint = None;
+                save_checkpoint(&checkpoint_store, &mut state);
+            } else if ordinary_pro {
+                save_checkpoint(&checkpoint_store, &mut state);
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return abort_run(
+                &mut state,
+                &mut supervisor,
+                &self.capabilities,
+                &lease_manager,
+                &checkpoint_store,
+                TurnAbortReason::Interrupted,
+                total_usage,
+                total_tool_calls,
+                checkpoint_dir,
+                artifact_dir,
+                &emit,
+            )
+            .await;
+        }
+
+        // ===== Phase 3: Synthesis + Post-Synthesis VerifierGate + TerminationGate =====
+        let readiness = TerminationGate::evaluate_readiness(&state);
+        if !readiness.passed || !verified_round || (enforce_budget && budget_terminated) {
+            emit(EventMsg::GateEvaluated {
+                run_id: run_id.clone(),
+                gate_name: readiness.gate_name.clone(),
+                passed: false,
+                score_bps: readiness.score_bps,
+                reason: if !verified_round && readiness.passed {
+                    "Pro 执行轮未通过独立验证，不能复用旧判决。".into()
+                } else {
+                    readiness.reason.clone()
+                },
+            });
+            let reason = if budget_terminated
+                || (self.config.workflow.is_some() && !state.budget.exhaustion_events.is_empty())
+            {
+                TurnAbortReason::BudgetExhausted
+            } else {
+                TurnAbortReason::VerificationFailed
+            };
+            return abort_run(
+                &mut state,
+                &mut supervisor,
+                &self.capabilities,
+                &lease_manager,
+                &checkpoint_store,
+                reason,
+                total_usage,
+                total_tool_calls,
+                checkpoint_dir,
+                artifact_dir,
+                &emit,
+            )
+            .await;
+        }
+
+        transition_phase(
+            &mut state,
+            OrchestrationPhase::Synthesis,
+            "Synthesizing final verified response",
+            &emit,
+        );
+
+        let Some(candidate) = self
+            .synthesize_final(
+                &mut state,
+                &mut supervisor,
+                &mut worker_control_rx,
+                &mut total_usage,
+                &mut total_tool_calls,
+                started_at,
+                cancel.clone(),
+                &emit,
+            )
+            .await
+        else {
+            let reason = if cancel.is_cancelled() {
+                TurnAbortReason::Interrupted
+            } else if !state.budget.exhaustion_events.is_empty() {
+                TurnAbortReason::BudgetExhausted
+            } else if self.config.workflow.is_none() {
+                TurnAbortReason::Interrupted
+            } else {
+                TurnAbortReason::VerificationFailed
+            };
+            return abort_run(
+                &mut state,
+                &mut supervisor,
+                &self.capabilities,
+                &lease_manager,
+                &checkpoint_store,
+                reason,
+                total_usage,
+                total_tool_calls,
+                checkpoint_dir,
+                artifact_dir,
+                &emit,
+            )
+            .await;
+        };
+
+        if cancel.is_cancelled() {
+            return abort_run(
+                &mut state,
+                &mut supervisor,
+                &self.capabilities,
+                &lease_manager,
+                &checkpoint_store,
+                TurnAbortReason::Interrupted,
+                total_usage,
+                total_tool_calls,
+                checkpoint_dir,
+                artifact_dir,
+                &emit,
+            )
+            .await;
+        }
+
+        // A successful local call must not mask workspace drift during synthesis.
+        if (self.config.workflow.is_some() || ordinary_pro)
+            && let Err((reason, message)) =
+                workflow::refresh_workspace(&mut state, &self.config.workspace_root, None)
+        {
+            emit(EventMsg::Error { message });
+            return abort_run(
+                &mut state,
+                &mut supervisor,
+                &self.capabilities,
+                &lease_manager,
+                &checkpoint_store,
+                reason,
+                total_usage,
+                total_tool_calls,
+                checkpoint_dir,
+                artifact_dir,
+                &emit,
+            )
+            .await;
+        }
+
+        let mut synth_patch = ModuleResult::worker(
+            WorkerArchetype::Synthesizer,
+            candidate.synthesizer_id.clone(),
+        );
+        synth_patch
+            .state_patches
+            .push(StatePatch::ProposeFinalCandidate {
+                candidate: candidate.clone(),
+            });
+        if let Err(err) = state.apply_module_result(synth_patch) {
+            emit(EventMsg::Warning {
+                message: format!("FinalCandidate rejected by SharedState invariant: {err}"),
+            });
+        }
+
+        transition_phase(
+            &mut state,
+            OrchestrationPhase::PostSynthesisCheck,
+            "Evaluating PostSynthesisVerifierGate and TerminationGate",
+            &emit,
+        );
+        let post_gate = PostSynthesisVerifierGate::evaluate(&state, &candidate);
+        emit(EventMsg::GateEvaluated {
+            run_id: run_id.clone(),
+            gate_name: post_gate.gate_name.clone(),
+            passed: post_gate.passed,
+            score_bps: post_gate.score_bps,
+            reason: post_gate.reason.clone(),
+        });
+
+        let final_gate = TerminationGate::evaluate_final(&state);
+        emit(EventMsg::GateEvaluated {
+            run_id: run_id.clone(),
+            gate_name: final_gate.gate_name.clone(),
+            passed: final_gate.passed,
+            score_bps: final_gate.score_bps,
+            reason: final_gate.reason.clone(),
+        });
+
+        if !final_gate.passed {
+            return abort_run(
+                &mut state,
+                &mut supervisor,
+                &self.capabilities,
+                &lease_manager,
+                &checkpoint_store,
+                TurnAbortReason::VerificationFailed,
+                total_usage,
+                total_tool_calls,
+                checkpoint_dir,
+                artifact_dir,
+                &emit,
+            )
+            .await;
+        }
+
+        supervisor.reclaim_all().await;
+        self.capabilities.dispose_scope(&run_id).await;
+        lease_manager.cleanup_all_worktrees();
+
+        transition_phase(
+            &mut state,
+            OrchestrationPhase::Completed,
+            "All verification and termination gates passed",
+            &emit,
+        );
+        state.accumulated_usage = total_usage;
+        state.accumulated_tool_calls = total_tool_calls;
+        let final_checkpoint = save_checkpoint(&checkpoint_store, &mut state);
+
+        emit(EventMsg::AgentMessage {
+            message: candidate.answer_markdown.clone(),
+        });
+        emit(EventMsg::TurnComplete {
+            turn_id: run_id.clone(),
+            last_agent_message: Some(candidate.answer_markdown.clone()),
+            usage: total_usage,
+            tool_calls_count: total_tool_calls,
+        });
+
+        let ledger = state.file_change_ledger.clone();
+        HeraclitusRunOutcome {
+            run_id,
+            completed: true,
+            workspace_review_required: false,
+            fast_path: false,
+            final_message: Some(candidate.answer_markdown),
+            usage: total_usage,
+            tool_calls_count: total_tool_calls,
+            abort_reason: None,
+            checkpoint_dir,
+            artifact_dir,
+            final_checkpoint,
+            workspace_fingerprint: state
+                .active_route()
+                .map(|r| r.latest_workspace_fingerprint.clone()),
+            shared_state: Some(state),
+            file_change_ledger: ledger,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_independent_verification(
+        &self,
+        state: &mut SharedState,
+        supervisor: &mut SubagentSupervisor,
+        worker_control_rx: &mut mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
+        scratch_dir: &std::path::Path,
+        artifacts: Option<&ArtifactStore>,
+        raw_recorder: Option<Arc<dyn RawOutputRecorder>>,
+        total_usage: &mut TokenUsage,
+        total_tool_calls: &mut usize,
+        started_at: Instant,
+        emit: &impl Fn(EventMsg),
+        cancel: CancellationToken,
+    ) {
+        let route_id = state.active_route_id.clone();
+
+        if self.config.workflow.is_some() || crate::gates::uses_pro_branches(state) {
+            let required_calls = match state.goal.verification_mode {
+                VerificationMode::CodeAndTests => self.config.code_verification_commands.len(),
+                VerificationMode::FormalOrSymbolic => self.config.math_claims.len(),
+                _ => 0,
+            };
+            if state.budget.is_wall_time_exhausted()
+                || state
+                    .budget
+                    .available_tool_calls_for(WorkerArchetype::Verifier)
+                    < required_calls
+            {
+                state
+                    .budget
+                    .exhaustion_events
+                    .push("insufficient budget for independent verification".into());
+                return;
+            }
+        }
+        match state.goal.verification_mode {
+            VerificationMode::NoneRequired => {}
+            VerificationMode::CitationAndEvidence => {
+                let verifier = InvestigationCitationVerifier::default();
+                if let Ok(res) = verifier.verify_with_artifacts(
+                    state,
+                    &route_id,
+                    &self.config.workspace_root,
+                    artifacts,
+                ) && let Err(err) = state.apply_module_result(res)
+                {
+                    emit(EventMsg::Warning {
+                        message: format!("InvestigationCitationVerifier invariant error: {err}"),
+                    });
+                }
+            }
+            VerificationMode::CodeAndTests
+                if !self.config.code_verification_commands.is_empty() =>
+            {
+                let verifier = CodeTestVerifier::new(
+                    self.config.code_verification_commands.clone(),
+                    scratch_dir.join("verify"),
+                );
+                if let Ok((receipts, res)) = verifier
+                    .verify(
+                        state,
+                        &route_id,
+                        &self.config.workspace_root,
+                        Arc::clone(&self.lock_manager),
+                        raw_recorder,
+                        cancel,
+                    )
+                    .await
+                {
+                    let wall_delta = elapsed_wall_delta(started_at, state);
+                    state.budget.record_direct_spend(
+                        WorkerArchetype::Verifier,
+                        0,
+                        receipts.len(),
+                        wall_delta,
+                    );
+                    *total_tool_calls += receipts.len();
+                    for r in receipts {
+                        state.record_runtime_receipt(r);
+                    }
+                    if let Err(err) = state.apply_module_result(res) {
+                        emit(EventMsg::Warning {
+                            message: format!("CodeTestVerifier invariant error: {err}"),
+                        });
+                    }
+                }
+            }
+            VerificationMode::FormalOrSymbolic if !self.config.math_claims.is_empty() => {
+                let verifier =
+                    MathDomainVerifier::with_subprocess_backend(scratch_dir.join("math"));
+                if let Ok((receipts, res)) = verifier
+                    .verify_claims(
+                        state,
+                        &route_id,
+                        &self.config.workspace_root,
+                        &self.config.math_claims,
+                        artifacts,
+                    )
+                    .await
+                {
+                    let wall_delta = elapsed_wall_delta(started_at, state);
+                    state.budget.record_direct_spend(
+                        WorkerArchetype::Verifier,
+                        0,
+                        receipts.len(),
+                        wall_delta,
+                    );
+                    *total_tool_calls += receipts.len();
+                    for r in receipts {
+                        state.record_runtime_receipt(r);
+                    }
+                    if let Err(err) = state.apply_module_result(res) {
+                        emit(EventMsg::Warning {
+                            message: format!("MathDomainVerifier invariant error: {err}"),
+                        });
+                    }
+                }
+            }
+            _ => {
+                // Capture runtime pre-verification snapshot so we NEVER trust LLM self-reported
+                // workspace cleanliness or stale fingerprints!
+                let before_snap =
+                    WorkspaceCleanlinessSnapshot::capture(&self.config.workspace_root).ok();
+
+                let current_fp = state
+                    .active_route()
+                    .map(|r| r.latest_workspace_fingerprint.clone())
+                    .unwrap_or_default();
+                let criteria_list = state.goal.explicit_criteria_ids().join(", ");
+                let allow_shell = matches!(
+                    state.goal.verification_mode,
+                    VerificationMode::CodeAndTests | VerificationMode::Hybrid
+                );
+                let req_tok = state
+                    .budget
+                    .available_tokens_for(WorkerArchetype::Verifier)
+                    .min(20_000);
+                let req_calls = state
+                    .budget
+                    .available_tool_calls_for(WorkerArchetype::Verifier)
+                    .min(10);
+                let ver_res_id = format!("res_ver_{}", Uuid::new_v4().simple());
+                let ver_reserved = req_tok > 0
+                    && req_calls > 0
+                    && state
+                        .budget
+                        .reserve(
+                            ver_res_id.clone(),
+                            WorkerArchetype::Verifier,
+                            req_tok,
+                            req_calls,
+                        )
+                        .is_ok();
+
+                if !matches!(state.budget.effective_mode(), BudgetMode::Unlimited) && !ver_reserved
+                {
+                    state
+                        .budget
+                        .exhaustion_events
+                        .push("independent verification budget exhausted".into());
+                    return;
+                }
+                let verifier_packet = WorkPacket {
+                    packet_id: format!("pkt_verify_{}", Uuid::new_v4().simple()),
+                    run_id: state.run_id.clone(),
+                    route_id: route_id.clone(),
+                    node_id: "node_verify".to_string(),
+                    archetype: WorkerArchetype::Verifier,
+                    objective: format!(
+                        "Independently verify route '{route_id}' at workspace fingerprint '{current_fp}'. Explicit criteria to verify: [{criteria_list}]. Call `submit_verification_verdict` with verified_workspace_fingerprint='{current_fp}'."
+                    ),
+                    constraints: vec![
+                        "Read-only independent verification; do NOT edit workspace files."
+                            .to_string(),
+                        "Cite ONLY authentic `[runtime_receipt_id: rcpt_...]` values.".to_string(),
+                    ],
+                    tool_scope: ToolAccessScope::for_verifier(allow_shell),
+                    budget_slice: BudgetSlice {
+                        max_tokens: req_tok,
+                        max_tool_calls: req_calls,
+                        max_steps: 6,
+                    },
+                    spawn_policy: SpawnPolicyEngine::decide(
+                        WorkerArchetype::Verifier,
+                        &route_id,
+                        None,
+                    ),
+                    context_brief: summarize_reports_for_verifier(state, &route_id),
+                    required_receipts: true,
+                };
+
+                let ver_policy = Arc::new(VerificationShellPolicy::new(scratch_dir.join("verify")));
+                let wid = supervisor.dispatch_one(WorkerDispatchSpec {
+                    worker_id: None,
+                    packet: verifier_packet,
+                    effective_workdir: self.config.workspace_root.clone(),
+                    workspace_root: self.config.workspace_root.clone(),
+                    phase: OrchestrationPhase::Verification,
+                    goal: state.goal.clone(),
+                    negative_memory: state.negative_memory.clone(),
+                    approval_policy: self.config.approval_policy,
+                    sandbox_policy: SandboxPolicy::ReadOnly,
+                    capability_policy: CapabilityPolicy::for_read_only(),
+                    truncation_policy: self.config.truncation_policy,
+                    verification_shell_policy: Some(ver_policy),
+                    raw_output_recorder: raw_recorder,
+                    binary_artifact_writer: self.config.binary_artifact_writer.clone(),
+                    daemon_loopback_port: self.config.daemon_loopback_port,
+                    initial_history: None,
+                    artifact_store: None,
+                    track_file_changes: false,
+                    budget_mode: state.budget.effective_mode(),
+                });
+
+                // Intercept LLM Verifier verdicts until we run runtime post-verification cleanliness checks.
+                let mut pending_verdicts = Vec::new();
+                let mut verification_failed = false;
+                while supervisor.has_active_workers() {
+                    let Some(evt) = next_supervisor_or_control(supervisor, worker_control_rx).await
+                    else {
+                        break;
+                    };
+                    if self.config.workflow.is_some() || crate::gates::uses_pro_branches(state) {
+                        match &evt {
+                            SupervisorEvent::WorkerCompleted { outcome, .. }
+                                if !outcome.completed =>
+                            {
+                                verification_failed = true;
+                            }
+                            SupervisorEvent::WorkerCancelled { .. } => verification_failed = true,
+                            _ => {}
+                        }
+                    }
+                    match evt {
+                        SupervisorEvent::VerificationVerdictSubmitted {
+                            worker_id,
+                            verdict,
+                            evidence,
+                        } => {
+                            pending_verdicts.push((worker_id, verdict, evidence));
+                        }
+                        other => {
+                            apply_supervisor_event(
+                                other,
+                                state,
+                                &self.config.workspace_root,
+                                total_usage,
+                                total_tool_calls,
+                                emit,
+                            );
+                        }
+                    }
+                }
+                if ver_reserved {
+                    commit_worker_budget(supervisor, &wid, &ver_res_id, state, started_at);
+                }
+                supervisor.reclaim_resources(&wid).await;
+
+                if verification_failed {
+                    return;
+                }
+                // Enforce runtime workspace cleanliness & disk fingerprint truth on every submitted verdict!
+                let after_snap =
+                    WorkspaceCleanlinessSnapshot::capture(&self.config.workspace_root).ok();
+                let disk_clean = match (&before_snap, &after_snap) {
+                    (Some(before), Some(after)) => before.diff(after).is_clean(),
+                    _ => false,
+                };
+                let receipts_clean = state
+                    .runtime_receipts
+                    .values()
+                    .filter(|r| r.worker_id == wid)
+                    .all(|r| r.workspace_remained_clean != Some(false));
+                let actual_clean = disk_clean && receipts_clean;
+
+                if let Some(ref after) = after_snap
+                    && !disk_clean
+                {
+                    let mut fp_res = ModuleResult::runtime("verification_cleanliness_monitor");
+                    fp_res
+                        .state_patches
+                        .push(StatePatch::RecordRouteWorkspaceFingerprint {
+                            route_id: route_id.clone(),
+                            new_fingerprint: after.fingerprint.clone(),
+                            diff_artifact_id: None,
+                        });
+                    let _ = state.apply_module_result(fp_res);
+                }
+
+                for (worker_id, mut verdict, evidence) in pending_verdicts {
+                    if !actual_clean {
+                        verdict.workspace_remained_clean = false;
+                        verdict.passed = false;
+                        verdict.score_bps = 0;
+                        verdict.blocking_issues.push(
+                            "runtime cleanliness check detected workspace mutation during verification"
+                                .to_string(),
+                        );
+                    }
+                    if let Some(ref after) = after_snap
+                        && verdict.verified_workspace_fingerprint != after.fingerprint
+                    {
+                        verdict.blocking_issues.push(format!(
+                            "claimed verified_workspace_fingerprint '{}' != actual disk fingerprint '{}'",
+                            verdict.verified_workspace_fingerprint, after.fingerprint
+                        ));
+                        verdict.passed = false;
+                        verdict.score_bps = 0;
+                    }
+                    let mut res = ModuleResult::worker(WorkerArchetype::Verifier, worker_id);
+                    res.goal_hash_assertion = Some(state.goal.immutable_hash.clone());
+                    res.evidence = evidence;
+                    res.state_patches
+                        .push(StatePatch::SubmitVerificationVerdict { verdict });
+                    if let Err(err) = state.apply_module_result(res) {
+                        emit(EventMsg::Warning {
+                            message: format!(
+                                "VerificationVerdict rejected by SharedState invariant: {err}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn synthesize_final(
+        &self,
+        state: &mut SharedState,
+        supervisor: &mut SubagentSupervisor,
+        worker_control_rx: &mut mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
+        total_usage: &mut TokenUsage,
+        total_tool_calls: &mut usize,
+        started_at: Instant,
+        cancel: CancellationToken,
+        emit: &impl Fn(EventMsg),
+    ) -> Option<FinalCandidate> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let route_id = state.active_route_id.clone();
+        let current_fp = state
+            .active_route()
+            .map(|r| r.latest_workspace_fingerprint.clone())
+            .unwrap_or_default();
+        let verdict_summary = state
+            .latest_valid_verdict_for(&route_id)
+            .map(|v| v.summary.clone())
+            .unwrap_or_else(|| "Verified".to_string());
+        let cited_receipts: Vec<String> = state
+            .latest_valid_verdict_for(&route_id)
+            .map(|v| v.receipt_ids.clone())
+            .unwrap_or_default();
+        let cited_evidence: Vec<String> = state
+            .latest_valid_verdict_for(&route_id)
+            .map(|v| v.evidence_ids.clone())
+            .unwrap_or_default();
+
+        if !self.config.use_llm_synthesizer {
+            let report_summaries: Vec<String> = if let Some(out) = workflow_output(state, &route_id)
+            {
+                vec![out.summary.clone()]
+            } else {
+                branches::current_reports(state, &route_id)
+                    .into_iter()
+                    .map(|r| format!("- [{}] {}", r.worker_id, r.summary))
+                    .collect()
+            };
+            let answer = format!(
+                "Completed verified goal.\n\nWorker Findings:\n{}\n\nVerification: {}",
+                if report_summaries.is_empty() {
+                    "- Direct verified execution".to_string()
+                } else {
+                    report_summaries.join("\n")
+                },
+                verdict_summary
+            );
+            return Some(FinalCandidate {
+                route_id,
+                synthesizer_id: "synthesizer_deterministic".to_string(),
+                answer_markdown: answer,
+                cited_receipt_ids: cited_receipts,
+                cited_evidence_ids: cited_evidence,
+                workspace_fingerprint_at_synthesis: current_fp,
+            });
+        }
+
+        let synth_res_id = format!("res_synth_{}", Uuid::new_v4().simple());
+        let synth_req_tok = state
+            .budget
+            .available_tokens_for(WorkerArchetype::Synthesizer)
+            .min(8_000);
+        let synth_req_calls = state
+            .budget
+            .available_tool_calls_for(WorkerArchetype::Synthesizer)
+            .min(2);
+        let synth_reserved = synth_req_tok > 0
+            && state
+                .budget
+                .reserve(
+                    synth_res_id.clone(),
+                    WorkerArchetype::Synthesizer,
+                    synth_req_tok,
+                    synth_req_calls,
+                )
+                .is_ok();
+
+        if !matches!(state.budget.effective_mode(), BudgetMode::Unlimited) && !synth_reserved {
+            state
+                .budget
+                .exhaustion_events
+                .push("synthesis budget exhausted".into());
+            return None;
+        }
+        let synth_packet = WorkPacket {
+            packet_id: format!("pkt_synth_{}", Uuid::new_v4().simple()),
+            run_id: state.run_id.clone(),
+            route_id: route_id.clone(),
+            node_id: "node_synth".to_string(),
+            archetype: WorkerArchetype::Synthesizer,
+            objective: format!(
+                "Synthesize the final answer for the user grounded ONLY in verified findings and verdict: {verdict_summary}"
+            ),
+            constraints: vec![
+                "Do NOT fabricate any rcpt_* IDs not present in the verified receipts.".to_string(),
+            ],
+            tool_scope: ToolAccessScope::tier0_read_only(),
+            budget_slice: BudgetSlice {
+                max_tokens: synth_req_tok,
+                max_tool_calls: synth_req_calls,
+                max_steps: 2,
+            },
+            spawn_policy: SpawnPolicy::SpawnFreshWorker {
+                archetype: WorkerArchetype::Synthesizer,
+            },
+            context_brief: summarize_reports_for_verifier(state, &route_id),
+            required_receipts: false,
+        };
+
+        let wid = supervisor.dispatch_one(WorkerDispatchSpec {
+            worker_id: Some("w_synthesizer".to_string()),
+            packet: synth_packet,
+            effective_workdir: self.config.workspace_root.clone(),
+            workspace_root: self.config.workspace_root.clone(),
+            phase: OrchestrationPhase::Synthesis,
+            goal: state.goal.clone(),
+            negative_memory: state.negative_memory.clone(),
+            approval_policy: self.config.approval_policy,
+            sandbox_policy: SandboxPolicy::ReadOnly,
+            capability_policy: CapabilityPolicy::for_read_only(),
+            truncation_policy: self.config.truncation_policy,
+            verification_shell_policy: None,
+            raw_output_recorder: None,
+            binary_artifact_writer: None,
+            daemon_loopback_port: self.config.daemon_loopback_port,
+            initial_history: None,
+            artifact_store: None,
+            track_file_changes: false,
+            budget_mode: state.budget.effective_mode(),
+        });
+
+        let mut synth_text: Option<String> = None;
+        let mut was_cancelled = false;
+        while let Some(evt) = next_supervisor_or_control(supervisor, worker_control_rx).await {
+            match evt {
+                SupervisorEvent::WorkerCompleted {
+                    worker_id, outcome, ..
+                } => {
+                    *total_usage += outcome.usage;
+                    *total_tool_calls += outcome.tool_calls_count;
+                    if worker_id == wid {
+                        if outcome.abort_reason == Some(TurnAbortReason::BudgetExhausted) {
+                            was_cancelled = true;
+                            state
+                                .budget
+                                .exhaustion_events
+                                .push("synthesis exceeded reservation".into());
+                        } else if self.config.workflow.is_some() && !outcome.completed {
+                            was_cancelled = true;
+                        }
+                        synth_text = outcome.last_agent_message;
+                        break;
+                    }
+                }
+                SupervisorEvent::WorkerCancelled { worker_id } if worker_id == wid => {
+                    was_cancelled = true;
+                    break;
+                }
+                _ => {
+                    let _ = emit;
+                }
+            }
+        }
+        if synth_reserved {
+            commit_worker_budget(supervisor, &wid, &synth_res_id, state, started_at);
+        }
+        supervisor.reclaim_resources(&wid).await;
+
+        if was_cancelled
+            || cancel.is_cancelled()
+            || (self.config.workflow.is_some()
+                && synth_text.as_ref().is_none_or(|s| s.trim().is_empty()))
+        {
+            return None;
+        }
+
+        let answer = synth_text
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Verified completion: {verdict_summary}"));
+
+        Some(FinalCandidate {
+            route_id,
+            synthesizer_id: wid,
+            answer_markdown: answer,
+            cited_receipt_ids: cited_receipts,
+            cited_evidence_ids: cited_evidence,
+            workspace_fingerprint_at_synthesis: current_fp,
+        })
+    }
+}
+
+fn scope_for_archetype(archetype: WorkerArchetype, target_paths: &[PathBuf]) -> ToolAccessScope {
+    match archetype {
+        WorkerArchetype::Implementer => ToolAccessScope::for_implementer(target_paths.to_vec()),
+        WorkerArchetype::Verifier | WorkerArchetype::AdversarialCritic => {
+            ToolAccessScope::for_verifier(true)
+        }
+        WorkerArchetype::Planner
+        | WorkerArchetype::Investigator
+        | WorkerArchetype::MathProver
+        | WorkerArchetype::Synthesizer => ToolAccessScope::tier0_read_only(),
+    }
+}
+
+fn build_dispatch_spec(
+    worker_id: Option<String>,
+    mut packet: WorkPacket,
+    lease: &WorkspaceLease,
+    state: &SharedState,
+    config: &HeraclitusEngineConfig,
+    raw_recorder: Option<Arc<dyn RawOutputRecorder>>,
+    artifact_store: Option<Arc<ArtifactStore>>,
+) -> WorkerDispatchSpec {
+    let sandbox_policy = if packet.tool_scope.read_only_only {
+        SandboxPolicy::ReadOnly
+    } else if matches!(
+        lease.isolation_mode,
+        WorkspaceIsolationMode::GitWorktree { .. }
+    ) {
+        // Checkout has already validated each path against the primary root.
+        // Never pass a primary absolute grant into an isolated tool context.
+        for path in &mut packet.tool_scope.writable_paths {
+            if path.is_absolute() {
+                let Ok(relative) = path.strip_prefix(&config.workspace_root) else {
+                    packet.tool_scope.read_only_only = true;
+                    break;
+                };
+                *path = lease.effective_workdir.join(relative);
+            }
+        }
+        if packet.tool_scope.read_only_only {
+            SandboxPolicy::ReadOnly
+        } else {
+            merge::isolated_sandbox(config)
+        }
+    } else {
+        config.sandbox_policy.clone()
+    };
+    let capability_policy = if packet.tool_scope.read_only_only {
+        let mut ro = config.capability_policy.clone();
+        ro.allow_workspace_write = false;
+        ro.allow_web_write = false;
+        ro.allow_browser_interact = false;
+        ro.allow_computer_use = false;
+        ro
+    } else {
+        config.capability_policy.clone()
+    };
+    let track_file_changes = !packet.tool_scope.read_only_only
+        && !matches!(
+            lease.isolation_mode,
+            WorkspaceIsolationMode::GitWorktree { .. }
+        );
+    WorkerDispatchSpec {
+        worker_id,
+        packet,
+        effective_workdir: lease.effective_workdir.clone(),
+        workspace_root: lease.effective_workdir.clone(),
+        phase: OrchestrationPhase::Execution,
+        goal: state.goal.clone(),
+        negative_memory: state.negative_memory.clone(),
+        approval_policy: config.approval_policy,
+        sandbox_policy,
+        capability_policy,
+        truncation_policy: config.truncation_policy,
+        verification_shell_policy: None,
+        raw_output_recorder: raw_recorder,
+        binary_artifact_writer: config.binary_artifact_writer.clone(),
+        daemon_loopback_port: config.daemon_loopback_port,
+        initial_history: None,
+        artifact_store,
+        track_file_changes,
+        budget_mode: state.budget.effective_mode(),
+    }
+}
+
+async fn next_supervisor_or_control(
+    supervisor: &mut SubagentSupervisor,
+    control_rx: &mut mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
+) -> Option<SupervisorEvent> {
+    next_supervisor_or_control_with_inject(supervisor, control_rx, &mut None, None).await
+}
+
+async fn next_supervisor_or_control_with_inject(
+    supervisor: &mut SubagentSupervisor,
+    control_rx: &mut mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
+    inject_rx: &mut Option<mpsc::UnboundedReceiver<WorkInjection>>,
+    mut state_guidance: Option<&mut Option<String>>,
+) -> Option<SupervisorEvent> {
+    let mut control_open = true;
+    loop {
+        tokio::select! {
+            biased;
+            maybe_ctrl = control_rx.recv(), if control_open => {
+                match maybe_ctrl {
+                    Some((wid, action)) => match action {
+                        WorkerControlAction::Pause => { supervisor.pause(&wid); }
+                        WorkerControlAction::Resume => { supervisor.resume(&wid); }
+                        WorkerControlAction::Cancel => { supervisor.cancel(&wid); }
+                        WorkerControlAction::Steer { guidance } => { supervisor.steer(&wid, guidance); }
+                    },
+                    None => {
+                        control_open = false;
+                    }
+                }
+            }
+            maybe_inj = async {
+                match inject_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if inject_rx.is_some() => {
+                match maybe_inj {
+                    Some(inj) => {
+                        let text = format_injection_text(&inj);
+                        if let Some(ref target) = inj.target_worker_id {
+                            supervisor.steer(target, text.clone());
+                        } else {
+                            supervisor.steer_all(&text);
+                        }
+                        if let Some(slot) = state_guidance.as_deref_mut() {
+                            *slot = match slot.take() {
+                                Some(prev) => Some(format!("{prev}\n{text}")),
+                                None => Some(text),
+                            };
+                        }
+                    }
+                    None => {
+                        *inject_rx = None;
+                    }
+                }
+            }
+            maybe_evt = supervisor.await_next_event() => {
+                return maybe_evt;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_supervisor_until_idle(
+    supervisor: &mut SubagentSupervisor,
+    state: &mut SharedState,
+    workspace_root: &Path,
+    control_rx: &mut mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
+    inject_rx: &mut Option<mpsc::UnboundedReceiver<WorkInjection>>,
+    total_usage: &mut TokenUsage,
+    total_tool_calls: &mut usize,
+    emit: &impl Fn(EventMsg),
+    mut reports: Option<&mut merge::RoundReports>,
+) {
+    while supervisor.has_active_workers() {
+        let Some(evt) = next_supervisor_or_control_with_inject(
+            supervisor,
+            control_rx,
+            inject_rx,
+            Some(&mut state.round_guidance),
+        )
+        .await
+        else {
+            break;
+        };
+        if let SupervisorEvent::WorkerCancelled { worker_id } = &evt
+            && let Some(snap) = supervisor.inspect(worker_id)
+        {
+            *total_usage += snap.usage;
+            *total_tool_calls += snap.tool_calls_count;
+        }
+        let evt = if let Some(buffer) = reports.as_deref_mut() {
+            let Some(evt) = buffer.collect(evt) else {
+                continue;
+            };
+            evt
+        } else {
+            evt
+        };
+        apply_supervisor_event(
+            evt,
+            state,
+            workspace_root,
+            total_usage,
+            total_tool_calls,
+            emit,
+        );
+    }
+}
+
+fn apply_supervisor_event(
+    evt: SupervisorEvent,
+    state: &mut SharedState,
+    workspace_root: &Path,
+    total_usage: &mut TokenUsage,
+    total_tool_calls: &mut usize,
+    emit: &impl Fn(EventMsg),
+) {
+    match evt {
+        SupervisorEvent::ReceiptRecorded { receipt, .. } => {
+            state.record_runtime_receipt(receipt);
+        }
+        SupervisorEvent::FileChangesObserved { changes, .. } => {
+            for change in changes {
+                let _ = state.file_change_ledger.record_observed_pair(
+                    workspace_root,
+                    &change.rel_path,
+                    change.before,
+                    change.after,
+                );
+            }
+        }
+        SupervisorEvent::ProblemMapSubmitted {
+            worker_id,
+            problem_map,
+        } => {
+            let mut res = ModuleResult::worker(WorkerArchetype::Planner, worker_id);
+            res.goal_hash_assertion = Some(state.goal.immutable_hash.clone());
+            branches::invalidate_current_nodes(state, &mut res);
+            res.state_patches
+                .push(StatePatch::SetProblemMap { problem_map });
+            if let Err(err) = state.apply_module_result(res) {
+                emit(EventMsg::Warning {
+                    message: format!("ProblemMap rejected by SharedState: {err}"),
+                });
+            }
+        }
+        SupervisorEvent::WorkerReportSubmitted {
+            worker_id,
+            report,
+            evidence,
+        } => {
+            let mut res = ModuleResult::worker(report.archetype, worker_id);
+            res.goal_hash_assertion = Some(state.goal.immutable_hash.clone());
+            res.evidence = evidence;
+            res.state_patches
+                .push(StatePatch::RecordWorkerReport { report });
+            if let Err(err) = state.apply_module_result(res) {
+                emit(EventMsg::Warning {
+                    message: format!("WorkerReport rejected by SharedState invariant: {err}"),
+                });
+            }
+        }
+        SupervisorEvent::VerificationVerdictSubmitted {
+            worker_id,
+            verdict,
+            evidence,
+        } => {
+            let mut res = ModuleResult::worker(WorkerArchetype::Verifier, worker_id);
+            res.goal_hash_assertion = Some(state.goal.immutable_hash.clone());
+            res.evidence = evidence;
+            res.state_patches
+                .push(StatePatch::SubmitVerificationVerdict { verdict });
+            if let Err(err) = state.apply_module_result(res) {
+                emit(EventMsg::Warning {
+                    message: format!(
+                        "VerificationVerdict rejected by SharedState invariant: {err}"
+                    ),
+                });
+            }
+        }
+        SupervisorEvent::BlockerEscalated { worker_id, blocker } => {
+            let mut res = ModuleResult::worker(WorkerArchetype::Investigator, worker_id);
+            res.blockers.push(blocker);
+            let _ = state.apply_module_result(res);
+        }
+        SupervisorEvent::CapabilityGap { worker_id, gap } => {
+            let mut res = ModuleResult::worker(WorkerArchetype::Investigator, worker_id);
+            res.state_patches
+                .push(StatePatch::RecordCapabilityGap { gap });
+            let _ = state.apply_module_result(res);
+        }
+        SupervisorEvent::WorkerCompleted { outcome, .. } => {
+            if outcome.abort_reason == Some(TurnAbortReason::BudgetExhausted) {
+                state
+                    .budget
+                    .exhaustion_events
+                    .push("worker exceeded reservation".into());
+            }
+            *total_usage += outcome.usage;
+            *total_tool_calls += outcome.tool_calls_count;
+        }
+        SupervisorEvent::WatchdogTimeout { worker_id, idle_ms } => {
+            emit(EventMsg::Warning {
+                message: format!(
+                    "Worker '{worker_id}' exceeded watchdog idle timeout ({idle_ms}ms)"
+                ),
+            });
+        }
+        SupervisorEvent::WorkerStarted { .. }
+        | SupervisorEvent::Progress { .. }
+        | SupervisorEvent::WorkerCancelled { .. } => {}
+    }
+}
+
+fn elapsed_wall_delta(started_at: Instant, state: &SharedState) -> u64 {
+    let total_elapsed = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    total_elapsed.saturating_sub(state.budget.elapsed_wall_ms)
+}
+
+fn commit_worker_budget(
+    supervisor: &SubagentSupervisor,
+    worker_id: &str,
+    reservation_id: &str,
+    state: &mut SharedState,
+    started_at: Instant,
+) {
+    // Only commit the incremental wall-clock delta so concurrent workers never multiply elapsed time!
+    let wall_delta = elapsed_wall_delta(started_at, state);
+    if let Some(snap) = supervisor.inspect(worker_id) {
+        let _ = state.budget.commit_usage(
+            reservation_id,
+            snap.usage,
+            snap.tool_calls_count,
+            wall_delta,
+        );
+    } else {
+        let _ = state.budget.release(reservation_id);
+    }
+}
+
+fn workflow_output<'a>(
+    state: &'a SharedState,
+    route_id: &str,
+) -> Option<&'a crate::WorkflowOutput> {
+    state
+        .workflow_invocations
+        .values()
+        .filter(|c| c.parent_id.is_none() && c.route_id == route_id)
+        .max_by_key(|c| {
+            c.id.strip_prefix("wf_")
+                .and_then(|id| id.parse::<usize>().ok())
+        })
+        .and_then(|c| c.output.as_ref())
+}
+
+pub(super) fn citation_reports<'a>(
+    state: &'a SharedState,
+    route_id: &str,
+) -> Option<Vec<&'a crate::types::WorkerReport>> {
+    branches::requires_citation_sources(state).then(|| branches::current_reports(state, route_id))
+}
+
+fn summarize_reports_for_verifier(state: &SharedState, route_id: &str) -> String {
+    if let Some(output) = workflow_output(state, route_id) {
+        return format!(
+            "Workflow result: {} | evidence={:?} | receipts={:?} | remaining_gaps={:?}",
+            output.summary, output.evidence_ids, output.receipt_ids, output.remaining_gaps
+        );
+    }
+    let reports: Vec<String> = branches::current_reports(state, route_id)
+        .into_iter()
+        .map(|r| {
+            format!(
+                "- {} ({:?}): {} | receipts={:?} | remaining_gaps={:?}",
+                r.worker_id, r.archetype, r.summary, r.receipt_ids, r.remaining_gaps
+            )
+        })
+        .collect();
+    if reports.is_empty() {
+        "No worker reports recorded yet.".to_string()
+    } else {
+        reports.join("\n")
+    }
+}
+
+fn transition_phase(
+    state: &mut SharedState,
+    to_phase: OrchestrationPhase,
+    reason: &str,
+    emit: &impl Fn(EventMsg),
+) {
+    let from = state.phase;
+    let mut patch = ModuleResult::runtime("engine");
+    patch.state_patches.push(StatePatch::SetPhase {
+        phase: to_phase,
+        reason: reason.to_string(),
+    });
+    let _ = state.apply_module_result(patch);
+    emit(EventMsg::OrchestrationPhaseChanged {
+        run_id: state.run_id.clone(),
+        from_phase: from.as_str().to_string(),
+        to_phase: to_phase.as_str().to_string(),
+        reason: reason.to_string(),
+    });
+}
+
+fn save_checkpoint(
+    store: &Option<CheckpointStore>,
+    state: &mut SharedState,
+) -> Option<CheckpointMeta> {
+    state.checkpoint_seq += 1;
+    store.as_ref()?.save(&state.run_id, state.checkpoint_seq, state).inspect_err(|err| {
+        tracing::warn!(run_id = %state.run_id, seq = state.checkpoint_seq, %err, "checkpoint write failed");
+    }).ok()
+}
+
+async fn lock_workspace(
+    leases: &WorkspaceLeaseManager,
+    cancel: &CancellationToken,
+) -> Option<ResourceGuard> {
+    let domain = ConcurrencyDomain::WorkspaceGlobal {
+        workdir: leases.workspace_root().to_path_buf(),
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        guard = leases.coordinator().acquire(domain, ResourcePriority::Background) => Some(guard),
+    }
+}
+
+/// A stopped writer still needs a consistent checkpoint. Take an immediately
+/// available lock even after cancellation, but never wait behind another Work
+/// once cancelled. A busy workspace is not an observed empty workspace.
+async fn observe_for_review(
+    leases: &WorkspaceLeaseManager,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let workdir = leases.workspace_root().to_path_buf();
+    let domain = ConcurrencyDomain::WorkspaceGlobal {
+        workdir: workdir.clone(),
+    };
+    let guard = tokio::select! {
+        biased;
+        guard = leases.coordinator().acquire(domain, ResourcePriority::Background) => guard,
+        _ = cancel.cancelled() => return None,
+    };
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        WorkspaceCleanlinessSnapshot::capture_verified(&workdir)
+            .ok()
+            .map(|snapshot| snapshot.fingerprint)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn observe_workspace(leases: &WorkspaceLeaseManager) -> Option<String> {
+    // capture() treats a missing workspace as an empty tree. It cannot establish
+    // a usable baseline when the directory itself has disappeared.
+    let root = leases.workspace_root();
+    if !root.is_dir() {
+        return None;
+    }
+    WorkspaceCleanlinessSnapshot::capture(root)
+        .ok()
+        .map(|snap| snap.fingerprint)
+}
+
+fn can_fork_route(
+    state: &SharedState,
+    parent: &str,
+    baseline: &str,
+    observed: Option<&str>,
+) -> bool {
+    state.file_change_ledger.is_empty()
+        && state.active_route_id == parent
+        && observed == Some(baseline)
+        && state.active_route().is_some_and(|route| {
+            route.base_snapshot_id == baseline && route.latest_workspace_fingerprint == baseline
+        })
+}
+
+/// Stage the reasoning branch before publishing any route changes. The state
+/// patch itself validates all operations before applying them.
+fn fork_route(
+    state: &mut SharedState,
+    hypothesis: String,
+    signature_hash: String,
+) -> Result<(), String> {
+    let parent = state.active_route_id.clone();
+    let baseline = state
+        .active_route()
+        .ok_or_else(|| format!("缺少路线 {parent}"))?
+        .base_snapshot_id
+        .clone();
+    let round = state.current_round;
+    let mut tree = state.reasoning_tree().clone();
+    let head = tree
+        .branch(tree.active_branch_id())
+        .and_then(|b| b.head_node_id.clone());
+    let branch = format!("branch_fork_{round}");
+    tree.fork_from(head.clone(), branch.clone(), hypothesis.clone())
+        .map_err(|error| error.to_string())?;
+    tree.append_node(ReasoningNode::new(
+        format!("rnode_fork_{round}"),
+        head,
+        branch,
+        hypothesis.clone(),
+    ))
+    .map_err(|error| error.to_string())?;
+
+    let mut patch = ModuleResult::runtime("reorg_gate");
+    patch.state_patches.push(StatePatch::RejectRoute {
+        route_id: parent.clone(),
+        reason: hypothesis.clone(),
+        diff_artifact_id: None,
+    });
+    patch.state_patches.push(StatePatch::AddNegativeMemory {
+        entry: NegativeMemoryEntry {
+            entry_id: format!("neg_{}", Uuid::new_v4().simple()),
+            route_id: parent.clone(),
+            signature_hash,
+            failure_kind: "route_forked".into(),
+            reason: hypothesis.clone(),
+            artifact_id: None,
+            recorded_at_ms: now_epoch_ms(),
+        },
+    });
+    patch.state_patches.push(StatePatch::CreateRoute {
+        route: RouteContext {
+            route_id: format!("route_fork_{round}"),
+            parent_route_id: Some(parent),
+            hypothesis: hypothesis.clone(),
+            base_snapshot_id: baseline.clone(),
+            latest_workspace_fingerprint: baseline,
+            isolation_mode: WorkspaceIsolationMode::ReadOnlyShared,
+            status: RouteStatus::Active,
+            author_worker_ids: Default::default(),
+            plan_nodes: Vec::new(),
+            diff_artifact_ids: Vec::new(),
+            rejection_reason: None,
+        },
+    });
+    state
+        .apply_module_result(patch)
+        .map_err(|e| e.to_string())?;
+    *state.reasoning_tree_mut() = tree;
+    state.round_guidance = Some(hypothesis);
+    Ok(())
+}
+
+struct RunStop {
+    reason: TurnAbortReason,
+    review: Option<String>,
+}
+
+impl From<TurnAbortReason> for RunStop {
+    fn from(reason: TurnAbortReason) -> Self {
+        Self {
+            reason,
+            review: None,
+        }
+    }
+}
+
+fn archive_failed_diff(
+    ledger: &WorkFileChangeLedger,
+    artifacts: Option<&ArtifactStore>,
+) -> Result<Option<String>, String> {
+    if ledger.is_empty() {
+        return Ok(None);
+    }
+    let store = artifacts.ok_or_else(|| "归档存储不可用".to_owned())?;
+    let summary = ledger
+        .compute_structured_diff(store)
+        .map_err(|error| error.to_string())?;
+    let text = summary
+        .files
+        .iter()
+        .map(|file| file.unified_diff.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    store
+        .put_text("failed_route_diff", &text)
+        .map(|artifact| Some(artifact.artifact_id))
+        .map_err(|error| error.to_string())
+}
+
+fn record_workspace_review(
+    state: &mut SharedState,
+    artifacts: Option<&ArtifactStore>,
+    observed: Option<String>,
+    existing_diff: Option<String>,
+    reason: TurnAbortReason,
+    mut message: String,
+    emit: &impl Fn(EventMsg),
+) -> RunStop {
+    state.workspace_review_required = true;
+    message.push_str("已保留工作区，未自动回滚，请人工审阅文件变更。");
+    if observed.is_none() {
+        message.push_str("本次未能核实工作区指纹，请核对磁盘现场。");
+    }
+    let new_diff = match archive_failed_diff(&state.file_change_ledger, artifacts) {
+        Ok(diff) => diff,
+        Err(error) => {
+            message.push_str(&format!("本次差异归档失败。{error}"));
+            None
+        }
+    };
+    let mut patch = ModuleResult::runtime("workspace_review");
+    let route_id = state.active_route_id.clone();
+    let artifact_id = new_diff.as_ref().or(existing_diff.as_ref()).cloned();
+    patch
+        .state_patches
+        .push(StatePatch::RecordRouteWorkspaceFingerprint {
+            route_id: route_id.clone(),
+            new_fingerprint: observed.unwrap_or_else(|| "fp_unavailable".into()),
+            diff_artifact_id: new_diff.filter(|id| Some(id) != existing_diff.as_ref()),
+        });
+    patch.state_patches.push(StatePatch::AddNegativeMemory {
+        entry: NegativeMemoryEntry {
+            entry_id: format!("neg_{}", Uuid::new_v4().simple()),
+            signature_hash: NoRepeatGuard::signature_for(&route_id, &message),
+            route_id,
+            failure_kind: "workspace_review_required".into(),
+            reason: message.clone(),
+            artifact_id,
+            recorded_at_ms: now_epoch_ms(),
+        },
+    });
+    if let Err(error) = state.apply_module_result(patch) {
+        emit(EventMsg::Error {
+            message: format!("无法记录工作区审阅请求。{error}"),
+        });
+    }
+    RunStop {
+        reason,
+        review: Some(message),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn abort_run(
+    state: &mut SharedState,
+    supervisor: &mut SubagentSupervisor,
+    capabilities: &CapabilityRegistry,
+    lease_manager: &WorkspaceLeaseManager,
+    checkpoint_store: &Option<CheckpointStore>,
+    stop: impl Into<RunStop>,
+    usage: TokenUsage,
+    tool_calls_count: usize,
+    checkpoint_dir: PathBuf,
+    artifact_dir: PathBuf,
+    emit: &impl Fn(EventMsg),
+) -> HeraclitusRunOutcome {
+    let RunStop { reason, mut review } = stop.into();
+    supervisor.reclaim_all().await;
+    capabilities.dispose_scope(&state.run_id).await;
+    lease_manager.cleanup_all_worktrees();
+    transition_phase(
+        state,
+        OrchestrationPhase::Aborted,
+        &format!("Run aborted: {reason:?}"),
+        emit,
+    );
+    state.accumulated_usage = usage;
+    state.accumulated_tool_calls = tool_calls_count;
+    let final_checkpoint = save_checkpoint(checkpoint_store, state);
+    if let Some(message) = review.as_mut() {
+        if final_checkpoint.is_none() {
+            message.push_str("最终检查点写入失败，无法从本次停止位置恢复。");
+        }
+        emit(EventMsg::Warning {
+            message: message.clone(),
+        });
+    }
+    emit(EventMsg::TurnAborted {
+        turn_id: state.run_id.clone(),
+        reason,
+    });
+    let ledger = state.file_change_ledger.clone();
+    HeraclitusRunOutcome {
+        run_id: state.run_id.clone(),
+        completed: false,
+        workspace_review_required: review.is_some(),
+        fast_path: false,
+        final_message: review,
+        usage,
+        tool_calls_count,
+        abort_reason: Some(reason),
+        checkpoint_dir,
+        artifact_dir,
+        final_checkpoint,
+        workspace_fingerprint: state
+            .active_route()
+            .map(|r| r.latest_workspace_fingerprint.clone()),
+        shared_state: Some(state.clone()),
+        file_change_ledger: ledger,
+    }
+}
+
+/// Session bridge exposing [`HeraclitusEngine`] through a standard [`SessionHandle`].
+pub struct HeraclitusSession;
+
+impl HeraclitusSession {
+    pub fn spawn(
+        config: SessionConfig,
+        model_client: Arc<dyn ModelClient>,
+        engine_overrides: Option<HeraclitusEngineConfig>,
+    ) -> SessionHandle {
+        let model_router = Arc::new(
+            ModelRouter::single_default(model_client, config.model.clone()).apply_env_overrides(),
+        );
+        Self::spawn_with_router(config, model_router, engine_overrides)
+    }
+
+    pub fn spawn_with_router(
+        config: SessionConfig,
+        model_router: Arc<ModelRouter>,
+        engine_overrides: Option<HeraclitusEngineConfig>,
+    ) -> SessionHandle {
+        let (sub_tx, mut sub_rx) = mpsc::unbounded_channel::<Submission>();
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<Event>();
+        let session_id = Uuid::new_v4().to_string();
+
+        let join_handle = tokio::spawn(async move {
+            let lock_manager = Arc::new(WorkspaceLockManager::new());
+            let approvals = Arc::new(SessionApprovals::new());
+            let approval_broker = Arc::new(ApprovalBroker::new());
+
+            let _ = event_tx.send(Event {
+                id: "init".to_string(),
+                msg: EventMsg::SessionConfigured {
+                    session_id,
+                    model: config.model.clone(),
+                    cwd: config.cwd.clone(),
+                },
+            });
+
+            struct ActiveRun {
+                cancel: CancellationToken,
+                worker_control_tx: mpsc::UnboundedSender<(String, WorkerControlAction)>,
+                handle: tokio::task::JoinHandle<HeraclitusRunOutcome>,
+            }
+
+            let mut active_run: Option<ActiveRun> = None;
+
+            loop {
+                tokio::select! {
+                    maybe_sub = sub_rx.recv() => {
+                        let Some(sub) = maybe_sub else { break; };
+                        match sub.op {
+                            Op::UserTurn {
+                                items,
+                                cwd,
+                                approval_policy,
+                                sandbox_policy,
+                                model,
+                                max_turns,
+                            } => {
+                                if let Some(prev) = active_run.take() {
+                                    prev.cancel.cancel();
+                                    approval_broker.abort_all();
+                                    let _ = prev.handle.await;
+                                }
+                                let prompt = join_user_items(&items);
+                                let mut eng_cfg = engine_overrides.clone().unwrap_or_else(|| {
+                                    HeraclitusEngineConfig::new(cwd.clone(), config.workspace_root.clone())
+                                });
+                                eng_cfg.cwd = cwd;
+                                eng_cfg.approval_policy = approval_policy.unwrap_or(config.approval_policy);
+                                eng_cfg.sandbox_policy = sandbox_policy.unwrap_or_else(|| config.sandbox_policy.clone());
+                                eng_cfg.truncation_policy = config.truncation_policy;
+                                eng_cfg.max_turns_override = max_turns;
+
+                                let run_router = match model {
+                                    Some(m) => Arc::new((*model_router).clone().with_default_model(m)),
+                                    None => Arc::clone(&model_router),
+                                };
+
+                                let engine = HeraclitusEngine::new(
+                                    eng_cfg,
+                                    run_router,
+                                    Arc::clone(&lock_manager),
+                                    Arc::clone(&approvals),
+                                    Arc::clone(&approval_broker),
+                                );
+                                let cancel = CancellationToken::new();
+                                let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+                                let ev_tx = event_tx.clone();
+                                let c_clone = cancel.clone();
+                                let handle = tokio::spawn(async move {
+                                    engine
+                                        .run(
+                                            sub.id,
+                                            prompt,
+                                            OrchestrationProfileKind::Standard,
+                                            ev_tx,
+                                            ctrl_rx,
+                                            c_clone,
+                                        )
+                                        .await
+                                });
+                                active_run = Some(ActiveRun {
+                                    cancel,
+                                    worker_control_tx: ctrl_tx,
+                                    handle,
+                                });
+                            }
+                            Op::BoostTurn {
+                                items,
+                                cwd,
+                                profile,
+                                approval_policy,
+                                sandbox_policy,
+                                model,
+                                max_turns,
+                            } => {
+                                if let Some(prev) = active_run.take() {
+                                    prev.cancel.cancel();
+                                    approval_broker.abort_all();
+                                    let _ = prev.handle.await;
+                                }
+                                let prompt = join_user_items(&items);
+                                let mut eng_cfg = engine_overrides.clone().unwrap_or_else(|| {
+                                    HeraclitusEngineConfig::new(cwd.clone(), config.workspace_root.clone())
+                                });
+                                eng_cfg.cwd = cwd;
+                                eng_cfg.approval_policy = approval_policy.unwrap_or(config.approval_policy);
+                                eng_cfg.sandbox_policy = sandbox_policy.unwrap_or_else(|| config.sandbox_policy.clone());
+                                eng_cfg.truncation_policy = config.truncation_policy;
+                                eng_cfg.max_turns_override = max_turns;
+
+                                let run_router = match model {
+                                    Some(m) => Arc::new((*model_router).clone().with_default_model(m)),
+                                    None => Arc::clone(&model_router),
+                                };
+
+                                let engine = HeraclitusEngine::new(
+                                    eng_cfg,
+                                    run_router,
+                                    Arc::clone(&lock_manager),
+                                    Arc::clone(&approvals),
+                                    Arc::clone(&approval_broker),
+                                );
+                                let cancel = CancellationToken::new();
+                                let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+                                let ev_tx = event_tx.clone();
+                                let c_clone = cancel.clone();
+                                let handle = tokio::spawn(async move {
+                                    engine
+                                        .run(sub.id, prompt, profile, ev_tx, ctrl_rx, c_clone)
+                                        .await
+                                });
+                                active_run = Some(ActiveRun {
+                                    cancel,
+                                    worker_control_tx: ctrl_tx,
+                                    handle,
+                                });
+                            }
+                            Op::WorkerControl { worker_id, action } => {
+                                if let Some(run) = &active_run {
+                                    let _ = run.worker_control_tx.send((worker_id, action));
+                                }
+                            }
+                            Op::ExecApproval {
+                                approval_id,
+                                call_id,
+                                decision,
+                            } => {
+                                let resolved = approval_broker.resolve_by_approval_or_call(
+                                    &approval_id,
+                                    &call_id,
+                                    decision,
+                                );
+                                if !resolved {
+                                    let _ = event_tx.send(Event {
+                                        id: sub.id,
+                                        msg: EventMsg::Warning {
+                                            message: format!(
+                                                "No pending approval found for approval_id '{approval_id}' / call_id '{call_id}'"
+                                            ),
+                                        },
+                                    });
+                                }
+                            }
+                            Op::Interrupt => {
+                                if let Some(run) = &active_run {
+                                    run.cancel.cancel();
+                                    approval_broker.abort_all();
+                                }
+                            }
+                            Op::Shutdown => {
+                                if let Some(prev) = active_run.take() {
+                                    prev.cancel.cancel();
+                                    approval_broker.abort_all();
+                                    let _ = prev.handle.await;
+                                }
+                                let _ = event_tx.send(Event {
+                                    id: sub.id,
+                                    msg: EventMsg::ShutdownComplete,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    Some(_) = async {
+                        match &mut active_run {
+                            Some(run) => Some((&mut run.handle).await),
+                            None => None,
+                        }
+                    }, if active_run.is_some() => {
+                        active_run = None;
+                    }
+                }
+            }
+        });
+
+        SessionHandle::from_parts(sub_tx, event_rx, Some(join_handle))
+    }
+}
+
+fn join_user_items(items: &[UserInputItem]) -> String {
+    items
+        .iter()
+        .map(|UserInputItem::Text { text }| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}

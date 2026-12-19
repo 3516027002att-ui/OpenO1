@@ -1,0 +1,49 @@
+{
+  "entry": { "id": "SourceReview", "version": 1 },
+  "limits": { "max_depth": 3, "max_steps": 12 },
+  "roles": [
+    {
+      "id": "SourceReviewer",
+      "archetype": "investigator",
+      "prompt": "只读核对与用户问题相关的源码，区分直接证据与推断。为可核验的发现提供 file_line_citation，并在 remaining_gaps 中列出尚缺的证据。",
+      "scope": {
+        "allowed_tools": ["read_file", "grep_files", "list_dir", "submit_worker_report", "escalate_blocker"],
+        "read_only_only": true,
+        "allow_verification_shell": false,
+        "execution_tier": "tier0_direct_tool"
+      },
+      "output": "report"
+    }
+  ],
+  "workflows": [
+    {
+      "id": "SourceReview",
+      "version": 1,
+      "stages": [
+        {
+          "id": "inspect",
+          "role": "SourceReviewer",
+          "objective": "检查源码，给出可复查的相对路径、起止行号和结论。"
+        },
+        {
+          "id": "follow_up",
+          "depends_on": ["inspect"],
+          "when": { "has_gaps": "inspect" },
+          "invoke": { "id": "Investigation", "version": 1 },
+          "inputs": { "task": { "stage": "inspect" } }
+        },
+        {
+          "id": "review",
+          "role": "SourceReviewer",
+          "depends_on": ["inspect", "follow_up"],
+          "inputs": {
+            "initial": { "stage": "inspect" },
+            "latest": { "first_available": ["follow_up", "inspect"] }
+          },
+          "objective": "复查输入中的发现，汇总有证据支持的结论和仍未解决的问题。"
+        }
+      ],
+      "outputs": ["review"]
+    }
+  ]
+}

@@ -1,0 +1,185 @@
+//! Pearl-white design tokens.
+//!
+//! Concrete values are the implementation's free choice (FRONTEND_SPEC §6);
+//! the mood — warm pearl ground, deep charcoal ink, hairline dividers,
+//! low-saturation iridescence — is fixed.
+
+use std::cell::Cell;
+use std::sync::OnceLock;
+
+use rune::tok::type_;
+use rune::{Color, TextStyle};
+
+use crate::app::state::{Appearance, DisplayPreferences};
+
+/// Window-specific snapshot, also captured by builders which Rune can run
+/// after the root view returns (e.g. virtual rows).
+#[derive(Clone, Copy, Default)]
+pub struct Display {
+    pub local: DisplayPreferences,
+    pub system_reduced_motion: bool,
+    pub system_reduced_transparency: bool,
+}
+
+impl Display {
+    pub fn reduced_motion(self) -> bool {
+        self.local.reduce_motion || self.system_reduced_motion
+    }
+
+    pub fn reduced_transparency(self) -> bool {
+        self.local.reduce_transparency || self.system_reduced_transparency
+    }
+}
+
+thread_local! {
+    static DISPLAY: Cell<Display> = Cell::default();
+}
+
+pub fn display_preferences() -> Display {
+    DISPLAY.get()
+}
+
+pub fn with_display_preferences<T>(display: Display, build: impl FnOnce() -> T) -> T {
+    struct Restore(Display);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DISPLAY.set(self.0);
+        }
+    }
+    let _restore = Restore(DISPLAY.replace(display));
+    build()
+}
+
+pub struct Tokens {
+    pub bg: Color,
+    pub sidebar_bg: Color,
+    pub card: Color,
+    pub text: Color,
+    pub text_secondary: Color,
+    pub text_tertiary: Color,
+    pub separator: Color,
+    /// A transient overlay, never an opaque replacement for a button fill.
+    pub press_overlay: Color,
+    pub accent: Color,
+    pub accent_text: Color,
+    pub accent_soft: Color,
+    pub diff_add_fg: Color,
+    pub diff_add_bg: Color,
+    pub diff_del_fg: Color,
+    pub diff_del_bg: Color,
+    pub warn: Color,
+    pub error: Color,
+    pub success: Color,
+    /// Iridescence stops, used only for focus-level accents.
+    pub iris_a: Color,
+    pub iris_b: Color,
+    pub iris_c: Color,
+}
+
+pub fn tokens() -> &'static Tokens {
+    static TOKENS: [[OnceLock<Tokens>; 2]; 3] = [const { [const { OnceLock::new() }; 2] }; 3];
+    let display = display_preferences();
+    let opaque = display.reduced_transparency();
+    let style = display.local.appearance;
+    TOKENS[style as usize][opaque as usize].get_or_init(|| {
+        let ink = Color::srgb(0x1E1F22);
+        let accent = Color::srgb(0x6E6FB5);
+        let (bg, sidebar_bg) = match style {
+            Appearance::Soft => (Color::srgb(0xFBFAF7), Color::srgb(0xF6F4EF)),
+            Appearance::Vivid => (Color::srgb(0xFAF9FD), Color::srgb(0xEEEDF8)),
+            Appearance::White => (Color::WHITE, Color::srgb(0xF7F7F7)),
+        };
+        let tint = |color: Color, alpha: f32| {
+            if opaque {
+                bg.mix(color, alpha)
+            } else {
+                color.alpha(alpha)
+            }
+        };
+        Tokens {
+            bg,
+            sidebar_bg,
+            card: Color::srgb(0xFFFFFF),
+            text: ink,
+            text_secondary: Color::srgb(0x4D5059),
+            text_tertiary: Color::srgb(0x5B5E66),
+            separator: tint(ink, 0.10),
+            press_overlay: ink.alpha(0.10),
+            accent,
+            accent_text: Color::srgb(0x50518D),
+            accent_soft: tint(accent, 0.12),
+            diff_add_fg: Color::srgb(0x1F7A4D),
+            diff_add_bg: Color::srgb(0xEAF6EF),
+            diff_del_fg: Color::srgb(0xB3261E),
+            diff_del_bg: Color::srgb(0xFCEDEC),
+            warn: Color::srgb(0x815500),
+            error: Color::srgb(0xB3261E),
+            success: Color::srgb(0x14663D),
+            iris_a: Color::srgb(0xA9A6D8),
+            iris_b: Color::srgb(0x9FC4D6),
+            iris_c: Color::srgb(0xD8A9C8),
+        }
+    })
+}
+
+// ---- spacing (4 pt base) -----------------------------------------------------------
+
+pub const S1: f32 = 4.0;
+pub const S2: f32 = 8.0;
+pub const S3: f32 = 12.0;
+pub const S4: f32 = 16.0;
+pub const S6: f32 = 24.0;
+pub const S8: f32 = 32.0;
+
+// ---- radii ------------------------------------------------------------------------
+
+pub const RADIUS_SM: f32 = 6.0;
+pub const RADIUS_MD: f32 = 10.0;
+pub const RADIUS_LG: f32 = 14.0;
+pub const RADIUS_PILL: f32 = 999.0;
+
+// ---- type -------------------------------------------------------------------------
+
+pub fn body() -> TextStyle {
+    type_::BODY
+}
+
+pub fn caption() -> TextStyle {
+    TextStyle::new(11.0, 400.0)
+}
+
+pub fn section() -> TextStyle {
+    TextStyle::new(15.0, 500.0)
+}
+
+pub fn title() -> TextStyle {
+    TextStyle::new(17.0, 600.0)
+}
+
+/// Monospace for code, tokens, budgets and counters.
+pub fn mono() -> TextStyle {
+    TextStyle::new(12.0, 400.0).mono()
+}
+
+/// Tabular digits: every number that changes must use this.
+pub fn tabular(style: TextStyle) -> TextStyle {
+    style.features("'tnum' 1")
+}
+
+// ---- layout -----------------------------------------------------------------------
+
+pub const WINDOW_SIZE: (f32, f32) = (1280.0, 820.0);
+pub const WINDOW_MIN: (f32, f32) = (1040.0, 680.0);
+pub const SIDEBAR_W: f32 = 260.0;
+pub const RIGHT_W: f32 = 360.0;
+pub const COMPRESS_W: f32 = 44.0;
+pub const COMPRESS_ICON_W: f32 = 28.0;
+pub const STAGE_MIN_W: f32 = 520.0;
+/// Below this width the compression strip collapses to icons.
+pub const COMPRESS_COLLAPSE_BELOW: f32 = 1180.0;
+/// Below this width the right panel becomes a drawer.
+pub const RIGHT_DRAWER_BELOW: f32 = 1100.0;
+
+/// Global shortcut for local screen capture. Deliberately different from the
+/// daemon's `Ctrl+Alt+Esc` emergency-stop hotkey.
+pub const SCREENSHOT_ACCELERATOR: &str = "Ctrl+Alt+S";

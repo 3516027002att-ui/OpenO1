@@ -1,0 +1,419 @@
+use std::path::PathBuf;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::items::TokenUsage;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalPolicy {
+    Never,
+    #[default]
+    OnRequest,
+    OnFailure,
+    UnlessTrusted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum SandboxPolicy {
+    ReadOnly,
+    WorkspaceWrite {
+        #[serde(default)]
+        writable_roots: Vec<PathBuf>,
+        #[serde(default)]
+        network_access: bool,
+    },
+    DangerFullAccess,
+}
+
+impl Default for SandboxPolicy {
+    fn default() -> Self {
+        Self::WorkspaceWrite {
+            writable_roots: Vec::new(),
+            network_access: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    Approved,
+    ApprovedForSession,
+    Denied,
+    Abort,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrchestrationProfileKind {
+    #[default]
+    Standard,
+    Boost,
+    /// Deep multi-agent orchestration and Swarm path. This is the canonical
+    /// replacement for the historical `deep_research` profile.
+    #[serde(alias = "deep_research", alias = "deep-research")]
+    Pro,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WorkerControlAction {
+    Pause,
+    Resume,
+    Cancel,
+    Steer { guidance: String },
+}
+
+/// Wire protocol dialect for LLM provider requests and responses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderDialect {
+    #[default]
+    OpenAiCompatible,
+    DeepSeek,
+    OpenAiResponses,
+}
+
+/// Unified 3-tier permission model across all capability domains (PRD §6.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionTier {
+    ReadOnly,
+    #[default]
+    Restricted,
+    FullAccess,
+}
+
+/// First-class capability domains mounted via DSH `CapabilityPackage`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityKind {
+    Workspace,
+    Shell,
+    Web,
+    Browser,
+    ComputerUse,
+    Math,
+}
+
+impl CapabilityKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Shell => "shell",
+            Self::Web => "web",
+            Self::Browser => "browser",
+            Self::ComputerUse => "computer_use",
+            Self::Math => "math",
+        }
+    }
+}
+
+/// Fine-grained capability permission policy aligned with the 3-tier model (PRD §6.4).
+/// Under `Restricted` (default), read-only web search/fetch is allowed by default with
+/// post-DNS IP SSRF protection enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityPolicy {
+    #[serde(default)]
+    pub permission_tier: PermissionTier,
+    #[serde(default = "default_true")]
+    pub allow_workspace_read: bool,
+    #[serde(default = "default_true")]
+    pub allow_workspace_write: bool,
+    #[serde(default = "default_true")]
+    pub allow_shell: bool,
+    /// Read-only web search and fetch (subject to post-DNS IP SSRF guard).
+    #[serde(default = "default_true")]
+    pub allow_web_read: bool,
+    /// Outbound mutating HTTP requests / uploads.
+    #[serde(default)]
+    pub allow_web_write: bool,
+    /// Read-only headless browser inspection and screenshots.
+    #[serde(default = "default_true")]
+    pub allow_browser_read: bool,
+    /// Interactive browser mutations (form submission, clicks, downloads, logins).
+    #[serde(default)]
+    pub allow_browser_interact: bool,
+    /// Read-only desktop screenshot and window/UI-tree inspection.
+    #[serde(default)]
+    pub allow_desktop_screen_read: bool,
+    /// Explicit opt-in for Windows Computer-Use input injection (required even under `FullAccess`).
+    #[serde(default)]
+    pub allow_computer_use: bool,
+    #[serde(default = "default_true")]
+    pub allow_math: bool,
+    /// Block private, loopback, and link-local IP ranges after DNS resolution.
+    #[serde(default = "default_true")]
+    pub enforce_ssrf_guard: bool,
+    /// Always block outbound web/browser requests targeting `openo1d`'s own loopback port.
+    #[serde(default = "default_true")]
+    pub block_daemon_loopback: bool,
+    /// Optional domain allowlist (if non-empty, only listed hosts or subdomains are permitted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+    /// Optional domain denylist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_domains: Vec<String>,
+}
+
+impl Default for CapabilityPolicy {
+    fn default() -> Self {
+        Self::for_restricted()
+    }
+}
+
+impl CapabilityPolicy {
+    pub fn from_tier(tier: PermissionTier) -> Self {
+        match tier {
+            PermissionTier::ReadOnly => Self::for_read_only(),
+            PermissionTier::Restricted => Self::for_restricted(),
+            PermissionTier::FullAccess => Self::for_full_access(),
+        }
+    }
+
+    pub fn for_read_only() -> Self {
+        Self {
+            permission_tier: PermissionTier::ReadOnly,
+            allow_workspace_read: true,
+            allow_workspace_write: false,
+            allow_shell: true,
+            allow_web_read: true,
+            allow_web_write: false,
+            allow_browser_read: true,
+            allow_browser_interact: false,
+            allow_desktop_screen_read: false,
+            allow_computer_use: false,
+            allow_math: true,
+            enforce_ssrf_guard: true,
+            block_daemon_loopback: true,
+            allowed_domains: Vec::new(),
+            denied_domains: Vec::new(),
+        }
+    }
+
+    pub fn for_restricted() -> Self {
+        Self {
+            permission_tier: PermissionTier::Restricted,
+            allow_workspace_read: true,
+            allow_workspace_write: true,
+            allow_shell: true,
+            allow_web_read: true,
+            allow_web_write: false,
+            allow_browser_read: true,
+            allow_browser_interact: false,
+            allow_desktop_screen_read: false,
+            allow_computer_use: false,
+            allow_math: true,
+            enforce_ssrf_guard: true,
+            block_daemon_loopback: true,
+            allowed_domains: Vec::new(),
+            denied_domains: Vec::new(),
+        }
+    }
+
+    pub fn for_full_access() -> Self {
+        Self {
+            permission_tier: PermissionTier::FullAccess,
+            allow_workspace_read: true,
+            allow_workspace_write: true,
+            allow_shell: true,
+            allow_web_read: true,
+            allow_web_write: true,
+            allow_browser_read: true,
+            allow_browser_interact: true,
+            allow_desktop_screen_read: true,
+            allow_computer_use: false,
+            allow_math: true,
+            enforce_ssrf_guard: true,
+            block_daemon_loopback: true,
+            allowed_domains: Vec::new(),
+            denied_domains: Vec::new(),
+        }
+    }
+
+    pub fn with_computer_use(mut self, enabled: bool) -> Self {
+        self.allow_computer_use = enabled;
+        if enabled {
+            self.allow_desktop_screen_read = true;
+        }
+        self
+    }
+
+    pub fn to_sandbox_policy(&self) -> SandboxPolicy {
+        match self.permission_tier {
+            PermissionTier::ReadOnly => SandboxPolicy::ReadOnly,
+            PermissionTier::Restricted => SandboxPolicy::WorkspaceWrite {
+                writable_roots: Vec::new(),
+                network_access: self.allow_web_read,
+            },
+            PermissionTier::FullAccess => SandboxPolicy::DangerFullAccess,
+        }
+    }
+
+    pub fn to_approval_policy(&self) -> ApprovalPolicy {
+        match self.permission_tier {
+            PermissionTier::FullAccess => ApprovalPolicy::Never,
+            PermissionTier::ReadOnly | PermissionTier::Restricted => ApprovalPolicy::OnRequest,
+        }
+    }
+
+    pub const fn is_capability_enabled(&self, kind: CapabilityKind) -> bool {
+        match kind {
+            CapabilityKind::Workspace => self.allow_workspace_read || self.allow_workspace_write,
+            CapabilityKind::Shell => self.allow_shell,
+            CapabilityKind::Web => self.allow_web_read || self.allow_web_write,
+            CapabilityKind::Browser => self.allow_browser_read || self.allow_browser_interact,
+            CapabilityKind::ComputerUse => {
+                self.allow_desktop_screen_read || self.allow_computer_use
+            }
+            CapabilityKind::Math => self.allow_math,
+        }
+    }
+
+    pub fn is_domain_allowed(&self, host: &str) -> bool {
+        let host_lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host_lower.is_empty() {
+            return false;
+        }
+        let matches_rule = |rule: &str| {
+            let r = rule.trim().trim_end_matches('.').to_ascii_lowercase();
+            !r.is_empty()
+                && (host_lower == r
+                    || (host_lower.len() > r.len()
+                        && host_lower.ends_with(&r)
+                        && host_lower.as_bytes()[host_lower.len() - r.len() - 1] == b'.'))
+        };
+        if self.denied_domains.iter().any(|r| matches_rule(r)) {
+            return false;
+        }
+        if self.allowed_domains.is_empty() {
+            return true;
+        }
+        self.allowed_domains.iter().any(|r| matches_rule(r))
+    }
+}
+
+/// Three-mode token budget contract for Work & Boost runs (PRD §5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "limit", rename_all = "snake_case")]
+pub enum BudgetMode {
+    OutputTokens(u64),
+    TotalTokens(u64),
+    Unlimited,
+}
+
+impl Default for BudgetMode {
+    fn default() -> Self {
+        Self::TotalTokens(200_000)
+    }
+}
+
+impl BudgetMode {
+    pub const fn is_exceeded(self, usage: TokenUsage) -> bool {
+        match self {
+            Self::OutputTokens(limit) => usage.output_tokens >= limit,
+            Self::TotalTokens(limit) => {
+                let total = if usage.total_tokens > 0 {
+                    usage.total_tokens
+                } else {
+                    usage.input_tokens.saturating_add(usage.output_tokens)
+                };
+                total >= limit
+            }
+            Self::Unlimited => false,
+        }
+    }
+
+    pub const fn remaining(self, usage: TokenUsage) -> Option<u64> {
+        match self {
+            Self::OutputTokens(limit) => Some(limit.saturating_sub(usage.output_tokens)),
+            Self::TotalTokens(limit) => {
+                let total = if usage.total_tokens > 0 {
+                    usage.total_tokens
+                } else {
+                    usage.input_tokens.saturating_add(usage.output_tokens)
+                };
+                Some(limit.saturating_sub(total))
+            }
+            Self::Unlimited => None,
+        }
+    }
+
+    /// Returns consumed fraction in basis points (`0..=10000`), or `None` for `Unlimited`.
+    pub const fn consumed_bps(self, usage: TokenUsage) -> Option<u16> {
+        let (used, limit) = match self {
+            Self::OutputTokens(limit) => (usage.output_tokens, limit),
+            Self::TotalTokens(limit) => {
+                let total = if usage.total_tokens > 0 {
+                    usage.total_tokens
+                } else {
+                    usage.input_tokens.saturating_add(usage.output_tokens)
+                };
+                (total, limit)
+            }
+            Self::Unlimited => return None,
+        };
+        if limit == 0 {
+            return Some(10_000);
+        }
+        let bps = ((used as u128).saturating_mul(10_000)) / (limit as u128);
+        if bps > 10_000 {
+            Some(10_000)
+        } else {
+            Some(bps as u16)
+        }
+    }
+}
+
+/// Machine-wide desktop Computer-Use input lease state (PRD §5.1, §6.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DesktopLeaseState {
+    #[default]
+    Free,
+    Held {
+        lease_id: String,
+        holder_work_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder_worker_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_id: Option<String>,
+        acquired_at_ms: u64,
+        expires_at_ms: u64,
+    },
+    EmergencyStopped {
+        /// Opaque identifier of this particular stop. Legacy snapshots may
+        /// omit it, but cannot authorize a reset.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        stop_id: String,
+        stopped_at_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_holder_work_id: Option<String>,
+        reason: String,
+    },
+}

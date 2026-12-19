@@ -8,5 +8,9 @@ graphify-out/
 **/graphify-out/
 raw/
 
-# local docs - not tracked
-docs/
+# Rust build artifacts
+/target/
+# Desktop frontend is an independent Cargo workspace with its own target dir
+/apps/desktop/target/
+# Locally copied desktop binary (debug build is >100 MB)
+/OpenO1.exe

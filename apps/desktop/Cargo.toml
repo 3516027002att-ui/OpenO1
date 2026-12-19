@@ -1,0 +1,59 @@
+[package]
+name = "openo1-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace]
+resolver = "3"
+
+# The shipped executable is OpenO1.exe; the package keeps its crate name.
+[[bin]]
+name = "OpenO1"
+path = "src/main.rs"
+
+[dependencies]
+# Rune UI framework, pinned to the compatibility baseline revision.
+# `segmenter-dictionaries` ships the ICU word dictionaries so Chinese/Japanese
+# text breaks correctly (the product is Chinese-first).
+rune = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", features = ["segmenter-dictionaries"] }
+# Official Rune component layer (themable controls, markdown, diff, rolling numbers).
+# Same git URL + same revision as the main crate, per FRONTEND_SPEC §1.
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", features = ["markdown"] }
+# Dev-only frame-time diagnostics; never enabled in release builds.
+rune-perf-monitor = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", optional = true }
+# Supplies the per-UI-thread allocation traffic consumed by WindowMonitor.
+procwatch = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", optional = true }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# REST stays on the blocking loopback client. SSE uses the HTTP/1.1 protocol
+# library and an interruptible socket wait on the existing Rune worker.
+ureq = { version = "2", default-features = false }
+ureq-proto = { version = "0.7.2", default-features = false, features = ["client"] }
+mio = { version = "1.2", default-features = false, features = ["net", "os-poll"] }
+# Keep raw SSE bytes (Trace) and REST request headers (Debug) out of logs
+# even when a dependency installs a verbose logger in a debug build.
+log = { version = "0.4", features = ["max_level_info"] }
+
+# PNG encoding for local screen capture (pure Rust).
+png = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+default = []
+perf = ["dep:rune-perf-monitor", "dep:procwatch"]
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }

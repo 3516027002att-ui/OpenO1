@@ -1,0 +1,71 @@
+[workspace]
+members = [
+    "crates/protocol",
+    "crates/apply-patch",
+    "crates/tools",
+    "crates/core",
+    "crates/heraclitus",
+    "crates/storage",
+    "crates/runtime",
+    "crates/daemon",
+    "crates/cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+openo1-protocol = { path = "crates/protocol" }
+openo1-apply-patch = { path = "crates/apply-patch" }
+openo1-tools = { path = "crates/tools" }
+openo1-core = { path = "crates/core" }
+openo1-heraclitus = { path = "crates/heraclitus" }
+openo1-storage = { path = "crates/storage" }
+openo1-runtime = { path = "crates/runtime" }
+
+anyhow = "1.0"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4.5", features = ["derive"] }
+futures = "0.3"
+globset = "0.4"
+http = "1"
+ignore = "0.4"
+pretty_assertions = "1.4"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+similar = "2.7"
+tempfile = "3.20"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite = "0.26"
+tokio-util = "0.7"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1.16", features = ["v4"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
