@@ -3,9 +3,10 @@
 use rune::{El, TextEdit, col, el, row, text, text_input};
 
 use crate::api::dto::{
-    ModelProviderKind, ModelProviderView, PutModelBindingsRequest, StoredProviderDialect,
-    UpsertModelBinding, UpsertModelProvider,
+    ModelProviderKind, ModelProviderView, PutModelBindingsRequest, ReasoningEffort,
+    StoredProviderDialect, UpsertModelBinding, UpsertModelProvider,
 };
+use crate::app::panels::PanelRead;
 use crate::app::{Command, ConnPhase, ToastKind};
 use crate::ui::Root;
 use crate::ui::state::ProviderForm;
@@ -72,6 +73,9 @@ fn providers(root: &Root) -> El {
         let busy = root.app.models.provider_write_pending;
         let test_id = provider.id.clone();
         let delete_id = provider.id.clone();
+        let testing = root
+            .app
+            .panel_read_pending(&PanelRead::ProviderTest(provider.id.clone()));
         let key_state = if provider.has_api_key {
             provider
                 .api_key_hint
@@ -102,7 +106,7 @@ fn providers(root: &Root) -> El {
                                 .grow(1.0),
                         )
                         .child(
-                            text(format!("{:?}", provider.kind))
+                            text(kind_label(provider.kind))
                                 .font(tokens::caption())
                                 .color(t.text_tertiary),
                         )
@@ -117,13 +121,18 @@ fn providers(root: &Root) -> El {
                             el().role("button")
                                 .label("测试连通性")
                                 .focusable(true)
+                                .disabled(testing)
                                 .h(20.0)
                                 .px(tokens::S2)
                                 .center()
                                 .radius(tokens::RADIUS_SM)
                                 .press(t.press_overlay)
                                 .press_scale(motion::PRESS_SCALE)
-                                .child(text("测试").font(tokens::caption()).color(t.text_secondary))
+                                .child(
+                                    text(if testing { "测试中…" } else { "测试" })
+                                        .font(tokens::caption())
+                                        .color(t.text_secondary),
+                                )
                                 .on_press(move |root: &mut Root| {
                                     adapter::dispatch(
                                         root,
@@ -220,7 +229,12 @@ fn edit_provider(root: &mut Root, generation: u64, id: &str, updated_at_ms: u64)
         base_url: TextEdit::new(record.base_url.clone()),
         models: TextEdit::new(record.models.join(", ")),
         default_model: TextEdit::new(record.default_model.clone()),
+        kind: record.kind,
         dialect: record.dialect.clone(),
+        supports_vision: record.supports_vision,
+        supports_reasoning: record.supports_reasoning,
+        supports_tools: record.supports_tools,
+        enabled: record.enabled,
         ..Default::default()
     };
     replace_form(root, form);
@@ -330,11 +344,35 @@ fn provider_form(root: &Root) -> El {
         );
     }
 
-    let dialect_label = format!("方言：{:?}", form.dialect);
-    let dialect = if form
-        .original
-        .as_ref()
-        .is_none_or(|p| p.kind == ModelProviderKind::Llm)
+    let kind_bar = if !editing {
+        let mut kb = row().gap(tokens::S1).items_center();
+        for (kind, label) in [
+            (ModelProviderKind::Llm, "LLM"),
+            (ModelProviderKind::Search, "Search"),
+            (ModelProviderKind::ImageGen, "Image"),
+        ] {
+            kb = kb.child(
+                widgets::chip(label, form.kind == kind, move |root| {
+                    if let Some(form) = active_form(root, generation) {
+                        form.kind = kind;
+                        form.dialect = match kind {
+                            ModelProviderKind::Llm => StoredProviderDialect::OpenAiCompatible,
+                            ModelProviderKind::Search => StoredProviderDialect::Tavily,
+                            ModelProviderKind::ImageGen => StoredProviderDialect::CustomHttp,
+                        };
+                    }
+                })
+                .h(24.0)
+                .px(tokens::S2),
+            );
+        }
+        kb
+    } else {
+        row().child(widgets::caption(&format!("类型：{}", kind_label(form.kind))))
+    };
+
+    let dialect_label = format!("方言：{}", dialect_name(&form.dialect));
+    let dialect = if form.kind == ModelProviderKind::Llm
         && matches!(
             form.dialect,
             StoredProviderDialect::OpenAiCompatible
@@ -352,11 +390,67 @@ fn provider_form(root: &Root) -> El {
                 };
             }
         })
+    } else if form.kind == ModelProviderKind::Search {
+        widgets::chip(&dialect_label, false, move |root| {
+            if let Some(form) = active_form(root, generation) {
+                use StoredProviderDialect::*;
+                form.dialect = match form.dialect {
+                    Tavily => Brave,
+                    Brave => Exa,
+                    Exa => Searxng,
+                    Searxng => CustomHttp,
+                    _ => Tavily,
+                };
+            }
+        })
     } else {
-        // Search and image providers keep their own dialect and hidden configuration.
         widgets::caption(&dialect_label)
     };
+    let flags_bar = row()
+        .gap(tokens::S1)
+        .flex_wrap()
+        .child(
+            widgets::chip("视觉", form.supports_vision, move |root| {
+                if let Some(form) = active_form(root, generation) {
+                    form.supports_vision = !form.supports_vision;
+                }
+            })
+            .h(24.0)
+            .px(tokens::S2),
+        )
+        .child(
+            widgets::chip("推理", form.supports_reasoning, move |root| {
+                if let Some(form) = active_form(root, generation) {
+                    form.supports_reasoning = !form.supports_reasoning;
+                }
+            })
+            .h(24.0)
+            .px(tokens::S2),
+        )
+        .child(
+            widgets::chip("工具", form.supports_tools, move |root| {
+                if let Some(form) = active_form(root, generation) {
+                    form.supports_tools = !form.supports_tools;
+                }
+            })
+            .h(24.0)
+            .px(tokens::S2),
+        )
+        .child(
+            widgets::chip(
+                if form.enabled { "已启用" } else { "已禁用" },
+                form.enabled,
+                move |root| {
+                    if let Some(form) = active_form(root, generation) {
+                        form.enabled = !form.enabled;
+                    }
+                },
+            )
+            .h(24.0)
+            .px(tokens::S2),
+        );
     panel
+        .child(kind_bar)
         .child(field(root, "name", "名称", |f| &mut f.name, &form.name))
         .child(field(
             root,
@@ -406,6 +500,7 @@ fn provider_form(root: &Root) -> El {
                     active_form(root, generation).map(|f| &mut f.key)
                 }),
         )
+        .child(flags_bar)
         .child(
             row()
                 .gap(tokens::S2)
@@ -492,21 +587,21 @@ fn prepare_provider(root: &mut Root, generation: u64) -> Option<UpsertModelProvi
     let req = UpsertModelProvider {
         id: original.map(|p| p.id.clone()),
         name,
-        kind: original.map_or(ModelProviderKind::Llm, |p| p.kind),
+        kind: form.kind,
         dialect: form.dialect.clone(),
         base_url,
         default_model,
         models,
-        supports_vision: original.is_some_and(|p| p.supports_vision),
-        supports_reasoning: original.is_none_or(|p| p.supports_reasoning),
-        supports_tools: original.is_none_or(|p| p.supports_tools),
+        supports_vision: form.supports_vision,
+        supports_reasoning: form.supports_reasoning,
+        supports_tools: form.supports_tools,
         // API §4.4: null preserves the old key, an empty string would erase it.
         api_key: (!key.is_empty()).then(|| key.to_owned()),
         extra_headers: original
             .map(|p| p.extra_headers.clone())
             .unwrap_or_default(),
         search_config: original.map_or_else(|| serde_json::json!({}), |p| p.search_config.clone()),
-        enabled: original.is_none_or(|p| p.enabled),
+        enabled: form.enabled,
     };
     form.key = TextEdit::new("");
     // Retire the input and click handlers from this particular render even
@@ -533,8 +628,15 @@ fn bindings(root: &Root) -> El {
     let t = tokens::tokens();
     let mut list = col().key("bindings").w_full().gap(tokens::S1);
     list = list.child(widgets::caption("角色绑定"));
+    if !root.app.models.bindings_ready && root.app.models.bindings.is_empty() {
+        return list.child(widgets::caption("正在加载角色绑定…"));
+    }
+    if root.app.models.bindings.is_empty() {
+        return list.child(widgets::empty_state("暂无角色绑定", "在下方表单为 chat / work / dream 等角色指定模型"));
+    }
     for binding in &root.app.models.bindings {
         let role = binding.role.clone();
+        let edit_binding = binding.clone();
         list = list.child(
             row()
                 .key(format!("binding-{role}"))
@@ -548,7 +650,7 @@ fn bindings(root: &Root) -> El {
                     text(role.clone())
                         .font(tokens::mono())
                         .color(t.text)
-                        .w(140.0)
+                        .w(120.0)
                         .truncate(),
                 )
                 .child(
@@ -558,6 +660,25 @@ fn bindings(root: &Root) -> El {
                         .truncate()
                         .grow(1.0),
                 )
+                .child(widgets::button("编辑", widgets::Tone::Ghost, move |root| {
+                    root.ui.binding_role = TextEdit::new(edit_binding.role.clone());
+                    root.ui.binding_provider = TextEdit::new(edit_binding.provider_id.clone());
+                    root.ui.binding_model = TextEdit::new(edit_binding.model_id.clone());
+                    root.ui.binding_effort = edit_binding.reasoning_effort;
+                    root.ui.binding_temp_bps = TextEdit::new(
+                        edit_binding
+                            .temperature_bps
+                            .map(|v| v.to_string())
+                            .unwrap_or_default(),
+                    );
+                    root.ui.binding_max_tokens = TextEdit::new(
+                        edit_binding
+                            .max_output_tokens
+                            .map(|v| v.to_string())
+                            .unwrap_or_default(),
+                    );
+                    root.ui.binding_params_explicit = Some(edit_binding.role.clone());
+                }))
                 .child(
                     el().role("button")
                         .label("删除绑定")
@@ -578,34 +699,147 @@ fn bindings(root: &Root) -> El {
     list
 }
 
+fn kind_label(kind: ModelProviderKind) -> &'static str {
+    match kind {
+        ModelProviderKind::Llm => "LLM",
+        ModelProviderKind::Search => "搜索",
+        ModelProviderKind::ImageGen => "图像生成",
+    }
+}
+
+fn dialect_name(dialect: &StoredProviderDialect) -> &'static str {
+    match dialect {
+        StoredProviderDialect::OpenAiCompatible => "OpenAI 兼容",
+        StoredProviderDialect::DeepSeek => "DeepSeek",
+        StoredProviderDialect::OpenAiResponses => "OpenAI Responses",
+        StoredProviderDialect::Tavily => "Tavily",
+        StoredProviderDialect::Brave => "Brave",
+        StoredProviderDialect::Exa => "Exa",
+        StoredProviderDialect::Searxng => "SearXNG",
+        StoredProviderDialect::CustomHttp => "自定义 HTTP",
+    }
+}
+
+#[cfg(test)]
 fn prepare_binding(root: &Root) -> Option<UpsertModelBinding> {
+    parse_binding(root).ok()
+}
+
+fn parse_binding(root: &Root) -> Result<UpsertModelBinding, &'static str> {
     let ui = &root.ui;
-    if [&ui.binding_role, &ui.binding_provider, &ui.binding_model]
-        .into_iter()
-        .any(TextEdit::is_composing)
+    if [
+        &ui.binding_role,
+        &ui.binding_provider,
+        &ui.binding_model,
+        &ui.binding_temp_bps,
+        &ui.binding_max_tokens,
+    ]
+    .into_iter()
+    .any(TextEdit::is_composing)
     {
-        return None;
+        return Err("请先确认输入法中的文字");
     }
     let role = ui.binding_role.text.trim();
     let provider_id = ui.binding_provider.text.trim();
     let model_id = ui.binding_model.text.trim();
     if role.is_empty() || provider_id.is_empty() || model_id.is_empty() {
-        return None;
+        return Err("角色、供应商和模型均不能为空");
     }
-    // The server replaces all fields for this role, including nullable settings.
-    let previous = root.app.models.bindings.iter().find(|b| b.role == role);
-    Some(UpsertModelBinding {
+    let explicit = ui.binding_params_explicit.as_deref() == Some(role);
+    // Preserve previous nullable parameters only for quick rebinding when the
+    // user has not explicitly opened or edited parameters for this role.
+    let previous = (!explicit)
+        .then(|| root.app.models.bindings.iter().find(|b| b.role == role))
+        .flatten();
+    let temp = ui.binding_temp_bps.text.trim();
+    let temperature_bps = if temp.is_empty() {
+        previous.and_then(|b| b.temperature_bps)
+    } else {
+        let v = temp
+            .parse::<u16>()
+            .map_err(|_| "温度(bps)须为 0–20000 的整数")?;
+        if v > 20_000 {
+            return Err("温度(bps)须为 0–20000 的整数");
+        }
+        Some(v)
+    };
+    let max_tok = ui.binding_max_tokens.text.trim();
+    let max_output_tokens = if max_tok.is_empty() {
+        previous.and_then(|b| b.max_output_tokens)
+    } else {
+        let v = max_tok
+            .parse::<u64>()
+            .map_err(|_| "最大输出 Token 须为正整数")?;
+        if v == 0 {
+            return Err("最大输出 Token 须为正整数");
+        }
+        Some(v)
+    };
+    let reasoning_effort = if explicit {
+        ui.binding_effort
+    } else {
+        ui.binding_effort
+            .or_else(|| previous.and_then(|b| b.reasoning_effort))
+    };
+    Ok(UpsertModelBinding {
         role: role.to_owned(),
         provider_id: provider_id.to_owned(),
         model_id: model_id.to_owned(),
-        reasoning_effort: previous.and_then(|b| b.reasoning_effort),
-        temperature_bps: previous.and_then(|b| b.temperature_bps),
-        max_output_tokens: previous.and_then(|b| b.max_output_tokens),
+        reasoning_effort,
+        temperature_bps,
+        max_output_tokens,
     })
 }
 
 fn binding_form(root: &Root) -> El {
     let t = tokens::tokens();
+    let current_role = root.ui.binding_role.text.trim();
+    let mut role_chips = row().gap(tokens::S1).flex_wrap();
+    for role in ["chat", "work", "dream", "vision", "search", "image"] {
+        role_chips = role_chips.child(
+            widgets::chip(role, current_role == role, move |root| {
+                root.ui.binding_role = TextEdit::new(role);
+            })
+            .h(22.0)
+            .px(tokens::S2),
+        );
+    }
+    let current_prov = root.ui.binding_provider.text.trim();
+    let mut prov_chips = row().gap(tokens::S1).flex_wrap();
+    for p in &root.app.models.providers {
+        let pid = p.id.clone();
+        let def_model = p.default_model.clone();
+        prov_chips = prov_chips.child(
+            widgets::chip(&p.name, current_prov == p.id, move |root| {
+                root.ui.binding_provider = TextEdit::new(pid.clone());
+                if !def_model.is_empty() {
+                    root.ui.binding_model = TextEdit::new(def_model.clone());
+                }
+            })
+            .h(22.0)
+            .px(tokens::S2),
+        );
+    }
+    let mut model_chips = row().gap(tokens::S1).flex_wrap();
+    if let Some(p) = provider_by_id(root, current_prov) {
+        let cur_model = root.ui.binding_model.text.trim();
+        for m in p.models.iter().take(8) {
+            let mid = m.clone();
+            model_chips = model_chips.child(
+                widgets::chip(m, cur_model == m, move |root| {
+                    root.ui.binding_model = TextEdit::new(mid.clone());
+                })
+                .h(22.0)
+                .px(tokens::S2),
+            );
+        }
+    }
+    let effort_label = match root.ui.binding_effort {
+        None => "思考：默认",
+        Some(ReasoningEffort::Low) => "思考：低",
+        Some(ReasoningEffort::Medium) => "思考：中",
+        Some(ReasoningEffort::High) => "思考：高",
+    };
     col()
         .key("binding-form")
         .w_full()
@@ -615,6 +849,9 @@ fn binding_form(root: &Root) -> El {
         .fill(t.card)
         .border(1.0, t.separator)
         .child(widgets::section_title("绑定角色"))
+        .child(role_chips)
+        .child(prov_chips)
+        .child(model_chips)
         .child(
             row()
                 .gap(tokens::S2)
@@ -635,7 +872,7 @@ fn binding_form(root: &Root) -> El {
                     text_input(&root.ui.binding_provider, tokens::body())
                         .key("binding-provider")
                         .label("供应商 ID")
-                        .placeholder("prov_…", t.text_tertiary)
+                        .placeholder("选择上方供应商或输入 ID", t.text_tertiary)
                         .color(t.text)
                         .h(28.0)
                         .px(tokens::S2)
@@ -656,13 +893,77 @@ fn binding_form(root: &Root) -> El {
                         .fill(t.bg)
                         .grow(1.0)
                         .on_edit(|root: &mut Root| &mut root.ui.binding_model),
+                ),
+        )
+        .child(
+            row()
+                .gap(tokens::S2)
+                .items_center()
+                .flex_wrap()
+                .child(
+                    widgets::chip(effort_label, false, |root| {
+                        let role = root.ui.binding_role.text.trim().to_owned();
+                        if !role.is_empty() {
+                            root.ui.binding_params_explicit = Some(role);
+                        }
+                        root.ui.binding_effort = match root.ui.binding_effort {
+                            None => Some(ReasoningEffort::Low),
+                            Some(ReasoningEffort::Low) => Some(ReasoningEffort::Medium),
+                            Some(ReasoningEffort::Medium) => Some(ReasoningEffort::High),
+                            Some(ReasoningEffort::High) => None,
+                        };
+                    })
+                    .h(24.0),
                 )
-                .child(widgets::button(
-                    "绑定",
-                    widgets::Tone::Primary,
-                    |root: &mut Root| {
-                        let Some(binding) = prepare_binding(root) else {
+                .child(
+                    text_input(&root.ui.binding_temp_bps, tokens::caption())
+                        .label("温度(bps)")
+                        .placeholder("温度 bps (0-20000)", t.text_tertiary)
+                        .color(t.text)
+                        .h(26.0)
+                        .px(tokens::S2)
+                        .radius(tokens::RADIUS_SM)
+                        .fill(t.bg)
+                        .w(140.0)
+                        .on_edit(|root: &mut Root| {
+                            let role = root.ui.binding_role.text.trim().to_owned();
+                            if !role.is_empty() {
+                                root.ui.binding_params_explicit = Some(role);
+                            }
+                            &mut root.ui.binding_temp_bps
+                        }),
+                )
+                .child(
+                    text_input(&root.ui.binding_max_tokens, tokens::caption())
+                        .label("最大输出 Token")
+                        .placeholder("最大输出 token", t.text_tertiary)
+                        .color(t.text)
+                        .h(26.0)
+                        .px(tokens::S2)
+                        .radius(tokens::RADIUS_SM)
+                        .fill(t.bg)
+                        .w(140.0)
+                        .on_edit(|root: &mut Root| {
+                            let role = root.ui.binding_role.text.trim().to_owned();
+                            if !role.is_empty() {
+                                root.ui.binding_params_explicit = Some(role);
+                            }
+                            &mut root.ui.binding_max_tokens
+                        }),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    widgets::button("绑定", widgets::Tone::Primary, |root: &mut Root| {
+                        if !root.app.models.bindings_ready {
+                            root.app.toast(ToastKind::Warning, "角色绑定尚未加载完成，请稍候");
                             return;
+                        }
+                        let binding = match parse_binding(root) {
+                            Ok(b) => b,
+                            Err(msg) => {
+                                root.app.toast(ToastKind::Warning, msg);
+                                return;
+                            }
                         };
                         adapter::dispatch(
                             root,
@@ -672,8 +973,9 @@ fn binding_form(root: &Root) -> El {
                                 },
                             },
                         );
-                    },
-                )),
+                    })
+                    .disabled(!root.app.models.bindings_ready),
+                ),
         )
 }
 

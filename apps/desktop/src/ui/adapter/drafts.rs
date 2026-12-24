@@ -369,7 +369,9 @@ impl PendingSend {
                 // The daemon serializes non-image uploads as ContentItem::Text.
                 // Match the complete id field, never a substring of a file name.
                 let actual = match item {
-                    ContentItem::ImageArtifact { artifact_id, .. } => Some(artifact_id.as_str()),
+                    ContentItem::ImageArtifact { artifact_id, .. }
+                    | ContentItem::FileArtifact { artifact_id, .. } => Some(artifact_id.as_str()),
+                    ContentItem::ExternalMediaPlaceholder { .. } => None,
                     ContentItem::Text { text } => text.strip_prefix("[Attached Artifact: id=")
                         .and_then(|rest| rest.split_once(" mime=")).map(|(id, _)| id),
                 };
@@ -614,6 +616,21 @@ pub(super) fn pump_uploads(root: &mut Root) -> bool {
 }
 
 pub(super) fn capture_screen(root: &mut Root) {
+    capture_with(root, platform::capture_primary_screen);
+}
+
+pub fn capture_virtual_screen(root: &mut Root) {
+    capture_with(root, platform::capture_virtual_desktop);
+}
+
+pub fn capture_region_screen(root: &mut Root, x: i32, y: i32, width: u32, height: u32) {
+    capture_with(root, move || platform::capture_region(x, y, width, height));
+}
+
+fn capture_with<F>(root: &mut Root, grab: F)
+where
+    F: FnOnce() -> Result<platform::ScreenCapture, platform::CaptureError> + Send + 'static,
+{
     if root.app.capture_pending || root.app.is_preview() { return; }
     bind(root);
     let (Some(handle),Some(client),Some(_),ConnPhase::Ready,None) =
@@ -628,7 +645,7 @@ pub(super) fn capture_screen(root: &mut Root) {
     root.app.capture_pending = true;
     if rune::task::spawn("openo1-capture", move || {
         let response = super::worker_result(|| {
-            let shot = platform::capture_primary_screen()
+            let shot = grab()
                 .map_err(|e| ApiError::Invalid(format!("截屏失败：{e}")))?;
             artifacts::upload_bytes(&client, &shot.png, &name, "image/png")
         });
@@ -640,6 +657,166 @@ pub(super) fn capture_screen(root: &mut Root) {
     }).is_err() {
         root.app.capture_pending = false;
         apply::upload(&mut root.app, id, Err(ApiError::Invalid("无法启动截屏任务".into())));
+    }
+}
+
+pub fn download_artifact(root: &mut Root, artifact_id: String, dest: std::path::PathBuf) {
+    if root.app.is_preview() { return; }
+    let (Some(handle), Some(client)) = (super::handle(), root.app.client.clone()) else {
+        root.app.toast(ToastKind::Warning, "尚未连接守护进程");
+        return;
+    };
+    let label = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| artifact_id.clone());
+    root.app.toast(ToastKind::Info, format!("开始下载 {label}…"));
+    if rune::task::spawn("openo1-download", move || {
+        let res = super::worker_result(|| artifacts::download_to_file(&client, &artifact_id, &dest));
+        handle.update(move |root, tx| {
+            match res {
+                Ok(bytes) => root.app.toast(
+                    ToastKind::Success,
+                    format!("已保存 {label}（{}）", crate::ui::tokens::human_bytes(bytes)),
+                ),
+                Err(e) => root.app.toast(ToastKind::Error, format!("下载失败：{}", e.user_message())),
+            }
+            tx.request_poll();
+        });
+    }).is_err() {
+        root.app.toast(ToastKind::Error, "无法启动下载任务");
+    }
+}
+
+/// Lazily fetch an imported OpenAI historical reasoning archive JSON blob
+/// into the bounded UI cache (strictly isolated from live `recent_reasoning`).
+pub fn fetch_imported_reasoning(root: &mut Root, artifact_id: String) {
+    use crate::ui::state::ImportedArchiveState;
+    if root.app.is_preview() { return; }
+    if matches!(
+        root.ui.imported_reasoning.get(&artifact_id),
+        Some(ImportedArchiveState::Loading | ImportedArchiveState::Loaded(_))
+    ) {
+        return;
+    }
+    let (Some(handle), Some(client)) = (super::handle(), root.app.client.clone()) else {
+        root.ui.imported_reasoning.insert(
+            artifact_id,
+            ImportedArchiveState::Error("尚未连接守护进程".into()),
+        );
+        return;
+    };
+    if root.ui.imported_reasoning.len() >= 16 {
+        // Evict one settled, collapsed entry first so expanded archives stay visible.
+        let evict_key = root
+            .ui
+            .imported_reasoning
+            .iter()
+            .find(|(id, state)| {
+                !matches!(state, ImportedArchiveState::Loading)
+                    && !root.ui.expanded_imported_reasoning.contains(*id)
+            })
+            .or_else(|| {
+                root.ui
+                    .imported_reasoning
+                    .iter()
+                    .find(|(_, state)| !matches!(state, ImportedArchiveState::Loading))
+            })
+            .map(|(id, _)| id.clone());
+        if let Some(id) = evict_key {
+            root.ui.imported_reasoning.remove(&id);
+        }
+    }
+    root.ui
+        .imported_reasoning
+        .insert(artifact_id.clone(), ImportedArchiveState::Loading);
+    let key = artifact_id.clone();
+    let fetch_id = artifact_id.clone();
+    if rune::task::spawn("openo1-imported-reasoning", move || {
+        let res = super::worker_result(|| {
+            let bytes = client.get_bytes_limited(
+                &format!("/v1/artifacts/{fetch_id}"),
+                &[],
+                2 * 1024 * 1024,
+            )?;
+            let text = format_imported_reasoning_archive(&bytes);
+            Ok(text)
+        });
+        handle.update(move |root, tx| {
+            let entry = match res {
+                Ok(text) => ImportedArchiveState::Loaded(text),
+                Err(err) => ImportedArchiveState::Error(err.user_message()),
+            };
+            root.ui.imported_reasoning.insert(key, entry);
+            tx.request_poll();
+        });
+    }).is_err() {
+        root.ui.imported_reasoning.insert(
+            artifact_id,
+            ImportedArchiveState::Error("无法启动归档读取任务".into()),
+        );
+    }
+}
+
+/// Matches the real schema written by `crates/storage/src/openai_import.rs`:
+/// `{ source, items: [{ node_id, content_type, create_time_ms, content }] }`.
+/// For `thoughts`, `content.thoughts` is an array of `{ summary, content }`;
+/// for `reasoning_recap`, `content.content` is the recap string.
+fn format_imported_reasoning_archive(bytes: &[u8]) -> String {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    let mut lines = Vec::new();
+    if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            let ctype = item.get("content_type").and_then(|v| v.as_str()).unwrap_or("");
+            let payload = item.get("content");
+            match ctype {
+                "thoughts" => {
+                    if let Some(thoughts) = payload
+                        .and_then(|p| p.get("thoughts"))
+                        .and_then(|v| v.as_array())
+                    {
+                        for t in thoughts {
+                            let summary = t.get("summary").and_then(|v| v.as_str()).unwrap_or("").trim();
+                            let content = t.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                            if !summary.is_empty() && !content.is_empty() {
+                                lines.push(format!("• {summary}\n{content}"));
+                            } else if !content.is_empty() {
+                                lines.push(content.to_owned());
+                            } else if !summary.is_empty() {
+                                lines.push(format!("• {summary}"));
+                            }
+                        }
+                    }
+                }
+                "reasoning_recap" => {
+                    if let Some(recap) = payload
+                        .and_then(|p| p.get("content"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        lines.push(format!("[摘要] {recap}"));
+                    }
+                }
+                _ => {
+                    if let Some(text) = payload
+                        .and_then(|p| p.get("content"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        lines.push(text.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        serde_json::to_string_pretty(&val).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
+    } else {
+        lines.join("\n\n")
     }
 }
 

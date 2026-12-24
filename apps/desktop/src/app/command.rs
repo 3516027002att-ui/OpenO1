@@ -5,11 +5,11 @@
 //! type and no HTTP detail crosses this boundary.
 
 use crate::api::dto::{
-    CreateChat, CreateMemory, CreateProject, DreamConfig, EditNodeRequest,
+    CreateChat, CreateMemory, CreateProject, CreateProjectMemory, DreamConfig, EditNodeRequest,
     MemoryLayer, MemoryStatus, PatchThinkingThreadRequest, PutModelBindingsRequest, RecallRequest,
     ResolveApprovalRequest, ResumeWorkRequest, RevertNodeRequest, RollbackWorkRequest,
-    StartWorkRequest, UpdateChat, UpdateMemoryPatch, UpsertModelProvider,
-    WorkInjection, WorkerControlAction,
+    StartWorkRequest, UpdateChat, UpdateMemoryPatch, UpdateProject, UpdateProjectMemory,
+    UpsertModelProvider, WorkInjection, WorkerControlAction,
 };
 
 #[derive(Debug, Clone)]
@@ -17,6 +17,7 @@ pub enum Command {
     // ---- connection & system -------------------------------------------------------
     Connect,
     RefreshHealth,
+    RefreshCapabilities,
     LoadLease,
     /// Safety-critical: submitted immediately, no confirmation, no animation wait.
     EmergencyStop {
@@ -31,6 +32,31 @@ pub enum Command {
     },
     CreateProject {
         req: CreateProject,
+    },
+    UpdateProject {
+        project_id: String,
+        req: UpdateProject,
+    },
+    DeleteProject {
+        project_id: String,
+    },
+    LoadProjectMemories {
+        project_id: String,
+        include_inactive: bool,
+    },
+    CreateProjectMemory {
+        project_id: String,
+        req: CreateProjectMemory,
+    },
+    UpdateProjectMemory {
+        project_id: String,
+        memory_id: String,
+        req: UpdateProjectMemory,
+    },
+    DeleteProjectMemory {
+        project_id: String,
+        memory_id: String,
+        expected_version: u64,
     },
     LoadChats {
         project_id: Option<String>,

@@ -10,10 +10,11 @@ use serde_json::Value;
 use crate::api::Client;
 use crate::api::dto::{
     ApprovalResolution, CapabilitiesResponse, Chat, ChatNode, ChatOutlineItem, ChatTreeView,
-    DesktopLeaseState, DreamConfigResponse, DreamRun, HealthResponse, InlineAnnotation,
-    MemoryEntry, MemoryLayer, MemoryMeshEdge, MemoryStatus, ModelBinding, ModelProviderView,
-    OrchestrationProfileKind, PendingApprovalView, Project, ProviderTestResult,
-    ReasoningEffort, RecallHit, ThinkingThread, ThinkingThreadEntry, TokenUsage, WorkRecord,
+    DesktopLeaseState, DreamConfigResponse, DreamRun, DreamRunStatus, HealthResponse,
+    InlineAnnotation, MemoryEntry, MemoryLayer, MemoryMeshEdge, MemoryStatus, ModelBinding,
+    ModelProviderView, OrchestrationProfileKind, PendingApprovalView, Project, ProjectMemory,
+    ProviderTestResult, ReasoningEffort, RecallHit, ThinkingThread, ThinkingThreadEntry,
+    TokenUsage, WorkRecord,
 };
 
 /// How the UI should treat the next commit after a state mutation.
@@ -126,6 +127,13 @@ pub enum RightTab {
 pub struct Nav {
     pub screen: Screen,
     pub project_id: Option<String>,
+    /// When `project_id` is `None`, distinguishes "无项目" from "全部".
+    pub unassigned_only: bool,
+    /// When `true`, the Work panel lists all Works in the selected project
+    /// (or globally if no project is selected), including standalone L2 Works.
+    pub work_scope_project_only: bool,
+    /// Include archived projects and chats in sidebar lists.
+    pub include_archived: bool,
     pub right_tab: RightTab,
 }
 
@@ -433,6 +441,12 @@ pub struct MemoryView {
     pub dream_config: Option<DreamConfigResponse>,
     pub dream_runs: Vec<DreamRun>,
     pub recall_hits: Vec<RecallHit>,
+    pub recall_loading: bool,
+    pub recall_searched: bool,
+    pub recall_error: Option<String>,
+    pub project_memories: Vec<ProjectMemory>,
+    pub project_memories_loading: bool,
+    pub project_memories_error: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -463,11 +477,13 @@ pub struct Toast {
     pub kind: ToastKind,
     pub message: String,
     pub at_ms: u64,
+    pub expires_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ChatWrite {
     Tree,
+    Meta,
     Reaction(String),
     Interrupt(Option<String>),
 }
@@ -560,6 +576,7 @@ pub struct AppState {
     pub chat: ChatView,
     /// Tree receipts and undo groups outlive ChatView (selection and SSE branch changes).
     pub(crate) chat_writes: BTreeMap<(String, ChatWrite), ChatRequest>,
+    pub(crate) project_writes: BTreeMap<String, ChatRequest>,
     pub revert_groups: BTreeMap<String, Vec<RevertGroup>>,
     pub edit_retries: BTreeMap<(String, String, String), RetryEdit>,
     pub composer: Composer,
@@ -592,6 +609,9 @@ pub struct AppState {
     pub emergency_stop_pending: bool,
     pub reset_pending: bool,
     pub capture_pending: bool,
+    pub create_project_pending: bool,
+    pub create_project_daemon: Option<DaemonIdentity>,
+    pub pending_project_name: Option<String>,
     /// Dev-only deterministic preview data for headless scenes. Never present
     /// in release builds and never mixed with real daemon state.
     #[cfg(debug_assertions)]
@@ -623,10 +643,23 @@ impl AppState {
         self.client.as_ref()
     }
 
+    pub fn create_project_busy(&self) -> bool {
+        self.create_project_pending
+            && self
+                .create_project_daemon
+                .as_ref()
+                .is_some_and(|d| d.same_daemon(self))
+    }
+
+    pub fn chat_write_busy(&self, chat_id: &str, kind: ChatWrite) -> bool {
+        self.chat_writes
+            .get(&(chat_id.to_owned(), kind))
+            .is_some_and(|write| write.daemon.same_daemon(self))
+    }
+
     pub fn tree_write_pending(&self, chat_id: &str) -> bool {
         if self.chat_writes.is_empty() { return false; }
-        self.chat_writes.get(&(chat_id.to_owned(), ChatWrite::Tree))
-            .is_some_and(|write| write.daemon.same_daemon(self))
+        self.chat_write_busy(chat_id, ChatWrite::Tree)
     }
 
     pub(crate) fn begin_chat_write(&mut self, key: &(String, ChatWrite)) -> Option<PendingWrite> {
@@ -690,16 +723,69 @@ impl AppState {
 
     pub fn toast(&mut self, kind: ToastKind, message: impl Into<String>) {
         self.next_toast_id = self.next_toast_id.wrapping_add(1);
+        let at_ms = now_ms();
+        let ttl_ms = match kind {
+            ToastKind::Info | ToastKind::Success => 4_000,
+            ToastKind::Warning => 6_000,
+            ToastKind::Error => 8_000,
+        };
         self.toasts.push(Toast {
             id: self.next_toast_id,
             kind,
             message: message.into(),
-            at_ms: now_ms(),
+            at_ms,
+            expires_at_ms: at_ms.saturating_add(ttl_ms),
         });
-        if self.toasts.len() > 6 {
-            let overflow = self.toasts.len() - 6;
+        if self.toasts.len() > 8 {
+            let overflow = self.toasts.len() - 8;
             self.toasts.drain(..overflow);
         }
+    }
+
+    /// Removes expired toasts and returns the earliest remaining expiry (if any).
+    pub fn prune_toasts(&mut self, now: u64) -> Option<u64> {
+        self.toasts.retain(|t| t.expires_at_ms > now);
+        self.toasts.iter().map(|t| t.expires_at_ms).min()
+    }
+
+    pub fn dream_running(&self) -> bool {
+        self.memory
+            .dream_runs
+            .iter()
+            .any(|r| r.status == DreamRunStatus::Running)
+            || self.health.as_ref().is_some_and(|h| h.dream_running)
+    }
+
+    pub(crate) fn begin_project_write(&mut self, project_id: &str) -> Option<PendingWrite> {
+        if self
+            .project_writes
+            .get(project_id)
+            .is_some_and(|w| w.daemon.same_daemon(self))
+        {
+            return None;
+        }
+        let pending = PendingWrite {
+            operation: self.next_operation(),
+            stream: self.conn.stream_generation,
+            resync: self.conn.resync_generation,
+        };
+        let daemon = DaemonIdentity::capture(self);
+        self.project_writes
+            .insert(project_id.to_owned(), ChatRequest { pending, daemon });
+        Some(pending)
+    }
+
+    pub(crate) fn finish_project_write(&mut self, project_id: &str, operation: u64) -> bool {
+        let Some(write) = self
+            .project_writes
+            .get(project_id)
+            .filter(|w| w.pending.operation == operation)
+        else {
+            return false;
+        };
+        let same = write.daemon.same_daemon(self);
+        self.project_writes.remove(project_id);
+        same
     }
 
     pub fn active_chat(&self) -> Option<&Chat> {

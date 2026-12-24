@@ -321,6 +321,60 @@ impl Client {
         finish_json(req.send_bytes(bytes))
     }
 
+    /// Stream an artifact directly to disk without buffering the full payload in memory.
+    pub fn download_to_file(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        dest: &Path,
+        max_len: u64,
+    ) -> Result<u64, ApiError> {
+        let resp = match self.req("GET", path, query).call() {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(status, resp)) => {
+                let body = resp.into_string().unwrap_or_default();
+                return Err(map_status_error(status, body));
+            }
+            Err(ureq::Error::Transport(t)) => return Err(ApiError::Transport(t.to_string())),
+        };
+        if let Some(declared) = resp.header("Content-Length").and_then(|s| s.parse::<u64>().ok())
+            && declared > max_len
+        {
+            return Err(ApiError::Invalid("文件超过允许的下载上限".into()));
+        }
+        let mut name = dest
+            .file_name()
+            .map(|s| s.to_os_string())
+            .unwrap_or_default();
+        static DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let seq = DOWNLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        name.push(format!(".o1dl-{}-{seq}.tmp", std::process::id()));
+        let temp = dest.with_file_name(name);
+        let mut out = File::create(&temp)
+            .map_err(|e| ApiError::Invalid(format!("无法创建目标文件：{e}")))?;
+        let mut reader = resp.into_reader().take(max_len.saturating_add(1));
+        let copied = std::io::copy(&mut reader, &mut out);
+        drop(out);
+        match copied {
+            Ok(n) if n <= max_len => {
+                std::fs::rename(&temp, dest).map_err(|e| {
+                    let _ = std::fs::remove_file(&temp);
+                    ApiError::Invalid(format!("无法保存文件：{e}"))
+                })?;
+                Ok(n)
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(&temp);
+                Err(ApiError::Invalid("文件超过允许的下载上限".into()))
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp);
+                Err(ApiError::Transport(format!("下载中断：{e}")))
+            }
+        }
+    }
+
     /// Use the same applied cursor for both resume forms (API §10.1). A first
     /// connection must omit both: an explicit zero requests a history replay.
     pub(crate) fn open_events(

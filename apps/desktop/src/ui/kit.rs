@@ -4,7 +4,11 @@
 use std::sync::OnceLock;
 
 use rune::{Color, El, TextStyle, col, row, text};
-use rune_kit::{Kit, Markdown, RollingText, TextRole};
+use rune_kit::{Kit, Markdown, RollingText};
+
+use crate::ui::tokens;
+
+pub const DIFF_COLLAPSE_LINES: usize = 200;
 
 /// Neutral, brand-free kit (light, matching the pearl-white product ground).
 pub fn neutral_kit() -> &'static Kit {
@@ -29,41 +33,69 @@ pub fn markdown_block(kit: &Kit, src: &str) -> El {
 /// The caller owns the file header, counts and rollback action. Draw the
 /// body once, preserving the +/- signs as well as line colouring.
 ///
-/// `rune_kit::diff::DiffView` needs an app-owned `DiffState`, so this adapter
-/// draws static rows from the unified text directly. Input without a hunk
-/// header (empty, binary notice, malformed) degrades to one plain text element.
-pub fn unified_diff(kit: &Kit, unified: &str) -> El {
-    let mono = kit.ty.mono;
-    let added = kit.roles.resolve(TextRole::Added, &kit.c);
-    let removed = kit.roles.resolve(TextRole::Removed, &kit.c);
+/// Honours `tokens::Display` preferences (appearance & reduced transparency),
+/// assigns stable per-line keys, and caps very large diffs to `DIFF_COLLAPSE_LINES`
+/// unless `expanded` is true.
+pub fn unified_diff(kit: &Kit, scope: &str, unified: &str, expanded: bool) -> (El, usize) {
+    let t = tokens::tokens();
+    let mono = tokens::tabular(tokens::mono());
     let Some(first_hunk) = unified.lines().position(|line| line.starts_with("@@ ")) else {
-        return text(unified.to_owned())
-            .w_full()
-            .font(mono)
-            .color(kit.c.text_base)
-            .wrap_anywhere();
+        let _ = kit;
+        let line_count = unified.lines().count();
+        let display_text = if !expanded && line_count > DIFF_COLLAPSE_LINES {
+            unified
+                .lines()
+                .take(DIFF_COLLAPSE_LINES)
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            unified.to_owned()
+        };
+        return (
+            text(display_text)
+                .key("diff-body")
+                .w_full()
+                .font(mono)
+                .color(t.text)
+                .wrap_anywhere(),
+            line_count.saturating_sub(DIFF_COLLAPSE_LINES),
+        );
     };
 
+    let all_lines: Vec<&str> = unified.lines().skip(first_hunk).collect();
+    let total = all_lines.len();
+    let shown = if expanded {
+        total
+    } else {
+        total.min(DIFF_COLLAPSE_LINES)
+    };
     let mut body = col().key("diff-body").w_full();
-    for line in unified.lines().skip(first_hunk) {
+    for (idx, line) in all_lines.iter().take(shown).enumerate() {
         let (color, fill) = if line.starts_with("@@ ") || line.starts_with('\\') {
-            (kit.c.text_faint, None)
+            (t.text_tertiary, None)
         } else if line.starts_with('+') {
-            (added, Some(kit.c.success.bg))
+            (t.diff_add_fg, Some(t.diff_add_bg))
         } else if line.starts_with('-') {
-            (removed, Some(kit.c.danger.bg))
+            (t.diff_del_fg, Some(t.diff_del_bg))
         } else {
-            (kit.c.text_base, None)
+            (t.text, None)
         };
-        let mut line_el = row().w_full().px(10.0);
+        let mut line_el = row()
+            .key(format!("{scope}-diff-line-{idx}"))
+            .w_full()
+            .px(10.0);
         if let Some(bg) = fill {
             line_el = line_el.fill(bg);
         }
         body = body.child(line_el.child(
-            text(line.to_owned()).w_full().font(mono).color(color).wrap_anywhere(),
+            text((*line).to_owned())
+                .w_full()
+                .font(mono)
+                .color(color)
+                .wrap_anywhere(),
         ));
     }
-    body
+    (body, total.saturating_sub(shown))
 }
 
 /// Per-digit rolling counter with tabular numerals.

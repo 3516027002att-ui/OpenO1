@@ -183,3 +183,16 @@ pub const RIGHT_DRAWER_BELOW: f32 = 1100.0;
 /// Global shortcut for local screen capture. Deliberately different from the
 /// daemon's `Ctrl+Alt+Esc` emergency-stop hotkey.
 pub const SCREENSHOT_ACCELERATOR: &str = "Ctrl+Alt+S";
+
+/// Human-readable binary byte size (B / KiB / MiB).
+pub fn human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b < KIB {
+        format!("{bytes} B")
+    } else if b < KIB * KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{:.1} MiB", b / (KIB * KIB))
+    }
+}

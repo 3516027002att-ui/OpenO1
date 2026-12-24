@@ -14,6 +14,7 @@ pub enum PanelRead {
     Mesh,
     Threads,
     Entries,
+    ProjectMemories,
     DreamConfig,
     DreamRuns,
 }
@@ -23,6 +24,7 @@ pub enum PanelWrite {
     Provider,
     Binding,
     Memory(Option<String>),
+    ProjectMemory(Option<String>),
     Thread(String),
     DreamConfig,
     DreamRun,
@@ -83,6 +85,14 @@ impl AppState {
             PanelRead::Providers => self.models.loading = true,
             PanelRead::Bindings => self.models.bindings_ready = false,
             PanelRead::Memories => self.memory.loading = true,
+            PanelRead::Recall => {
+                self.memory.recall_loading = true;
+                self.memory.recall_error = None;
+            }
+            PanelRead::ProjectMemories => {
+                self.memory.project_memories_loading = true;
+                self.memory.project_memories_error = None;
+            }
             _ => {}
         }
         self.panel_requests.reads.insert(key, stamp);
@@ -98,6 +108,8 @@ impl AppState {
         match key {
             PanelRead::Providers => self.models.loading = false,
             PanelRead::Memories => self.memory.loading = false,
+            PanelRead::Recall => self.memory.recall_loading = false,
+            PanelRead::ProjectMemories => self.memory.project_memories_loading = false,
             _ => {}
         }
     }

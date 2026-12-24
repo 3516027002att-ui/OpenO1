@@ -8,7 +8,7 @@ use crate::api::dto::{
 use crate::api::{ApiError, Client};
 use crate::app::panels::{PanelRead as Read, PanelWrite as Write};
 use crate::app::{AppState, Command, ConnPhase, Screen, ToastKind, UiHint, apply};
-use crate::features::{memory, models};
+use crate::features::{memory, models, projects};
 use crate::ui::{Root, models_view};
 
 fn read<T, W, A>(root: &mut Root, client: Client, key: Read, work: W, apply_fn: A)
@@ -133,6 +133,8 @@ fn save_memory(root: &mut Root, result: Result<MemoryResponse, ApiError>) -> UiH
     let saved = result.is_ok();
     let hint = apply::memory_saved(&mut root.app, result);
     if saved {
+        root.ui.memory_create_open = false;
+        root.ui.memory_edit_id = None;
         memory_changed(root);
     }
     hint
@@ -349,7 +351,19 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                     verify_bindings(&req, &r)?;
                     Ok(r)
                 },
-                |root, result| finish_binding_change(root, result, apply::bindings_saved),
+                |root, result| {
+                    let ok = result.is_ok();
+                    let hint = finish_binding_change(root, result, apply::bindings_saved);
+                    if ok {
+                        root.ui.binding_provider = rune::TextEdit::new("");
+                        root.ui.binding_model = rune::TextEdit::new("");
+                        root.ui.binding_effort = None;
+                        root.ui.binding_temp_bps = rune::TextEdit::new("");
+                        root.ui.binding_max_tokens = rune::TextEdit::new("");
+                        root.ui.binding_params_explicit = None;
+                    }
+                    hint
+                },
             );
         }
         C::DeleteBinding { role } => {
@@ -371,7 +385,6 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
         C::LoadMemories { layer, status } => {
             let view = &mut root.app.memory;
             if view.layer != layer || view.status != status {
-                view.entries.clear();
                 view.layer = layer;
                 view.status = status;
                 view.error = None;
@@ -471,12 +484,117 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
         }
         C::Recall { req } => {
             root.app.memory.recall_hits.clear();
+            root.app.memory.recall_searched = false;
+            root.app.memory.recall_error = None;
             read(
                 root,
                 client,
                 Read::Recall,
                 move |c| memory::recall(c, &req),
                 apply::recall,
+            );
+        }
+        C::LoadProjectMemories {
+            project_id,
+            include_inactive,
+        } => {
+            let pid = project_id.clone();
+            read(
+                root,
+                client,
+                Read::ProjectMemories,
+                move |c| projects::memories(c, &project_id, include_inactive),
+                move |app, res| {
+                    if app.nav.project_id.as_deref() != Some(pid.as_str()) {
+                        return UiHint::None;
+                    }
+                    apply::project_memories(app, res)
+                },
+            );
+        }
+        C::CreateProjectMemory { project_id, req } => {
+            let pid = project_id.clone();
+            write(
+                root,
+                client,
+                Write::ProjectMemory(None),
+                move |c| projects::create_memory(c, &project_id, &req),
+                move |root, res| {
+                    let ok = res.is_ok();
+                    let hint = apply::project_memory_saved(&mut root.app, res);
+                    if ok {
+                        root.ui.proj_mem_open = false;
+                        root.ui.proj_mem_edit_id = None;
+                        if root.app.nav.project_id.as_deref() == Some(pid.as_str()) {
+                            super::dispatch(
+                                root,
+                                C::LoadProjectMemories {
+                                    project_id: pid.clone(),
+                                    include_inactive: false,
+                                },
+                            );
+                        }
+                    }
+                    hint
+                },
+            );
+        }
+        C::UpdateProjectMemory {
+            project_id,
+            memory_id,
+            req,
+        } => {
+            let pid = project_id.clone();
+            write(
+                root,
+                client,
+                Write::ProjectMemory(Some(memory_id.clone())),
+                move |c| projects::update_memory(c, &project_id, &memory_id, &req),
+                move |root, res| {
+                    let ok = res.is_ok();
+                    let hint = apply::project_memory_saved(&mut root.app, res);
+                    if ok {
+                        root.ui.proj_mem_open = false;
+                        root.ui.proj_mem_edit_id = None;
+                        if root.app.nav.project_id.as_deref() == Some(pid.as_str()) {
+                            super::dispatch(
+                                root,
+                                C::LoadProjectMemories {
+                                    project_id: pid.clone(),
+                                    include_inactive: false,
+                                },
+                            );
+                        }
+                    }
+                    hint
+                },
+            );
+        }
+        C::DeleteProjectMemory {
+            project_id,
+            memory_id,
+            expected_version,
+        } => {
+            let pid = project_id.clone();
+            write(
+                root,
+                client,
+                Write::ProjectMemory(Some(memory_id.clone())),
+                move |c| projects::delete_memory(c, &project_id, &memory_id, expected_version),
+                move |root, res| {
+                    let ok = res.is_ok();
+                    let hint = apply::project_memory_deleted(&mut root.app, res);
+                    if ok && root.app.nav.project_id.as_deref() == Some(pid.as_str()) {
+                        super::dispatch(
+                            root,
+                            C::LoadProjectMemories {
+                                project_id: pid.clone(),
+                                include_inactive: false,
+                            },
+                        );
+                    }
+                    hint
+                },
             );
         }
         C::LoadMesh => read(root, client, Read::Mesh, memory::mesh, apply::mesh),
@@ -545,6 +663,7 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                 }
                 let hint = apply::thread_patched(&mut root.app, result);
                 if saved {
+                    root.ui.thread_edit_id = None;
                     super::dispatch(root, C::LoadThreads);
                     if let Some(thread_id) = refresh {
                         super::dispatch(root, C::LoadThreadEntries { thread_id });
@@ -569,6 +688,7 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                 let saved = result.is_ok();
                 let hint = apply::dream_config_saved(&mut root.app, result);
                 if saved {
+                    root.ui.dream_edit_open = false;
                     super::dispatch(root, C::LoadDreamConfig);
                 }
                 hint

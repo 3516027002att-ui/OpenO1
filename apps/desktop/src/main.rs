@@ -4,6 +4,8 @@
 //! file only assembles the pieces: app state, the adapter that runs blocking
 //! daemon calls off the UI thread, and the dev scenes.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod api;
 mod app;
 mod features;
@@ -31,10 +33,6 @@ fn on_key(root: &mut Root, event: &rune::KeyEvent, _tx: &mut Tx) -> bool {
     match &event.key {
         Key::Text(text) if text == "?" => {
             root.ui.shortcuts_open = !root.ui.shortcuts_open;
-            true
-        }
-        Key::Command('f') => {
-            root.ui.find_open = !root.ui.find_open;
             true
         }
         _ => false,
@@ -106,6 +104,12 @@ fn run() {
 }
 
 fn main() {
+    // Enable single-instance forwarding (so `App::on_open_args` receives files
+    // from later launches) except when running dev headless scenes/benchmarks.
+    let dev_mode = std::env::args().any(|arg| matches!(arg.as_str(), "--scene" | "--perf" | "--headless" | "--tree"));
+    if !dev_mode && !rune::single_instance("com.openo1.desktop") {
+        return;
+    }
     // The event loop must stay on the main thread (winit requirement); the
     // larger main-thread stack this app needs comes from `build.rs`.
     run();

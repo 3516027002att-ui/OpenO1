@@ -5,10 +5,11 @@
 
 use rune::{El, col, row, text};
 
-use crate::app::ConnPhase;
+use crate::app::{Command, ConnPhase};
 use crate::app::state::{Appearance, DisplayPreferences};
 use crate::ui::Root;
-use crate::ui::adapter::display;
+use crate::ui::adapter::{self, display};
+use crate::ui::kit;
 use crate::ui::tokens;
 use crate::ui::widgets;
 
@@ -26,7 +27,18 @@ pub fn view(root: &Root) -> El {
         .gap(tokens::S3)
         .fill(t.bg);
 
-    pane = pane.child(widgets::section_title("设置"));
+    pane = pane.child(
+        row()
+            .w_full()
+            .items_center()
+            .child(widgets::section_title("设置"))
+            .child(rune::el().grow(1.0))
+            .child(widgets::button("刷新状态", widgets::Tone::Secondary, |root| {
+                adapter::dispatch(root, Command::RefreshHealth);
+                adapter::dispatch(root, Command::RefreshCapabilities);
+                adapter::dispatch(root, Command::LoadLease);
+            })),
+    );
     pane = pane.child(display_section(root));
 
     pane = pane.child(
@@ -77,13 +89,10 @@ pub fn view(root: &Root) -> El {
                 .fill(t.card)
                 .border(1.0, t.separator)
                 .child(widgets::section_title("守护进程"))
-                .child(widgets::kv("活动 Work", &health.active_works.to_string()))
-                .child(widgets::kv("活动会话", &health.active_chats.to_string()))
-                .child(widgets::kv("待审批", &health.pending_approvals.to_string()))
-                .child(widgets::kv(
-                    "已配置供应商",
-                    &health.providers_configured.to_string(),
-                ))
+                .child(stat_row("health-active-works", "活动 Work", health.active_works))
+                .child(stat_row("health-active-chats", "活动会话", health.active_chats))
+                .child(stat_row("health-pending-approvals", "待审批", health.pending_approvals))
+                .child(stat_row("health-providers", "已配置供应商", health.providers_configured))
                 .child(widgets::kv(
                     "Dream",
                     if health.dream_running {
@@ -111,8 +120,8 @@ pub fn view(root: &Root) -> El {
                     .w_full()
                     .gap(tokens::S2)
                     .child(
-                        text(cap.id.clone())
-                            .font(tokens::mono())
+                        text(capability_label(&cap.id))
+                            .font(tokens::body())
                             .color(t.text)
                             .w(160.0)
                             .truncate(),
@@ -323,4 +332,40 @@ fn choice(
     .key(key)
     .role("radio")
     .checked(selected)
+}
+
+fn stat_row(key: &str, label: &str, value: u64) -> El {
+    row()
+        .w_full()
+        .gap(tokens::S2)
+        .items_center()
+        .child(text(label).font(tokens::caption()).color(tokens::tokens().text_tertiary))
+        .child(kit::rolling_number(
+            kit::neutral_kit(),
+            key,
+            value as f64,
+            tokens::tabular(tokens::mono()),
+            tokens::tokens().text,
+        ))
+}
+
+fn capability_label(id: &str) -> String {
+    match id {
+        "workspace" => "工作区读写",
+        "shell" => "命令行执行",
+        "web" => "网页搜索与抓取",
+        "browser" => "浏览器控制",
+        "computer_use" => "桌面自动化",
+        "desktop_screen_read" => "桌面截图读取",
+        "math" => "数学计算",
+        "vision" => "视觉理解",
+        "image_gen" => "图像生成",
+        "audio" => "语音与音频",
+        "artifacts" => "文件产物存储",
+        "memory" => "双轨五层记忆",
+        "dream" => "Dream 记忆整合",
+        "works" => "后台 Work 编排",
+        other => return other.replace('_', " "),
+    }
+    .to_string()
 }

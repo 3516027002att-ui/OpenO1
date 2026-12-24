@@ -1,4 +1,5 @@
 @echo off
-REM Double-click launcher: starts the openo1d daemon and the OpenO1 desktop app.
-REM Arguments are forwarded to OpenO1.ps1, e.g. OpenO1.cmd -DataDir D:\o1-home
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0OpenO1.ps1" %*
+REM Double-click launcher: starts openo1d and OpenO1 desktop hidden (no lingering consoles).
+REM For CLI diagnostics or -DryRun, invoke OpenO1.ps1 directly from PowerShell.
+start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0OpenO1.ps1" %*
+exit /b 0

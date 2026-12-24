@@ -14,10 +14,13 @@ pub fn list(
     project_id: Option<&str>,
     include_archived: bool,
 ) -> Result<ChatsResponse, ApiError> {
-    let mut query = vec![(
-        "include_archived",
-        if include_archived { "true" } else { "false" }.to_string(),
-    )];
+    let mut query = vec![
+        (
+            "include_archived",
+            if include_archived { "true" } else { "false" }.to_string(),
+        ),
+        ("limit", "500".to_string()),
+    ];
     if let Some(p) = project_id {
         query.push(("project_id", p.to_string()));
     }

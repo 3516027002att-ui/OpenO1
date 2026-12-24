@@ -54,6 +54,15 @@ pub fn download(client: &Client, artifact_id: &str) -> Result<Vec<u8>, ApiError>
     )
 }
 
+pub fn download_to_file(client: &Client, artifact_id: &str, dest: &Path) -> Result<u64, ApiError> {
+    client.download_to_file(
+        &format!("/v1/artifacts/{artifact_id}"),
+        &[],
+        dest,
+        MAX_UPLOAD_BYTES,
+    )
+}
+
 fn kind_for_mime(mime: &str) -> &'static str {
     if mime.starts_with("image/") {
         "image"

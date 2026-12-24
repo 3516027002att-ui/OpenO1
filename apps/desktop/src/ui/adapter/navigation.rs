@@ -11,8 +11,35 @@ pub fn select_project(root: &mut Root, project_id: String) {
     if root.app.is_preview() { return; }
     let app = &mut root.app;
     app.create_generation = app.create_generation.wrapping_add(1);
-    if app.nav.project_id.as_ref() != Some(&project_id) {
+    if app.nav.project_id.as_ref() != Some(&project_id) || app.nav.unassigned_only {
         app.nav.project_id = Some(project_id);
+        app.nav.unassigned_only = false;
+        app.chat.select(None, None);
+        super::sync_selection(root);
+    }
+    refresh_chats(root);
+}
+
+pub fn select_project_all(root: &mut Root) {
+    if root.app.is_preview() { return; }
+    let app = &mut root.app;
+    app.create_generation = app.create_generation.wrapping_add(1);
+    if app.nav.project_id.is_some() || app.nav.unassigned_only {
+        app.nav.project_id = None;
+        app.nav.unassigned_only = false;
+        app.chat.select(None, None);
+        super::sync_selection(root);
+    }
+    refresh_chats(root);
+}
+
+pub fn select_project_unassigned(root: &mut Root) {
+    if root.app.is_preview() { return; }
+    let app = &mut root.app;
+    app.create_generation = app.create_generation.wrapping_add(1);
+    if app.nav.project_id.is_some() || !app.nav.unassigned_only {
+        app.nav.project_id = None;
+        app.nav.unassigned_only = true;
         app.chat.select(None, None);
         super::sync_selection(root);
     }
@@ -21,7 +48,8 @@ pub fn select_project(root: &mut Root, project_id: String) {
 
 fn refresh_chats(root: &mut Root) {
     super::dispatch(root, Command::LoadChats {
-        project_id: root.app.nav.project_id.clone(), include_archived: false,
+        project_id: root.app.nav.project_id.clone(),
+        include_archived: root.app.nav.include_archived,
     });
 }
 
@@ -147,8 +175,18 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
     match cmd {
         C::LoadProjects { include_archived } => load_projects(root, client, include_archived, true),
         C::CreateProject { req } => {
+            if root.app.create_project_busy() {
+                root.app.toast(ToastKind::Info, "正在创建项目，请稍候");
+                return;
+            }
+            let submitted_name = req.name.trim().to_owned();
+            let submitted_ws = req.workspace_path.clone().unwrap_or_default();
             let ticket = Creation::start(&mut root.app);
+            let daemon = crate::app::state::DaemonIdentity::capture(&root.app);
             let idem = root.app.next_idempotency_key();
+            root.app.create_project_pending = true;
+            root.app.create_project_daemon = Some(daemon.clone());
+            root.app.pending_project_name = Some(submitted_name.clone());
             super::root_job(root, client, move |c| {
                 let response = projects::create(c, &req, &idem)?;
                 if response.project.id.is_empty() || req.id.as_ref().is_some_and(|id| id != &response.project.id) {
@@ -156,8 +194,23 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                 }
                 Ok(response)
             }, move |root, res| {
+                let same_daemon = daemon.same_daemon(&root.app);
+                if same_daemon {
+                    root.app.create_project_pending = false;
+                    root.app.create_project_daemon = None;
+                    root.app.pending_project_name = None;
+                }
                 let created = res.is_ok();
                 let mut hint = UiHint::None;
+                if created {
+                    if root.ui.new_project_name.text.trim() == submitted_name {
+                        root.ui.new_project_name = rune::TextEdit::new("");
+                    }
+                    if root.ui.new_project_workspace.text.trim() == submitted_ws {
+                        root.ui.new_project_workspace = rune::TextEdit::new("");
+                        root.ui.new_project_options_open = false;
+                    }
+                }
                 if ticket.current(&root.app) {
                     hint = apply::project_created(&mut root.app, res);
                     if created {
@@ -165,11 +218,75 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                         super::sync_selection(root);
                         refresh_chats(root);
                     }
+                } else if let Err(err) = res && same_daemon {
+                    // Always surface creation errors even if the user navigated away.
+                    root.app.toast(ToastKind::Error, format!("创建项目失败：{}", err.user_message()));
                 }
                 if created && let Some(client) = root.app.client().cloned() {
+                    let include_archived = root.app.nav.include_archived;
                     // A superseded creation can refresh the list, but a
                     // later projectless CreateChat still owns the selection.
-                    load_projects(root, client, false, false);
+                    load_projects(root, client, include_archived, false);
+                }
+                hint
+            })
+        }
+        C::UpdateProject { project_id, req } => {
+            let Some(pending) = root.app.begin_project_write(&project_id) else {
+                root.app.toast(ToastKind::Info, "上次项目操作仍在处理中");
+                return;
+            };
+            let op = pending.operation;
+            let pid = project_id.clone();
+            super::root_job(root, client, move |c| {
+                let response = projects::update(c, &project_id, &req)?;
+                if response.project.id != project_id {
+                    return Err(ApiError::Invalid("项目更新回执不匹配".into()));
+                }
+                Ok(response)
+            }, move |root, res| {
+                let same = root.app.finish_project_write(&pid, op);
+                if !same || !pending.current(&root.app.conn) {
+                    return UiHint::None;
+                }
+                let updated = res.is_ok();
+                let hint = apply::project_updated(&mut root.app, res);
+                if updated {
+                    let include_archived = root.app.nav.include_archived;
+                    if let Some(client) = root.app.client().cloned() {
+                        load_projects(root, client, include_archived, false);
+                    }
+                }
+                hint
+            })
+        }
+        C::DeleteProject { project_id } => {
+            let Some(pending) = root.app.begin_project_write(&project_id) else {
+                root.app.toast(ToastKind::Info, "上次项目操作仍在处理中");
+                return;
+            };
+            let op = pending.operation;
+            let pid = project_id.clone();
+            super::root_job(root, client, move |c| {
+                let response = projects::delete(c, &project_id)?;
+                if response.id != project_id || !response.deleted {
+                    return Err(ApiError::Invalid("删除项目回执不匹配".into()));
+                }
+                Ok(response)
+            }, move |root, res| {
+                let same = root.app.finish_project_write(&pid, op);
+                if !same || !pending.current(&root.app.conn) {
+                    return UiHint::None;
+                }
+                let deleted = res.is_ok();
+                let hint = apply::project_deleted(&mut root.app, res);
+                if deleted {
+                    super::sync_selection(root);
+                    refresh_chats(root);
+                    let include_archived = root.app.nav.include_archived;
+                    if let Some(client) = root.app.client().cloned() {
+                        load_projects(root, client, include_archived, false);
+                    }
                 }
                 hint
             })
@@ -193,35 +310,65 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                 Ok(response)
             }, move |root, result| ticket.finish_chat(root, result))
         }
-        C::UpdateChat { chat_id, req } => super::root_job(root, client, move |c| {
-            let response = chat::update(c, &chat_id, &req)?;
-            if response.chat.id != chat_id { return Err(ApiError::Invalid("会话更新回执不匹配".into())); }
-            Ok(response)
-        }, |root, res| {
-            let updated = res.is_ok();
-            let hint = apply::chat_updated(&mut root.app, res);
-            if updated { refresh_chats(root); }
-            hint
-        }),
-        C::DeleteChat { chat_id } => super::root_job(root, client, move |c| {
-            let response = chat::delete(c, &chat_id)?;
-            if response.id != chat_id || !response.deleted {
-                return Err(ApiError::Invalid("删除会话回执不匹配".into()));
+        C::UpdateChat { chat_id, req } => {
+            if root.app.chat_write_busy(&chat_id, crate::app::state::ChatWrite::Tree) {
+                root.app.toast(ToastKind::Info, "该会话正在执行删除或树变更，请稍候");
+                return;
             }
-            Ok(response)
-        }, |root, result| {
-            if let Ok(deleted) = &result {
-                super::drafts::forget_chat(root, &deleted.id);
-                root.app.forget_chat_writes(&deleted.id);
+            let key = (chat_id.clone(), crate::app::state::ChatWrite::Meta);
+            let Some(pending) = root.app.begin_chat_write(&key) else {
+                root.app.toast(ToastKind::Info, "上次会话操作仍在处理中");
+                return;
+            };
+            super::root_job(root, client, move |c| {
+                let response = chat::update(c, &chat_id, &req)?;
+                if response.chat.id != chat_id { return Err(ApiError::Invalid("会话更新回执不匹配".into())); }
+                Ok(response)
+            }, move |root, res| {
+                let same = root.app.finish_chat_write(&key, pending.operation);
+                if !same || !pending.current(&root.app.conn) {
+                    return UiHint::None;
+                }
+                let updated = res.is_ok();
+                let hint = apply::chat_updated(&mut root.app, res);
+                if updated { refresh_chats(root); }
+                hint
+            })
+        }
+        C::DeleteChat { chat_id } => {
+            if root.app.chat_write_busy(&chat_id, crate::app::state::ChatWrite::Meta) {
+                root.app.toast(ToastKind::Info, "该会话正在更新元信息，请稍候");
+                return;
             }
-            let deleted = result.is_ok();
-            let hint = apply::chat_deleted(&mut root.app, result);
-            if deleted {
-                super::sync_selection(root);
-                refresh_chats(root);
-            }
-            hint
-        }),
+            let key = (chat_id.clone(), crate::app::state::ChatWrite::Tree);
+            let Some(pending) = root.app.begin_chat_write(&key) else {
+                root.app.toast(ToastKind::Info, "上次会话操作仍在处理中");
+                return;
+            };
+            super::root_job(root, client, move |c| {
+                let response = chat::delete(c, &chat_id)?;
+                if response.id != chat_id || !response.deleted {
+                    return Err(ApiError::Invalid("删除会话回执不匹配".into()));
+                }
+                Ok(response)
+            }, move |root, result| {
+                let same = root.app.finish_chat_write(&key, pending.operation);
+                if !same || !pending.current(&root.app.conn) {
+                    return UiHint::None;
+                }
+                if let Ok(deleted) = &result {
+                    super::drafts::forget_chat(root, &deleted.id);
+                    root.app.forget_chat_writes(&deleted.id);
+                }
+                let deleted = result.is_ok();
+                let hint = apply::chat_deleted(&mut root.app, result);
+                if deleted {
+                    super::sync_selection(root);
+                    refresh_chats(root);
+                }
+                hint
+            })
+        }
         _ => unreachable!("only navigation commands are routed here"),
     }
 }
@@ -245,10 +392,12 @@ mod tests {
     fn chat(id: &str, project_id: Option<&str>) -> Chat {
         Chat {
             id: id.into(), project_id: project_id.map(str::to_owned), title: id.into(),
-            title_locked: false, pinned: false, archived: false, active_branch_id: "main".into(),
+            title_locked: false, pinned: false, archived: false, starred: false,
+            do_not_remember: false, active_branch_id: "main".into(),
             active_leaf_node_id: None, memory_snapshot_version: 0, memory_snapshot_json: None,
-            reasoning_effort: None, execution_tier: Default::default(), created_at_ms: 0,
-            updated_at_ms: 0, last_message_at_ms: 0,
+            reasoning_effort: None, execution_tier: Default::default(),
+            external_source: None, external_id: None, metadata: serde_json::json!({}),
+            created_at_ms: 0, updated_at_ms: 0, last_message_at_ms: 0,
         }
     }
 

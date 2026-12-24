@@ -26,13 +26,23 @@ pub fn view(root: &Root, compact: bool) -> El {
         return el().key("compress").w(0.0).h_full();
     }
     let t = tokens::tokens();
+    let display = tokens::display_preferences();
+    let opaque = display.reduced_transparency();
     let mut strip = col()
         .key("compress")
         .w(if compact { tokens::COMPRESS_ICON_W } else { tokens::COMPRESS_W })
         .h_full()
         .py(tokens::S3)
         .gap(3.0)
-        .items_center();
+        .items_center()
+        .fill(if opaque {
+            t.sidebar_bg
+        } else {
+            t.sidebar_bg.alpha(0.72)
+        });
+    if !opaque {
+        strip = strip.backdrop_blur(12.0);
+    }
 
     strip = strip.child(
         el().key("compress-collapse").role("button")
@@ -54,6 +64,7 @@ pub fn view(root: &Root, compact: bool) -> El {
     }
     let display = tokens::display_preferences();
     let revision = outline_revision(root);
+    let anchor_id = current_anchor_id(root).map(str::to_owned);
     let lines = col()
         .key("compress-lines")
         .w_full()
@@ -70,8 +81,9 @@ pub fn view(root: &Root, compact: bool) -> El {
             },
         )
         // Without a version, Rune must rescan every key on each view commit.
-        // Same-length refreshes, branch changes and A → B → A all invalidate.
-        .virtual_rows_version(revision)
+        // Same-length refreshes, branch changes, A → B → A and scroll-anchor
+        // movement all invalidate so the active hairline follows the viewport.
+        .virtual_rows_version((revision, anchor_id))
         .virtual_overscan(0.25, 0.10);
     strip.child(
         col()
@@ -100,12 +112,27 @@ fn loaded(nodes: &[ChatNode], item: &ChatOutlineItem) -> bool {
             .is_some_and(|n| n.id == item.id)
 }
 
+fn current_anchor_id(root: &Root) -> Option<&str> {
+    let nodes = root.app.visible_nodes();
+    let range = &root.ui.visible_message_rows;
+    let node = if !nodes.is_empty() && !range.is_empty() {
+        let mid = (range.start + range.end.saturating_sub(1)) / 2;
+        let has_before = usize::from(!root.app.is_preview() && root.app.chat.has_more_before);
+        mid.checked_sub(has_before)
+            .and_then(|idx| nodes.get(idx))
+            .or_else(|| nodes.last())
+    } else {
+        nodes.last()
+    };
+    node.map(|n| n.id.as_str())
+}
+
 fn line(root: &Root, i: usize, revision: (u64, u64, bool), display: tokens::Display) -> El {
     let outline = root.app.visible_outline();
     let item = &outline[i];
     let nodes = root.app.visible_nodes();
     let is_loaded = loaded(nodes, item);
-    let is_active = nodes.last().is_some_and(|node| node.id == item.id);
+    let is_active = current_anchor_id(root) == Some(item.id.as_str());
     let version = (
         revision,
         is_loaded,

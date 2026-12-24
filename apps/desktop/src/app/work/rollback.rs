@@ -93,16 +93,6 @@ impl WorkView {
         path: Option<&str>,
     ) -> Option<RollbackWorkRequest> {
         let diff = self.diff.as_ref()?;
-        if generation != self.rollback_generation
-            || self.selected.as_ref() != Some(&diff.work_id)
-            || self.diff_loading
-            || self.pending_rollback.is_some()
-            || self.conflict.is_some()
-            || !self.rollback_review_current(diff)
-            || diff.files.is_empty()
-        {
-            return None;
-        }
         let paths = match path {
             Some(path) => vec![path.to_owned()],
             None => diff
@@ -111,6 +101,26 @@ impl WorkView {
                 .map(|file| file.rel_path.clone())
                 .collect(),
         };
+        self.rollback_paths_request(generation, paths)
+    }
+
+    pub fn rollback_paths_request(
+        &self,
+        generation: u64,
+        paths: Vec<String>,
+    ) -> Option<RollbackWorkRequest> {
+        let diff = self.diff.as_ref()?;
+        if generation != self.rollback_generation
+            || self.selected.as_ref() != Some(&diff.work_id)
+            || self.diff_loading
+            || self.pending_rollback.is_some()
+            || self.conflict.is_some()
+            || !self.rollback_review_current(diff)
+            || diff.files.is_empty()
+            || paths.is_empty()
+        {
+            return None;
+        }
         let checkpoint = diff.checkpoint_seq?;
         targets(diff, &paths, checkpoint)?;
         if paths.iter().any(|path| self.rollback_blocked(diff, path)) {

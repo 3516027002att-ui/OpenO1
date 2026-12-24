@@ -1,6 +1,6 @@
 //! Work selection and request ordering stay independent of Rune and HTTP.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::api::dto::{
     PlanItemArg, TokenUsage, WorkDiffSummary, WorkRecord, WorkRollbackOutcome,
@@ -29,15 +29,43 @@ pub(crate) fn work_belongs(
         && chat.is_none_or(|id| !id.trim().is_empty() && work.parent_chat_id.as_deref() == Some(id))
 }
 
+/// Live worker state recorded from `EventMsg::WorkerLifecycle` for the selected Work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerEntry {
+    pub worker_id: String,
+    pub archetype: String,
+    pub status: String,
+    pub phase: String,
+    pub summary: Option<String>,
+}
+
 impl AppState {
+    pub fn work_chat_filter(&self) -> Option<&str> {
+        if self.nav.work_scope_project_only {
+            None
+        } else {
+            self.chat.chat_id.as_deref()
+        }
+    }
+
     pub fn work_in_scope(&self, work: &WorkRecord) -> bool {
-        work_belongs(work, self.nav.project_id.as_deref(), self.chat.chat_id.as_deref())
+        let project = if self.nav.work_scope_project_only && self.nav.project_id.is_none() {
+            None
+        } else {
+            self.nav.project_id.as_deref()
+        };
+        work_belongs(work, project, self.work_chat_filter())
     }
 
     pub fn load_works_command(&self) -> crate::app::Command {
+        let project_id = if self.nav.work_scope_project_only && self.nav.project_id.is_none() {
+            None
+        } else {
+            self.nav.project_id.clone()
+        };
         crate::app::Command::LoadWorks {
-            project_id: self.nav.project_id.clone(),
-            parent_chat_id: self.chat.chat_id.clone(),
+            project_id,
+            parent_chat_id: self.work_chat_filter().map(str::to_owned),
         }
     }
 }
@@ -74,6 +102,7 @@ pub struct WorkView {
     pub last_rollback: Option<WorkRollbackOutcome>,
     pub plan: Vec<PlanItemArg>,
     pub evidence: Vec<String>,
+    pub workers: BTreeMap<String, WorkerEntry>,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -97,6 +126,7 @@ pub struct WorkTicket {
     kind: Request,
     project_id: Option<String>,
     chat_id: Option<String>,
+    work_scope_project_only: bool,
     selection: u64,
     generation: u64,
     work_id: Option<String>,
@@ -108,6 +138,7 @@ impl WorkTicket {
         state.conn.resync_pending.is_none()
             && state.nav.project_id == self.project_id
             && state.chat.chat_id == self.chat_id
+            && state.nav.work_scope_project_only == self.work_scope_project_only
             && self.generation == view.generation(self.kind)
             && (self.kind == Request::List
                 || (self.selection == view.selection && self.work_id == view.selected))
@@ -167,6 +198,7 @@ impl WorkView {
         self.last_rollback = None;
         self.plan.clear();
         self.evidence.clear();
+        self.workers.clear();
         self.dismiss_conflict();
     }
 
@@ -211,6 +243,17 @@ impl WorkView {
         kind: Request,
         project_id: Option<&str>,
         chat_id: Option<&str>,
+        work_id: Option<&str>,
+    ) -> Option<WorkTicket> {
+        self.begin_scoped(kind, project_id, chat_id, false, work_id)
+    }
+
+    pub fn begin_scoped(
+        &mut self,
+        kind: Request,
+        project_id: Option<&str>,
+        chat_id: Option<&str>,
+        work_scope_project_only: bool,
         work_id: Option<&str>,
     ) -> Option<WorkTicket> {
         if !matches!(kind, Request::List | Request::Start)
@@ -268,14 +311,25 @@ impl WorkView {
             // Rollback requests must enter through begin_rollback.
             Request::Rollback => return None,
         }
-        Some(self.ticket(kind, project_id, chat_id))
+        Some(self.ticket_scoped(kind, project_id, chat_id, work_scope_project_only))
     }
 
     fn ticket(&self, kind: Request, project_id: Option<&str>, chat_id: Option<&str>) -> WorkTicket {
+        self.ticket_scoped(kind, project_id, chat_id, false)
+    }
+
+    fn ticket_scoped(
+        &self,
+        kind: Request,
+        project_id: Option<&str>,
+        chat_id: Option<&str>,
+        work_scope_project_only: bool,
+    ) -> WorkTicket {
         WorkTicket {
             kind,
             project_id: project_id.map(str::to_owned),
             chat_id: chat_id.map(str::to_owned),
+            work_scope_project_only,
             selection: self.selection,
             generation: self.generation(kind),
             work_id: self.selected.clone(),
@@ -342,6 +396,7 @@ impl WorkView {
             self.live_usage = None;
             self.plan.clear();
             self.evidence.clear();
+            self.workers.clear();
         } else {
             let mut prior: HashMap<_, _> = std::mem::take(&mut self.list)
                 .into_iter()

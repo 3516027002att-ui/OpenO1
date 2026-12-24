@@ -4,5 +4,8 @@
 
 pub mod display;
 pub mod screenshot;
+pub mod time;
 
-pub use screenshot::{CaptureError, ScreenCapture, capture_primary_screen, capture_region};
+pub use screenshot::{
+    CaptureError, ScreenCapture, capture_primary_screen, capture_region, capture_virtual_desktop,
+};

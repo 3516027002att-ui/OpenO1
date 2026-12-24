@@ -11,7 +11,8 @@ use crate::api::dto::{
     DreamConfigEnvelope, DreamConfigResponse, DreamRunsResponse, DreamTriggerResponse,
     HealthResponse, MemoriesResponse, MemoryDeleteResponse, MemoryMeshResponse, MemoryResponse,
     ModelBindingDeleteResponse, ModelBindingsResponse, ModelProviderDeleteResponse,
-    ModelProviderResponse, ModelProvidersResponse, NodeReactionsResponse, ProjectResponse,
+    ModelProviderResponse, ModelProvidersResponse, NodeReactionsResponse, ProjectDeleteResponse,
+    ProjectMemoriesResponse, ProjectMemoryDeleteResponse, ProjectMemoryResponse, ProjectResponse,
     ProjectsResponse, ProviderTestResult, RecallResponse, SendMessageResponse, SettingsResponse,
     ThinkingThreadEntriesResponse, ThinkingThreadsResponse, UndoRevertResult, WorkDetailResponse,
     WorkDiffSummary, WorkInjectResponse, WorkResponse, WorkRollbackOutcome, WorkerControlResponse,
@@ -153,7 +154,11 @@ pub fn projects(
     match res {
         Ok(r) => {
             state.projects = r.projects;
-            if select_default && state.nav.project_id.is_none() && state.chat.chat_id.is_none() {
+            if select_default
+                && state.nav.project_id.is_none()
+                && !state.nav.unassigned_only
+                && state.chat.chat_id.is_none()
+            {
                 state.nav.project_id = state.projects.first().map(|p| p.id.clone());
             }
             UiHint::Instant
@@ -171,11 +176,119 @@ pub fn project_created(state: &mut AppState, res: Result<ProjectResponse, ApiErr
             state.projects.retain(|p| p.id != r.project.id);
             state.projects.push(r.project.clone());
             state.nav.project_id = Some(r.project.id);
+            state.nav.unassigned_only = false;
             state.toast(ToastKind::Success, "项目已创建");
             UiHint::Animated
         }
         Err(e) => {
             fail(state, "创建项目失败", &e);
+            UiHint::None
+        }
+    }
+}
+
+pub fn project_updated(state: &mut AppState, res: Result<ProjectResponse, ApiError>) -> UiHint {
+    match res {
+        Ok(r) => {
+            if let Some(slot) = state.projects.iter_mut().find(|p| p.id == r.project.id) {
+                *slot = r.project;
+            }
+            state.toast(ToastKind::Success, "项目已更新");
+            UiHint::Instant
+        }
+        Err(e) => {
+            fail(state, "更新项目失败", &e);
+            UiHint::None
+        }
+    }
+}
+
+pub fn project_deleted(
+    state: &mut AppState,
+    res: Result<ProjectDeleteResponse, ApiError>,
+) -> UiHint {
+    match res {
+        Ok(r) => {
+            state.projects.retain(|p| p.id != r.id);
+            if state.nav.project_id.as_deref() == Some(r.id.as_str()) {
+                state.nav.project_id = None;
+                state.nav.unassigned_only = false;
+                state.chat.select(None, None);
+            }
+            state.toast(ToastKind::Success, "项目已删除");
+            UiHint::Instant
+        }
+        Err(e) => {
+            fail(state, "删除项目失败", &e);
+            UiHint::None
+        }
+    }
+}
+
+pub fn project_memories(
+    state: &mut AppState,
+    res: Result<ProjectMemoriesResponse, ApiError>,
+) -> UiHint {
+    state.memory.project_memories_loading = false;
+    match res {
+        Ok(r) => {
+            state.memory.project_memories = r.memories;
+            state.memory.project_memories_error = None;
+            UiHint::Instant
+        }
+        Err(e) => {
+            state.memory.project_memories_error = Some(e.user_message());
+            fail(state, "项目记忆加载失败", &e);
+            UiHint::None
+        }
+    }
+}
+
+pub fn project_memory_saved(
+    state: &mut AppState,
+    res: Result<ProjectMemoryResponse, ApiError>,
+) -> UiHint {
+    match res {
+        Ok(r) => {
+            let m = r.memory;
+            let entries = &mut state.memory.project_memories;
+            if let Some(slot) = entries.iter_mut().find(|x| x.chain_id == m.chain_id) {
+                if slot.version <= m.version {
+                    *slot = m;
+                }
+            } else {
+                entries.push(m);
+            }
+            state.toast(ToastKind::Success, "项目记忆已保存");
+            UiHint::Instant
+        }
+        Err(e) => {
+            if matches!(e.code(), Some("version_conflict" | "cas_conflict")) {
+                state.toast(ToastKind::Warning, "项目记忆版本冲突，请刷新后重试");
+            } else {
+                fail(state, "保存项目记忆失败", &e);
+            }
+            UiHint::None
+        }
+    }
+}
+
+pub fn project_memory_deleted(
+    state: &mut AppState,
+    res: Result<ProjectMemoryDeleteResponse, ApiError>,
+) -> UiHint {
+    match res {
+        Ok(r) => {
+            state.memory.project_memories.retain(|m| m.id != r.id);
+            state.toast(ToastKind::Success, "项目记忆已删除");
+            UiHint::None
+        }
+        Err(e) => {
+            if matches!(e.code(), Some("version_conflict" | "cas_conflict")) {
+                state.toast(ToastKind::Warning, "项目记忆版本冲突，请刷新后重试");
+            } else {
+                fail(state, "删除项目记忆失败", &e);
+            }
             UiHint::None
         }
     }
@@ -927,12 +1040,17 @@ pub fn memory_deleted(state: &mut AppState, res: Result<MemoryDeleteResponse, Ap
 }
 
 pub fn recall(state: &mut AppState, res: Result<RecallResponse, ApiError>) -> UiHint {
+    state.memory.recall_loading = false;
     match res {
         Ok(r) => {
             state.memory.recall_hits = r.hits;
+            state.memory.recall_searched = true;
+            state.memory.recall_error = None;
             UiHint::Instant
         }
         Err(e) => {
+            state.memory.recall_searched = true;
+            state.memory.recall_error = Some(e.user_message());
             fail(state, "召回失败", &e);
             UiHint::None
         }

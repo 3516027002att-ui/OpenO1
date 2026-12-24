@@ -69,3 +69,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[profile.dev]
+# Keep file:line backtraces while shrinking PDB and incremental cache size.
+# Override with CARGO_PROFILE_DEV_DEBUG=full when attaching a native debugger.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Strip debuginfo from third-party crates (tokio/reqwest/rusqlite/etc.).
+debug = 0

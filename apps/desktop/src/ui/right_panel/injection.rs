@@ -6,7 +6,7 @@ use rune::{El, col, row, text, text_input};
 
 use crate::api::dto::{WorkRecord, WorkStatus};
 use crate::app::Command;
-use crate::ui::{Root, adapter, tokens, widgets};
+use crate::ui::{Root, adapter, motion, tokens, widgets};
 
 fn file_row(name: &str, bytes: u64, artifact: &str, action: El) -> El {
     let t = tokens::tokens();
@@ -21,7 +21,8 @@ fn file_row(name: &str, bytes: u64, artifact: &str, action: El) -> El {
                 .grow(1.0)
                 .child(text(name).font(tokens::caption()).color(t.text).truncate())
                 .child(widgets::caption(&format!(
-                    "{bytes} B · {}",
+                    "{} · {}",
+                    tokens::human_bytes(bytes),
                     &artifact[start..]
                 ))),
         )
@@ -118,17 +119,24 @@ pub(super) fn view(root: &Root, work: &WorkRecord, selection: u64) -> El {
         );
     }
     if let Some(error) = &draft.error {
-        pane = pane.child(
+        pane = pane.child(motion::failure_feedback(
             text(error.clone())
                 .font(tokens::caption())
                 .color(t.error)
                 .wrap(),
-        );
+        ));
     }
-    pane = pane.child(widgets::caption(&format!(
-        "本次纠偏附件 · {} 个",
-        draft.files.len()
-    )));
+    pane = pane
+        .child(widgets::caption(&format!(
+            "本次纠偏附件 · {} 个",
+            draft.files.len()
+        )))
+        .child(
+            text("提示：当前 Work 执行侧仅将 artifact_id 作为引用文本注入提示词，不会自动读取附件文件内容。")
+                .font(tokens::caption())
+                .color(t.warn)
+                .wrap(),
+        );
     let mut seen = HashSet::new();
     for file in &draft.files {
         let id = file.selection_id;

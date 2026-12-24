@@ -375,10 +375,20 @@ fn apply_work_event(state: &mut AppState, work_id: &str, ts_ms: u64, event: Even
             summary,
             ..
         } => {
-            let line = match summary {
+            let line = match &summary {
                 Some(s) => format!("{archetype} · {worker_id} · {status} · {phase}：{s}"),
                 None => format!("{archetype} · {worker_id} · {status} · {phase}"),
             };
+            state.works.workers.insert(
+                worker_id.clone(),
+                crate::app::work::WorkerEntry {
+                    worker_id,
+                    archetype,
+                    status,
+                    phase,
+                    summary,
+                },
+            );
             push_evidence(&mut state.works.evidence, line);
         }
         EventMsg::GateEvaluated {

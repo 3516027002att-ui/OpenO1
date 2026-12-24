@@ -7,6 +7,7 @@
 - **核心参考与关联架构文档**：
   - [OpenO1 Local Daemon HTTP/SSE API 契约（v1）](./API_V1.md)
   - [Heraclitus / BOOST 中心编排架构 ADR](./decisions/2026-12-15-heraclitus-boost-architecture.md)
+  - [Boost 执行档位产品需求文档（PRD）](./BOOST_PRD.md)
   - [DSH 启发的 Harness 架构设计方向](./discussions/2026-08-13-dsh-harness-design-notes.md)
   - [Spatiotemporal Composability 与热插拔运行时笔记](./discussions/2026-08-13-spatiotemporal-composability-notes.md)
   - [原生 Generative UI 能力设计](./discussions/2026-10-10-generative-ui-native-capability.md)
@@ -157,8 +158,9 @@ OpenO1 底层参考 **DSH（Host / Client 双 Surface）** 与 **Cordis（Spatio
       - **`crates/runtime`**：前端无关领域引擎，统一承载 Chat（4-Zone 锁区 + 会话树 + 划词备注/Reactions 载荷）、双轨五层记忆 & Dream、多路并发 `WorkManager`、ModelPool 与持久化+内存环 `EventBus`；桌面客户端通过 `openo1d` 的 HTTP/SSE 契约访问，CLI 可按自身边界直接使用运行时；
      - **`crates/daemon`（`openo1d`）**：极薄 `axum` HTTP/1.1 REST + SSE 网络壳；启动通过标准库 `File::try_lock()` 抢占 `~/.openo1/daemon.lock` 防多实例竞态，绑定 `127.0.0.1` 并将 `{ pid, base_url, token, api_version, started_at_ms }` 原子写入 `~/.openo1/daemon.json`；全接口强制校验 256-bit `Authorization: Bearer`、`Host` 与 `Origin` 白名单。
 2. **多模态协议载体（轻量句柄，零大块 Base64 驻留内存）**：
-   - `ContentItem` 扩展为 `Text { text } | ImageArtifact { artifact_id, mime_type, width?, height?, detail? }`（保持协议 `Eq`），`ToolOutputPayload` 扩展 `attachments: Vec<ContentItem>`；
-   - Wire 层按需从 `ArtifactStore` 懒编码为视觉模型图片输入，对不支持 `role:"tool"` 图片的端点自动附配对观察帧，且历史旧轮次截图在上下文压缩中自动降级为文本句柄占位，防视觉 Token 爆炸。
+   - `ContentItem` 扩展为 `Text { text } | ImageArtifact { artifact_id, mime_type, width?, height?, detail? } | FileArtifact { artifact_id, mime_type, name?, byte_len? } | ExternalMediaPlaceholder { kind, external_id?, mime_type?, name?, byte_len?, transcription? }`（保持协议 `Eq`），`ToolOutputPayload` 扩展 `attachments: Vec<ContentItem>`；
+   - Wire 层按需从 `ArtifactStore` 懒编码为视觉模型图片输入，对不支持 `role:"tool"` 图片的端点自动附配对观察帧，且历史旧轮次截图在上下文压缩中自动降级为文本句柄占位，防视觉 Token 爆炸；`FileArtifact` 与 `ExternalMediaPlaceholder` 在 Wire 层自动降级为紧凑文本句柄（保留音频转写）。
+   - **外部导出兼容（schema v5，2026-12-25 定案）**：`chats`、`chat_nodes`、`projects`、`artifacts` 新增外源幂等引用（`external_source`、`external_id`）、会话级 `starred`、`do_not_remember`、`metadata_json` 及 `artifacts` 的 `project_id`、`source_chat_id`、`source_node_id`、`archived` 列；`chats.do_not_remember = 1` 在 Dream 待消化查询层与导入阶段双重排除；提供 `openo1 import-openai --export-dir <DIR> [--home <DIR>] [--dry-run]` 可复用流式导入器（默认将导入节点设为 `pending` 交由 Dream 逐步消化，仅跳过 `do_not_remember` 会话与空占位节点；超大消息元数据自动转存为 `ArtifactStore` blob，避免突破桌面 10 MiB JSON 响应上限）。
 3. **前端无关 `/v1/*` 接口契约域（完整规格见 [`API_V1.md`](./API_V1.md)；写请求支持 `Idempotency-Key`，错误统一 `{ error: { code, message, details } }`）**：
    - **健康、能力与配置**：`GET /v1/health`、`GET /v1/capabilities`（动态暴露可用能力域、浏览器/桌面后端就绪状态与并发限流）、`GET/PUT /v1/settings`、`GET/POST/DELETE /v1/models/providers`（GET 脱敏）、`GET/PUT /v1/models/bindings`、`POST /v1/models/providers/:id/test`；
    - **统一二进制产物**：`POST /v1/artifacts`（上传用户图片/文件）、`GET /v1/artifacts/:id`（流式读取截图/网页/完整日志/Diff，支持 `ETag`）；
@@ -225,7 +227,7 @@ OpenO1 底层参考 **DSH（Host / Client 双 Surface）** 与 **Cordis（Spatio
 
 2. **主体对话流与精细交互**：
    - **流式输出与工具追踪**：支持流式文本、折叠式工具调用回执与来源内联引用（参考视频 Kyoto 原语：顶部来源池圆点弧线飞入正文展开内联引用胶囊 + 句子按来源珍珠柔光显影后沉淀为墨黑）；
-   - **思考过程（Thinking）可见性（2026-12-18 定案）**　Chat 助手回合的 `agent_reasoning_delta` 默认收起，用户展开后可看实时内容。服务端只向当前订阅者广播原文，回放环仅留带作用域和序号的空标记。重连遇到匹配的标记时只发 `resync_required`，其他项目和会话的回放不受影响。新节点不存原文，旧节点读取时也不返回 `reasoning_text`。禁止把原文写入事件表、日志、诊断、附件或 Thinking Threads。思考线只从 `/v1/thinking-threads` 读取，客户端也不接触 Host 内部的 `ReasoningTree`。
+   - **思考过程（Thinking）可见性（2026-12-18 定案，2026-12-25 补充外部导入边界）**　Chat 助手回合的 `agent_reasoning_delta` 默认收起，用户展开后可看实时内容。服务端只向当前订阅者广播原文，回放环仅留带作用域和序号的空标记。重连遇到匹配的标记时只发 `resync_required`，其他项目和会话的回放不受影响。实时新节点不存原文，旧节点读取时也不返回 `reasoning_text`。禁止把实时推理原文写入事件表、日志、诊断、附件或 Thinking Threads。思考线只从 `/v1/thinking-threads` 读取，客户端也不接触 Host 内部的 `ReasoningTree`。**例外（仅限外部历史导入归档）**：通过 `openo1 import-openai` 导入的 OpenAI ChatGPT 历史 `thoughts` / `reasoning_recap` 节点不写入 `chat_nodes.reasoning_text`，而是折叠归档为不可变的 `ArtifactStore` JSON blob（`kind = "imported_reasoning_archive"`），仅通过 `chat_nodes.metadata_json.imported_reasoning` 指针保留，与实时推理链路严格隔离。
    - **断线恢复**　收到 `resync_required` 后保留实时订阅，在有界队列中暂存后续事件。快照全部验证通过后，一次提交视图、守护进程标识和游标，再处理队列。切换对象或进程时丢弃过期响应。会话树的 `streaming_turn_start_seq` 是已确认的回合开始序号。快照超前时等待对应开始事件，无法确认归属的思考片段不得拼入另一回合。
    - **大视图降级**　桌面读取单个 JSON 响应上限为 10 MiB。恢复时仅会话树、大纲、消息窗口或 Diff 明确超限才允许局部降级。保留会话及原分支草稿，清除未核实的分支。超大 Diff 清除审阅及强制确认，停用续跑和回滚。审批及租约继续恢复。普通网络、解析和归属错误仍须整组重试。
    - **内存上限**　桌面每回合最多保留 256 KiB，按 UTF-8 字符边界截断。已结束回合最多缓存 32 条，合计文本分配不超过 1 MiB，先淘汰最早的回合。断线或达到上限时显示“思考过程不完整”并说明原因，无需为丢失内容发起补拉。
@@ -233,7 +235,7 @@ OpenO1 底层参考 **DSH（Host / Client 双 Surface）** 与 **Cordis（Spatio
    - **Emoji 约定标记与表情回应**：Agent 可按系统提示词约定标记在文本内自然插入 Emoji；同时支持 Agent **直接对用户的某条消息贴 Emoji 回应（Reactions）**（无论大拇指 👍 还是大便 💩 皆可，由真实互动语境自然触发）；
    - **引用与划词多点备注（Inline Multi-Annotation Reply）**：
      - 支持常规整条/片段引用；
-     - **划词多点备注**：用户可直接在 Agent 回复文本中选中任意多处片段分别添加注释（例如针对 Agent 提出的三点问题，逐一在对应原文旁写下答案）；所有备注在底部输入框上方/内部以**紧凑简略条**形式汇总呈现，用户核对后**一口气发送给 Agent**，大幅提升复杂沟通效率；
+   - **划词多点备注**：用户可直接在 Agent 回复文本中选中片段，通过确认条选择「加入批注 / 复制 / 取消」，避免误伤常规复制；所有备注在底部输入框上方以**紧凑简略条**形式汇总呈现，用户核对后**一口气发送给 Agent**，大幅提升复杂沟通效率；
    - **编辑、撤回与会话树分支（Edit / Revert / Branch / Tree）**：
      - 支持对任意历史用户/对话节点进行**编辑重发**、**撤回**与**原地分叉平行宇宙（Branch / Fork）**；
      - 通过顶部「会话树 / 分支切换按钮」直观查看分叉树结构并自由穿梭对比（严格遵循 Host 私有内部 `ReasoningTree` 不暴露给 Client，用户看到的是显式可操作的对话分支树）。
@@ -250,7 +252,7 @@ OpenO1 底层参考 **DSH（Host / Client 双 Surface）** 与 **Cordis（Spatio
 
 1. **后台 Work / Subagent 实时追踪面板**：
    - Work 启动后自动收入右侧后台自主执行，中间 Chat 保持完全空闲可继续聊天或再启动多个并行 Work；
-   - 用户可随时点开任意后台 Work 围观高层阶段、预算/Token 消耗（等宽数字滚轮）、子 Agent 状态与公开证据，也可随时**中途打断、发送纠偏指令（Steer）或追加上传文件**；
+   - 用户可随时点开任意后台 Work 围观高层阶段（中文）、指令原文、预算/Token 消耗（等宽数字滚轮）、实时子 Worker 状态（`WorkerLifecycle` 控制）与公开证据，也可随时**中途打断、发送纠偏指令（Steer）**；右侧提供「当前会话 / 项目全部 Work」切换以查看独立 L2 Work 与新建 Work 表单。**当前边界**：纠偏附带的附件目前仅将 `artifact_id` 文本引用注入任务提示词，执行侧不会自动读取文件内容，前端已如实提示。
    - 严格遵守 Host/Client 边界：只展示高层进展与可公开证据，不直接裸露内部 `ReasoningTree` 搜索垃圾。
 2. **修改对比（Diff）面板**：
    - 集中展示文件、代码、网页、文档变更前后差异。当前 API 支持按文件或整组回滚，逐 hunk 采纳、拒绝与按轮次回滚仍待对应协议。
@@ -400,6 +402,7 @@ flowchart LR
     - **执行档位（三级）**：
       - `Standard` 为单 Agent 常规执行，遵循通用权限、预算、检查点与验证策略。它是默认档位，不改变模型供应商，也不自动扩大权限。
       - `Boost` 采用报告归纳的委派闭环。协调 Agent 先判断任务是否简单，简单任务可自行完成；非简单的编码或调查任务默认委派给**一个**匹配专长的子 Agent。协调 Agent 保留用户原始任务文本，传递必要上下文并独立核验产出；发现缺陷时把具体问题交回同一子 Agent 继续修复，直到满足验收条件或明确报告阻塞。Boost 使用串行主从委派，不展开并行 worker 团队，也不代表切换隐藏模型或增加权限。
+      - Boost 的完整契约（路由与 Solo、任务传递模板、核验与返修闭环、预算与恢复、验收标准与已定稿决策）见 [`BOOST_PRD.md`](./BOOST_PRD.md)；本节"报告"指本机 Antigravity Boost 模式技术报告，出处见该文档页首与 §15。
       - `Pro` 承接原 Boost 的深度攻坚方向，使用 Heraclitus 多 Agent 动态编排、事件驱动 Swarm、动态工作流、独立验证与对抗性证伪。它适用于开放问题、跨模块复杂实施与需要并行探索的任务。是否并行由编排器根据目标、预算和安全上限决定。
     - **名称迁移**：旧 PRD 中的动态 Swarm 与 Concept-Ledger Boost 归入 `Pro`；`Boost` 统一表示单子 Agent 委派协议。界面只提供这三个用户可选档位。
     - **档位继承**　独立 Work 省略档位时使用 Standard。关联 Chat 的请求省略档位时，在创建事务中读取父 Chat 档位。Chat 内的 `spawn_work` 沿用当前回合生效的档位。显式指定的档位始终优先，包括从 Pro 改选 Standard。未选择覆盖时，客户端保留字段缺省。

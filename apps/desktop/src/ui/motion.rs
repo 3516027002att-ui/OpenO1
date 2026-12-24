@@ -144,9 +144,40 @@ pub fn popover(panel: El) -> El {
     let transition = if tokens::display_preferences().reduced_motion() {
         Transition::opacity()
     } else {
-        Transition::scale(0.98)
+        Transition::scale(0.96)
     };
     panel.transition(transition.springs(SpringPair::new(spring, spring)))
+}
+
+/// Accordion disclosure for structured containers/forms/diffs: critically
+/// damped `ContainerSpring` opacity transition without blurring controls.
+pub fn accordion_body(body: El) -> El {
+    let display = tokens::display_preferences();
+    if display.reduced_motion() {
+        let fade = rune::Curve::tween(0.120, rune::Easing::LINEAR);
+        return body.transition(Transition::opacity()).transition_motion(fade, fade);
+    }
+    let s = container();
+    body.transition(Transition::opacity().springs(SpringPair::new(s, s)))
+}
+
+/// Text-only accordion body (thinking/reasoning archives): blur-clear outgoing
+/// body within `ACCORDION_BLUR_CLEAR_S` before collapsing on `ContainerSpring`.
+pub fn text_accordion_body(body: El) -> El {
+    let display = tokens::display_preferences();
+    if display.reduced_motion() {
+        let fade = rune::Curve::tween(0.120, rune::Easing::LINEAR);
+        return body.transition(Transition::opacity()).transition_motion(fade, fade);
+    }
+    if display.reduced_transparency() {
+        let s = container();
+        return body.transition(Transition::opacity().springs(SpringPair::new(s, s)));
+    }
+    let springs = SpringPair::new(
+        container(),
+        Spring::new(ACCORDION_BLUR_CLEAR_S, 0.0),
+    );
+    body.transition(Transition::blur(BLUR_SWAP_RADIUS_PX).springs(springs))
 }
 
 pub fn popover_item(item: El, index: usize) -> El {

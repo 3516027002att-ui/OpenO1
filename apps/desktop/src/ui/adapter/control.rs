@@ -117,6 +117,18 @@ impl LeaseWrite {
 pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
     use Command as C;
     match cmd {
+        C::RefreshCapabilities => {
+            if root.app.conn.resync_pending.is_some() {
+                return;
+            }
+            let daemon = root.app.conn.daemon_generation;
+            super::job(root, client, system::capabilities, move |app, res| {
+                if app.conn.daemon_generation != daemon {
+                    return UiHint::None;
+                }
+                apply::capabilities(app, res)
+            });
+        }
         C::RefreshHealth | C::LoadLease => {
             if root.app.emergency_stop_pending || root.app.reset_pending || root.app.conn.resync_pending.is_some() {
                 root.app.lease_stale = true;

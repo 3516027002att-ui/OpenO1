@@ -47,13 +47,28 @@ where
         .on_press(on_press)
 }
 
-/// Selectable capsule; the active one moves on `IndicatorSpring`.
+/// Selectable capsule button (filters, toggles, mode choices).
 pub fn chip<H>(label: &str, selected: bool, on_press: H) -> El
 where
     H: Fn(&mut Root) + 'static,
 {
+    chip_with_role("button", label, selected, on_press)
+}
+
+/// Tab item for use strictly inside a `role="tablist"` container.
+pub fn tab_chip<H>(label: &str, selected: bool, on_press: H) -> El
+where
+    H: Fn(&mut Root) + 'static,
+{
+    chip_with_role("tab", label, selected, on_press)
+}
+
+fn chip_with_role<H>(role: &'static str, label: &str, selected: bool, on_press: H) -> El
+where
+    H: Fn(&mut Root) + 'static,
+{
     let t = tokens::tokens();
-    el().role("tab")
+    el().role(role)
         .label(label)
         .checked(selected)
         .focusable(true)
@@ -164,6 +179,34 @@ pub fn kv(label: &str, value: &str) -> El {
 pub fn toasts(root: &Root) -> El {
     let t = tokens::tokens();
     let mut stack = col().key("toasts").gap(tokens::S2).items_end();
+    let total = root.app.toasts.len();
+    if total > 4 {
+        stack = stack.child(
+            row()
+                .key("toasts-overflow")
+                .hit()
+                .px(tokens::S2)
+                .h(22.0)
+                .gap(tokens::S2)
+                .items_center()
+                .radius(tokens::RADIUS_PILL)
+                .fill(t.sidebar_bg)
+                .border(1.0, t.separator)
+                .child(
+                    text(format!("另有 {} 条提示", total - 4))
+                        .font(tokens::caption())
+                        .color(t.text_tertiary),
+                )
+                .child(
+                    el().role("button")
+                        .label("清空全部提示")
+                        .focusable(true)
+                        .press(t.press_overlay)
+                        .child(text("清空").font(tokens::caption()).color(t.accent_text))
+                        .on_press(|root: &mut Root| root.app.toasts.clear()),
+                ),
+        );
+    }
     for toast in root.app.toasts.iter().rev().take(4) {
         let (bg, fg) = match toast.kind {
             ToastKind::Info => (t.card, t.text),
@@ -179,13 +222,18 @@ pub fn toasts(root: &Root) -> El {
             } else {
                 "status"
             })
+            .hit()
             .max_w(420.0)
             .padding(tokens::S2)
             .gap(tokens::S2)
             .radius(tokens::RADIUS_MD)
             .fill(bg)
             .border(1.0, t.separator)
-            .motion(motion::container())
+            .motion(if toast.kind == ToastKind::Success {
+                motion::impact()
+            } else {
+                motion::container()
+            })
             .child(
                 text(toast.message.clone())
                     .font(tokens::caption())

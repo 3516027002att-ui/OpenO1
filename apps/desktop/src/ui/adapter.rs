@@ -11,14 +11,17 @@ pub mod display;
 mod callback_tests;
 mod previews;
 mod drafts;
+pub use drafts::{
+    acknowledge_send, attach_files, begin_edit, begin_fork, cancel_fork, capture_region_screen,
+    capture_virtual_screen, download_artifact, fetch_imported_reasoning, send_composer, send_review,
+};
 mod mutations;
 pub use mutations::{acknowledge_edit, edit_review};
 mod panels;
-pub use drafts::{acknowledge_send, attach_files, begin_edit, begin_fork, cancel_fork, send_composer, send_review};
 mod works;
 mod control;
 mod navigation;
-pub use navigation::select_project;
+pub use navigation::{select_project, select_project_all, select_project_unassigned};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{TryRecvError, sync_channel};
@@ -200,14 +203,14 @@ fn bootstrap(root: &mut Root) {
     dispatch(
         root,
         Command::LoadProjects {
-            include_archived: false,
+            include_archived: root.app.nav.include_archived,
         },
     );
     dispatch(
         root,
         Command::LoadChats {
             project_id: root.app.nav.project_id.clone(),
-            include_archived: false,
+            include_archived: root.app.nav.include_archived,
         },
     );
     if recovered != Some(root.app.works.selection_generation()) {
@@ -244,11 +247,12 @@ fn dispatch_with_client(root: &mut Root, client: Client, cmd: Command) {
     match cmd {
         // ---- system -------------------------------------------------------------
         C::Connect | C::CaptureScreen | C::LoadArtifactImage { .. } => {}
-        C::RefreshHealth | C::LoadLease | C::EmergencyStop { .. } | C::ResetEmergencyStop
+        C::RefreshHealth | C::RefreshCapabilities | C::LoadLease | C::EmergencyStop { .. } | C::ResetEmergencyStop
         | C::ResolveApproval { .. } | C::LoadApprovals => control::dispatch(root, client, cmd),
 
         // ---- projects & chats ---------------------------------------------------
-        C::LoadProjects { .. } | C::CreateProject { .. } | C::LoadChats { .. }
+        C::LoadProjects { .. } | C::CreateProject { .. } | C::UpdateProject { .. }
+        | C::DeleteProject { .. } | C::LoadChats { .. }
         | C::CreateChat { .. } | C::UpdateChat { .. } | C::DeleteChat { .. } => {
             navigation::dispatch(root, client, cmd)
         }
@@ -310,7 +314,11 @@ fn dispatch_with_client(root: &mut Root, client: Client, cmd: Command) {
         | C::DeleteMemory { .. } | C::RestoreMemory { .. } | C::Recall { .. } | C::LoadMesh
         | C::LoadThreads | C::LoadThreadEntries { .. } | C::PatchThread { .. }
         | C::LoadDreamConfig | C::PutDreamConfig { .. } | C::TriggerDream { .. }
-        | C::CancelDream | C::LoadDreamRuns => panels::dispatch(root, client, cmd),
+        | C::CancelDream | C::LoadDreamRuns
+        | C::LoadProjectMemories { .. } | C::CreateProjectMemory { .. }
+        | C::UpdateProjectMemory { .. } | C::DeleteProjectMemory { .. } => {
+            panels::dispatch(root, client, cmd)
+        }
     }
 }
 
@@ -794,23 +802,34 @@ pub fn poll(root: &mut Root, tx: &mut Tx) -> bool {
     changed |= works::poll(root, tx);
     changed |= maybe_refresh_chat(root);
     changed |= maybe_reconnect(root);
+    let toast_count_before = root.app.toasts.len();
+    let now = now_ms();
+    let toast_deadline = root.app.prune_toasts(now).unwrap_or(0);
+    if root.app.toasts.len() != toast_count_before {
+        changed = true;
+    }
     let conn = &root.app.conn;
-    let deadline = if conn.resync_pending.is_some() {
+    let net_deadline = if conn.resync_pending.is_some() {
         conn.resync_retry_at_ms
     } else if conn.phase == ConnPhase::Offline {
         conn.reconnect_at_ms
     } else {
         0
     };
+    let deadline = match (net_deadline, toast_deadline) {
+        (0, b) => b,
+        (a, 0) => a,
+        (a, b) => a.min(b),
+    };
     if deadline != 0 {
-        tx.wake_after(Duration::from_millis(deadline.saturating_sub(now_ms())));
+        tx.wake_after(Duration::from_millis(deadline.saturating_sub(now)));
     }
     changed |= previews::poll(root, tx);
 
     if root.app.nav.screen == crate::app::Screen::Chat {
         if let Some(node_id) = root.app.chat.scroll_to_node.take() {
             if root.app.visible_nodes().iter().any(|n| n.id == node_id) {
-                tx.scroll_into_view(format!("node-{node_id}"));
+                tx.scroll_center_in("messages-scroll", format!("node-{node_id}"));
                 changed = true;
             }
         }
@@ -854,10 +873,29 @@ fn sync_selection(root: &mut Root) -> bool {
     if changed {
         root.ui.bound_project_id.clone_from(&root.app.nav.project_id);
         root.ui.bound_chat_id.clone_from(&root.app.chat.chat_id);
+        root.ui.pending_quote = None;
+        root.ui.node_menu_open = None;
+        root.ui.sidebar_menu_project = None;
+        root.ui.sidebar_menu_chat = None;
+        root.ui.sidebar_confirm_delete = None;
+        root.ui.collapsed_diff_files.clear();
+        root.ui.selected_diff_files.clear();
+        root.ui.expanded_diffs.clear();
         root.app.works.clear_for_chat();
         if root.app.conn.phase == ConnPhase::Ready && root.app.conn.resync_pending.is_none() {
             let command = root.app.load_works_command();
             dispatch(root, command);
+            if root.app.nav.screen == crate::app::Screen::Memory
+                && let Some(project_id) = root.app.nav.project_id.clone()
+            {
+                dispatch(
+                    root,
+                    Command::LoadProjectMemories {
+                        project_id,
+                        include_inactive: false,
+                    },
+                );
+            }
         }
     }
     let injection_changed = root.bind_injection();

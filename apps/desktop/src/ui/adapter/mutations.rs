@@ -387,9 +387,11 @@ mod tests {
     fn branch(id: &str) -> ChatResponse {
         ChatResponse { chat: Chat {
             id: "a".into(), project_id: None, title: "旧标题".into(), title_locked: false,
-            pinned: false, archived: false, active_branch_id: id.into(), active_leaf_node_id: None,
+            pinned: false, archived: false, starred: false, do_not_remember: false,
+            active_branch_id: id.into(), active_leaf_node_id: None,
             memory_snapshot_version: 0, memory_snapshot_json: None, reasoning_effort: None,
-            execution_tier: Default::default(), created_at_ms: 0, updated_at_ms: 0, last_message_at_ms: 0,
+            execution_tier: Default::default(), external_source: None, external_id: None,
+            metadata: serde_json::json!({}), created_at_ms: 0, updated_at_ms: 0, last_message_at_ms: 0,
         }}
     }
 

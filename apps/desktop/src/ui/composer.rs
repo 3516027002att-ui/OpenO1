@@ -54,6 +54,70 @@ pub fn view(root: &Root) -> El {
         wrap = wrap.child(strip);
     }
     let draft = &root.app.composer;
+    if let Some(pending) = root.ui.pending_quote.clone() {
+        let preview: String = pending.quote.chars().take(60).collect();
+        let node_id = pending.node_id.clone();
+        let quote_for_copy = pending.quote.clone();
+        wrap = wrap.child(
+            row()
+                .key("composer-pending-quote")
+                .w_full()
+                .padding(tokens::S2)
+                .gap(tokens::S2)
+                .items_center()
+                .radius(tokens::RADIUS_SM)
+                .fill(t.accent_soft)
+                .child(
+                    text(format!("已选中：“{preview}”"))
+                        .font(tokens::caption())
+                        .color(t.text)
+                        .truncate()
+                        .grow(1.0),
+                )
+                .child(widgets::button("加入批注", widgets::Tone::Primary, move |root| {
+                    if let Some(p) = root.ui.pending_quote.take() {
+                        if !root.app.composer.annotations.iter().any(|a| {
+                            a.target_node_id == node_id
+                                && a.quote == p.quote
+                                && a.start_offset == p.start_offset
+                                && a.end_offset == p.end_offset
+                        }) {
+                            let ann_id = root.app.next_idempotency_key();
+                            root.ui.annotation_notes.insert(ann_id.clone(), rune::TextEdit::new(""));
+                            root.app.composer.annotations.push(crate::api::dto::InlineAnnotation {
+                                id: ann_id,
+                                target_node_id: p.node_id,
+                                quote: p.quote,
+                                note: String::new(),
+                                start_offset: p.start_offset,
+                                end_offset: p.end_offset,
+                                source_file: None,
+                                source_line: None,
+                            });
+                        }
+                    }
+                }))
+                .child(
+                    el().role("button")
+                        .label("复制选区")
+                        .focusable(true)
+                        .h(26.0)
+                        .px(tokens::S2)
+                        .center()
+                        .radius(tokens::RADIUS_SM)
+                        .press(t.press_overlay)
+                        .press_scale(motion::PRESS_SCALE)
+                        .child(text("复制").font(tokens::caption()).color(t.text_secondary))
+                        .on_press(move |root: &mut Root, tx: &mut rune::Tx| {
+                            tx.copy(quote_for_copy.clone());
+                            root.ui.pending_quote = None;
+                        }),
+                )
+                .child(widgets::button("取消", widgets::Tone::Ghost, |root| {
+                    root.ui.pending_quote = None;
+                })),
+        );
+    }
     if !draft.annotations.is_empty() || !draft.attachments.is_empty() {
         // Keep the growing editor and send/stop controls outside this viewport.
         let mut extras = col()
@@ -96,7 +160,7 @@ pub fn view(root: &Root) -> El {
     );
 
     if let Some(error) = root.app.composer.error.clone() {
-        wrap = wrap.child(
+        wrap = wrap.child(motion::failure_feedback(
             col()
                 .key("composer-error")
                 .w_full()
@@ -104,7 +168,7 @@ pub fn view(root: &Root) -> El {
                 .min_h(0.0)
                 .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(widgets::banner(&error, widgets::Tone::Danger)),
-        );
+        ));
     }
 
     if let Some(review) = adapter::send_review(root) {
@@ -189,7 +253,7 @@ fn attachments(root: &Root) -> El {
         } else if let Some(error) = &att.error {
             format!("{} · {error}", att.name)
         } else {
-            format!("{} · {}", att.name, human_bytes(att.byte_len))
+            format!("{} · {}", att.name, tokens::human_bytes(att.byte_len))
         };
         let mut chip = row()
                 .key(format!("composer-att-{draft_id}"))
@@ -243,11 +307,17 @@ fn footer(root: &Root) -> El {
 
     let model = root
         .app
-        .models
-        .bindings
-        .iter()
-        .find(|b| b.role == "chat")
-        .map(|b| b.model_id.clone())
+        .visible_live()
+        .and_then(|l| l.model.clone())
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            root.app
+                .models
+                .bindings
+                .iter()
+                .find(|b| b.role == "chat")
+                .map(|b| b.model_id.clone())
+        })
         .unwrap_or_else(|| "未绑定模型".into());
 
     // Sending None preserves the Chat setting, even if it was previously High.
@@ -270,6 +340,36 @@ fn footer(root: &Root) -> El {
         .flex_wrap()
         .gap(tokens::S2)
         .items_center()
+        .child(
+            el().key("composer-attach")
+                .role("button")
+                .label("添加附件")
+                .focusable(true)
+                .h(26.0)
+                .w(26.0)
+                .center()
+                .radius(tokens::RADIUS_PILL)
+                .fill(t.sidebar_bg)
+                .press(t.press_overlay)
+                .press_scale(motion::PRESS_SCALE)
+                .child(text("+").font(tokens::body()).color(t.text_secondary))
+                .on_press(|_root: &mut Root, tx: &mut rune::Tx| {
+                    let options = rune::FileDialogOptions {
+                        title: "选择附件".into(),
+                        ..Default::default()
+                    };
+                    tx.open_files(options, |root: &mut Root, result, _| {
+                        if let Ok(Some(paths)) = result {
+                            adapter::attach_files(root, &paths);
+                        } else if let Err(err) = result {
+                            root.app.toast(
+                                crate::app::ToastKind::Warning,
+                                format!("无法打开文件选择器：{err}"),
+                            );
+                        }
+                    });
+                }),
+        )
         .child(widgets::chip(&model, false, |root: &mut Root| {
             root.app.nav.screen = Screen::Models;
         }).key("composer-model").max_w(156.0).help(model));
@@ -307,16 +407,4 @@ fn footer(root: &Root) -> El {
             }).key(if fork { "composer-send-fork" } else { "composer-send" })
         })
         .fill(t.bg)
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    let b = bytes as f64;
-    if b < KIB {
-        format!("{bytes} B")
-    } else if b < KIB * KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{:.1} MiB", b / (KIB * KIB))
-    }
 }
