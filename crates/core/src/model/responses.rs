@@ -152,6 +152,11 @@ impl ResponsesApiClient {
                                     }));
                                 }
                             }
+                            other => {
+                                if let Some(desc) = other.describe_attachment_text() {
+                                    parts.push(json!({ "type": part_type, "text": desc }));
+                                }
+                            }
                         }
                     }
                     out.push(json!({
@@ -417,6 +422,14 @@ fn append_tool_attachments_for_responses(
                         output_text.push('\n');
                     }
                     output_text.push_str(&placeholder);
+                }
+            }
+            other => {
+                if let Some(desc) = other.describe_attachment_text() {
+                    if !output_text.is_empty() && !output_text.ends_with('\n') {
+                        output_text.push('\n');
+                    }
+                    output_text.push_str(&desc);
                 }
             }
         }

@@ -162,6 +162,23 @@ struct Cli {
 enum Commands {
     /// Start or inspect the local OpenO1 daemon (`openo1d`).
     Daemon(DaemonArgs),
+    /// Import an OpenAI ChatGPT full data export into local OpenO1 storage.
+    ImportOpenai(ImportOpenaiArgs),
+}
+
+#[derive(Debug, Args)]
+struct ImportOpenaiArgs {
+    /// Path to the extracted ChatGPT export directory containing `conversations-*.json`.
+    #[arg(long, value_name = "DIR")]
+    export_dir: PathBuf,
+
+    /// Target OpenO1 data directory (falls back to OPENO1_HOME or ~/.openo1).
+    #[arg(long, value_name = "DIR")]
+    home: Option<PathBuf>,
+
+    /// Scan and report without writing any files or database rows.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -274,14 +291,26 @@ async fn main() -> ExitCode {
 
     let mut cli = Cli::parse();
 
-    if let Some(Commands::Daemon(daemon_args)) = cli.command.take() {
-        return match run_daemon_command(daemon_args).await {
-            Ok(code) => code,
-            Err(err) => {
-                eprintln!("error: {err:#}");
-                ExitCode::FAILURE
-            }
-        };
+    match cli.command.take() {
+        Some(Commands::Daemon(daemon_args)) => {
+            return match run_daemon_command(daemon_args).await {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("error: {err:#}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some(Commands::ImportOpenai(import_args)) => {
+            return match run_import_openai_command(import_args).await {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("error: {err:#}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        None => {}
     }
 
     if cli.list_tools {
@@ -730,6 +759,23 @@ fn prompt_user_approval(
         "a" | "abort" => ReviewDecision::Abort,
         _ => ReviewDecision::Denied,
     }
+}
+
+async fn run_import_openai_command(args: ImportOpenaiArgs) -> anyhow::Result<ExitCode> {
+    let home_dir = args
+        .home
+        .unwrap_or_else(openo1_storage::StorageConfig::default_home_dir);
+    let storage = openo1_storage::Storage::open_in_dir(&home_dir)
+        .with_context(|| format!("failed opening OpenO1 storage at {}", home_dir.display()))?;
+    let opts = openo1_storage::OpenAiImportOptions {
+        export_dir: args.export_dir,
+        dry_run: args.dry_run,
+        summary_dir: Some(home_dir.join("imports")),
+    };
+    let report = openo1_storage::import_openai_export(&storage, &opts).await?;
+    storage.shutdown().await?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

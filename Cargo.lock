@@ -962,6 +962,7 @@ dependencies = [
  "openo1-core",
  "openo1-heraclitus",
  "openo1-protocol",
+ "openo1-storage",
  "openo1-tools",
  "serde_json",
  "tempfile",

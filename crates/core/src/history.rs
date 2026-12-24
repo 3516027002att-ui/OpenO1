@@ -395,6 +395,9 @@ fn estimate_content_item_tokens(c: &ContentItem) -> usize {
     match c {
         ContentItem::Text { text } => approx_token_count(text) + 4,
         ContentItem::ImageArtifact { .. } => ESTIMATED_IMAGE_ARTIFACT_TOKENS,
+        other => other
+            .describe_attachment_text()
+            .map_or(8, |s| approx_token_count(&s) + 4),
     }
 }
 

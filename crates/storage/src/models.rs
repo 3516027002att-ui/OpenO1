@@ -533,6 +533,10 @@ pub struct Chat {
     pub title_locked: bool,
     pub pinned: bool,
     pub archived: bool,
+    #[serde(default)]
+    pub starred: bool,
+    #[serde(default)]
+    pub do_not_remember: bool,
     pub active_branch_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_leaf_node_id: Option<String>,
@@ -542,6 +546,12 @@ pub struct Chat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     pub execution_tier: OrchestrationProfileKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default = "default_json_object")]
+    pub metadata: Value,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub last_message_at_ms: u64,
@@ -554,8 +564,18 @@ pub struct CreateChat {
     pub title: Option<String>,
     pub title_locked: bool,
     pub pinned: bool,
+    #[serde(default)]
+    pub starred: bool,
+    #[serde(default)]
+    pub do_not_remember: bool,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub execution_tier: OrchestrationProfileKind,
+    #[serde(default)]
+    pub external_source: Option<String>,
+    #[serde(default)]
+    pub external_id: Option<String>,
+    #[serde(default = "default_json_object")]
+    pub metadata: Value,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,6 +594,10 @@ pub struct UpdateChat {
     pub pinned: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starred: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub do_not_remember: Option<bool>,
     #[serde(
         default,
         deserialize_with = "deserialize_nullable_patch",
@@ -582,6 +606,8 @@ pub struct UpdateChat {
     pub reasoning_effort: Option<Option<ReasoningEffort>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_tier: Option<OrchestrationProfileKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

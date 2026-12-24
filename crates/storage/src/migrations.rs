@@ -36,6 +36,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "v4_rollback_checkpoint",
         sql: include_str!("sql/v4_rollback_checkpoint.sql"),
     },
+    Migration {
+        version: 5,
+        name: "v5_external_import_compat",
+        sql: include_str!("sql/v5_external_import_compat.sql"),
+    },
 ];
 
 /// Git may check out these reviewed files with LF or CRLF.
@@ -264,7 +269,7 @@ mod tests {
         let mut conn = Connection::open(&path)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         run_migrations(&mut conn)?;
-        assert_eq!(current_schema_version(&conn)?, 4);
+        assert_eq!(current_schema_version(&conn)?, 5);
         check_tier(&conn, "standard", "standard")?;
         check_tier(&conn, "boost", "pro")?;
         check_tier(&conn, "deep_research", "pro")?;
@@ -305,7 +310,7 @@ mod tests {
             conn.execute_batch("DROP TRIGGER reject_migration;")?;
         }
         run_migrations(&mut conn)?;
-        assert_eq!(current_schema_version(&conn)?, 4);
+        assert_eq!(current_schema_version(&conn)?, 5);
         check_tier(&conn, "legacy", "pro")?;
         Ok(())
     }
@@ -334,7 +339,7 @@ mod tests {
             let mut conn = Connection::open(&path)?;
             conn.execute_batch("PRAGMA foreign_keys = ON;")?;
             run_migrations(&mut conn)?;
-            assert_eq!(current_schema_version(&conn)?, 4);
+            assert_eq!(current_schema_version(&conn)?, 5);
             for tier in ["standard", "boost", "pro"] {
                 check_tier(&conn, tier, tier)?;
             }

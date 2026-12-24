@@ -92,17 +92,20 @@ impl ChatsRepo {
                     }
                 }
 
+                let metadata_json = serde_json::to_string(&input.metadata)?;
                 tx.execute(
                     "INSERT INTO chats (
                         id, project_id, title, title_locked, pinned, archived,
                         active_branch_id, active_leaf_node_id, memory_snapshot_version,
                         memory_snapshot_json, reasoning_effort, execution_tier,
-                        created_at_ms, updated_at_ms, last_message_at_ms
+                        created_at_ms, updated_at_ms, last_message_at_ms,
+                        starred, do_not_remember, external_source, external_id, metadata_json
                      ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, 0,
                         ?6, NULL, 0,
                         NULL, ?7, ?8,
-                        ?9, ?9, ?9
+                        ?9, ?9, ?9,
+                        ?10, ?11, ?12, ?13, ?14
                      )",
                     params![
                         id,
@@ -114,6 +117,11 @@ impl ChatsRepo {
                         input.reasoning_effort.map(|e| e.as_str()),
                         execution_tier_to_str(input.execution_tier),
                         u64_to_i64(now),
+                        i64::from(input.starred),
+                        i64::from(input.do_not_remember),
+                        input.external_source,
+                        input.external_id,
+                        metadata_json,
                     ],
                 )?;
 
@@ -124,12 +132,17 @@ impl ChatsRepo {
                     title_locked: input.title_locked,
                     pinned: input.pinned,
                     archived: false,
+                    starred: input.starred,
+                    do_not_remember: input.do_not_remember,
                     active_branch_id,
                     active_leaf_node_id: None,
                     memory_snapshot_version: 0,
                     memory_snapshot_json: None,
                     reasoning_effort: input.reasoning_effort,
                     execution_tier: input.execution_tier,
+                    external_source: input.external_source,
+                    external_id: input.external_id,
+                    metadata: input.metadata,
                     created_at_ms: now,
                     updated_at_ms: now,
                     last_message_at_ms: now,
@@ -146,7 +159,8 @@ impl ChatsRepo {
                     "SELECT id, project_id, title, title_locked, pinned, archived,
                             active_branch_id, active_leaf_node_id, memory_snapshot_version,
                             memory_snapshot_json, reasoning_effort, execution_tier,
-                            created_at_ms, updated_at_ms, last_message_at_ms
+                            created_at_ms, updated_at_ms, last_message_at_ms,
+                            starred, do_not_remember, external_source, external_id, metadata_json
                      FROM chats WHERE id = ?1",
                     params![id],
                     row_to_chat,
@@ -174,7 +188,8 @@ impl ChatsRepo {
                             "SELECT id, project_id, title, title_locked, pinned, archived,
                                     active_branch_id, active_leaf_node_id, memory_snapshot_version,
                                     memory_snapshot_json, reasoning_effort, execution_tier,
-                                    created_at_ms, updated_at_ms, last_message_at_ms
+                                    created_at_ms, updated_at_ms, last_message_at_ms,
+                                    starred, do_not_remember, external_source, external_id, metadata_json
                              FROM chats
                              WHERE project_id = ?1
                              ORDER BY archived ASC, pinned DESC, last_message_at_ms DESC
@@ -190,7 +205,8 @@ impl ChatsRepo {
                             "SELECT id, project_id, title, title_locked, pinned, archived,
                                     active_branch_id, active_leaf_node_id, memory_snapshot_version,
                                     memory_snapshot_json, reasoning_effort, execution_tier,
-                                    created_at_ms, updated_at_ms, last_message_at_ms
+                                    created_at_ms, updated_at_ms, last_message_at_ms,
+                                    starred, do_not_remember, external_source, external_id, metadata_json
                              FROM chats
                              WHERE project_id = ?1 AND archived = 0
                              ORDER BY pinned DESC, last_message_at_ms DESC
@@ -206,7 +222,8 @@ impl ChatsRepo {
                             "SELECT id, project_id, title, title_locked, pinned, archived,
                                     active_branch_id, active_leaf_node_id, memory_snapshot_version,
                                     memory_snapshot_json, reasoning_effort, execution_tier,
-                                    created_at_ms, updated_at_ms, last_message_at_ms
+                                    created_at_ms, updated_at_ms, last_message_at_ms,
+                                    starred, do_not_remember, external_source, external_id, metadata_json
                              FROM chats
                              ORDER BY archived ASC, pinned DESC, last_message_at_ms DESC
                              LIMIT ?1",
@@ -221,7 +238,8 @@ impl ChatsRepo {
                             "SELECT id, project_id, title, title_locked, pinned, archived,
                                     active_branch_id, active_leaf_node_id, memory_snapshot_version,
                                     memory_snapshot_json, reasoning_effort, execution_tier,
-                                    created_at_ms, updated_at_ms, last_message_at_ms
+                                    created_at_ms, updated_at_ms, last_message_at_ms,
+                                    starred, do_not_remember, external_source, external_id, metadata_json
                              FROM chats
                              WHERE archived = 0
                              ORDER BY pinned DESC, last_message_at_ms DESC
@@ -262,13 +280,23 @@ impl ChatsRepo {
                 if let Some(archived) = patch.archived {
                     chat.archived = archived;
                 }
+                if let Some(starred) = patch.starred {
+                    chat.starred = starred;
+                }
+                if let Some(dnr) = patch.do_not_remember {
+                    chat.do_not_remember = dnr;
+                }
                 if let Some(effort) = patch.reasoning_effort {
                     chat.reasoning_effort = effort;
                 }
                 if let Some(tier) = patch.execution_tier {
                     chat.execution_tier = tier;
                 }
+                if let Some(metadata) = patch.metadata {
+                    chat.metadata = metadata;
+                }
                 chat.updated_at_ms = now;
+                let metadata_json = serde_json::to_string(&chat.metadata)?;
 
                 tx.execute(
                     "UPDATE chats SET
@@ -279,7 +307,10 @@ impl ChatsRepo {
                         archived = ?6,
                         reasoning_effort = ?7,
                         execution_tier = ?8,
-                        updated_at_ms = ?9
+                        updated_at_ms = ?9,
+                        starred = ?10,
+                        do_not_remember = ?11,
+                        metadata_json = ?12
                      WHERE id = ?1",
                     params![
                         chat.id,
@@ -291,6 +322,9 @@ impl ChatsRepo {
                         chat.reasoning_effort.map(|e| e.as_str()),
                         execution_tier_to_str(chat.execution_tier),
                         u64_to_i64(chat.updated_at_ms),
+                        i64::from(chat.starred),
+                        i64::from(chat.do_not_remember),
+                        metadata_json,
                     ],
                 )?;
                 Ok(chat)
@@ -1481,16 +1515,18 @@ impl ChatsRepo {
         self.db
             .read_background(move |conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT id, chat_id, parent_id, branch_id, branch_role, visibility,
-                            revert_group_id, dream_state, depth, seq, role,
-                            content_text, preview_text, NULL,
-                            attachments_json, annotations_json, reactions_json,
-                            tool_calls_json, usage_json, metadata_json, created_at_ms
-                     FROM chat_nodes
-                     WHERE dream_state = 'pending'
-                       AND branch_role = 'active'
-                       AND visibility = 'visible'
-                     ORDER BY created_at_ms ASC, seq ASC
+                    "SELECT n.id, n.chat_id, n.parent_id, n.branch_id, n.branch_role, n.visibility,
+                            n.revert_group_id, n.dream_state, n.depth, n.seq, n.role,
+                            n.content_text, n.preview_text, NULL,
+                            n.attachments_json, n.annotations_json, n.reactions_json,
+                            n.tool_calls_json, n.usage_json, n.metadata_json, n.created_at_ms
+                     FROM chat_nodes n
+                     INNER JOIN chats c ON c.id = n.chat_id
+                     WHERE n.dream_state = 'pending'
+                       AND n.branch_role = 'active'
+                       AND n.visibility = 'visible'
+                       AND c.do_not_remember = 0
+                     ORDER BY n.created_at_ms ASC, n.seq ASC
                      LIMIT ?1",
                 )?;
                 let mut rows = stmt.query(params![limit])?;
@@ -1508,11 +1544,13 @@ impl ChatsRepo {
         self.db
             .read_background(move |conn| {
                 let count: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM chat_nodes
-                     WHERE dream_state = 'pending'
-                       AND branch_role = 'active'
-                       AND visibility = 'visible'
-                       AND role = 'user'",
+                    "SELECT COUNT(*) FROM chat_nodes n
+                     INNER JOIN chats c ON c.id = n.chat_id
+                     WHERE n.dream_state = 'pending'
+                       AND n.branch_role = 'active'
+                       AND n.visibility = 'visible'
+                       AND n.role = 'user'
+                       AND c.do_not_remember = 0",
                     [],
                     |row| row.get(0),
                 )?;
@@ -1553,7 +1591,8 @@ fn fetch_chat_tx(conn: &Connection, chat_id: &str) -> StorageResult<Chat> {
         "SELECT id, project_id, title, title_locked, pinned, archived,
                 active_branch_id, active_leaf_node_id, memory_snapshot_version,
                 memory_snapshot_json, reasoning_effort, execution_tier,
-                created_at_ms, updated_at_ms, last_message_at_ms
+                created_at_ms, updated_at_ms, last_message_at_ms,
+                starred, do_not_remember, external_source, external_id, metadata_json
          FROM chats WHERE id = ?1",
         params![chat_id],
         row_to_chat,
@@ -1750,6 +1789,9 @@ fn json_array_len(json_str: &str) -> u32 {
 fn row_to_chat(row: &Row<'_>) -> rusqlite::Result<Chat> {
     let effort_str: Option<String> = row.get(10)?;
     let tier_str: String = row.get(11)?;
+    let metadata_json: String = row.get(19)?;
+    let metadata: serde_json::Value =
+        serde_json::from_str(&metadata_json).unwrap_or_else(|_| serde_json::json!({}));
     Ok(Chat {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -1757,12 +1799,17 @@ fn row_to_chat(row: &Row<'_>) -> rusqlite::Result<Chat> {
         title_locked: row.get::<_, i64>(3)? != 0,
         pinned: row.get::<_, i64>(4)? != 0,
         archived: row.get::<_, i64>(5)? != 0,
+        starred: row.get::<_, i64>(15)? != 0,
+        do_not_remember: row.get::<_, i64>(16)? != 0,
         active_branch_id: row.get(6)?,
         active_leaf_node_id: row.get(7)?,
         memory_snapshot_version: i64_to_u64(row.get(8)?),
         memory_snapshot_json: row.get(9)?,
         reasoning_effort: parse_reasoning_effort(effort_str),
         execution_tier: parse_execution_tier(&tier_str),
+        external_source: row.get(17)?,
+        external_id: row.get(18)?,
+        metadata,
         created_at_ms: i64_to_u64(row.get(12)?),
         updated_at_ms: i64_to_u64(row.get(13)?),
         last_message_at_ms: i64_to_u64(row.get(14)?),

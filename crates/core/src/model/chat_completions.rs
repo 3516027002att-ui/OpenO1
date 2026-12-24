@@ -530,6 +530,7 @@ fn flatten_content_to_text(content: &[ContentItem], omitted_as_old_turn: bool) -
                 *height,
                 omitted_as_old_turn,
             )),
+            other => std::borrow::Cow::Owned(other.describe_attachment_text().unwrap_or_default()),
         };
         if !out.is_empty() && !piece.is_empty() {
             out.push('\n');
@@ -582,6 +583,11 @@ fn build_user_content_value(
                         "type": "text",
                         "text": format_image_placeholder(artifact_id, mime_type, *width, *height, false),
                     }));
+                }
+            }
+            other => {
+                if let Some(desc) = other.describe_attachment_text() {
+                    parts.push(json!({ "type": "text", "text": desc }));
                 }
             }
         }
@@ -655,6 +661,14 @@ fn build_tool_output_content(
                         text_buf.push('\n');
                     }
                     text_buf.push_str(&placeholder);
+                }
+            }
+            other => {
+                if let Some(desc) = other.describe_attachment_text() {
+                    if !text_buf.is_empty() && !text_buf.ends_with('\n') {
+                        text_buf.push('\n');
+                    }
+                    text_buf.push_str(&desc);
                 }
             }
         }

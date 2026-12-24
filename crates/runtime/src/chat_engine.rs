@@ -1965,12 +1965,12 @@ impl ChatEngine {
                         Some(ImageDetail::Auto),
                     ));
                 } else {
-                    items.push(ContentItem::text(format!(
-                        "[Attached Artifact: id={} mime={} name={}]",
+                    items.push(ContentItem::file_artifact(
                         meta.artifact_id,
                         meta.mime_type,
-                        meta.original_name.as_deref().unwrap_or("unnamed")
-                    )));
+                        meta.original_name,
+                        Some(meta.byte_len),
+                    ));
                 }
             } else if self.storage.artifacts().exists(aid)? {
                 items.push(ContentItem::image_artifact(

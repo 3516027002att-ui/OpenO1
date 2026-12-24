@@ -37,6 +37,29 @@ pub enum ContentItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
     },
+    /// Non-image content-addressed file stored in `ArtifactStore` (PDF, DOCX, MD, code, video, etc.).
+    FileArtifact {
+        artifact_id: String,
+        mime_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byte_len: Option<u64>,
+    },
+    /// Placeholder for externally referenced media whose bytes are missing or real-time A/V.
+    ExternalMediaPlaceholder {
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byte_len: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcription: Option<String>,
+    },
 }
 
 impl ContentItem {
@@ -63,7 +86,85 @@ impl ContentItem {
     pub fn as_text(&self) -> Option<&str> {
         match self {
             Self::Text { text } => Some(text.as_str()),
-            Self::ImageArtifact { .. } => None,
+            Self::ImageArtifact { .. }
+            | Self::FileArtifact { .. }
+            | Self::ExternalMediaPlaceholder { .. } => None,
+        }
+    }
+
+    pub fn file_artifact(
+        artifact_id: impl Into<String>,
+        mime_type: impl Into<String>,
+        name: Option<String>,
+        byte_len: Option<u64>,
+    ) -> Self {
+        Self::FileArtifact {
+            artifact_id: artifact_id.into(),
+            mime_type: mime_type.into(),
+            name,
+            byte_len,
+        }
+    }
+
+    pub fn artifact_id(&self) -> Option<&str> {
+        match self {
+            Self::ImageArtifact { artifact_id, .. } | Self::FileArtifact { artifact_id, .. } => {
+                Some(artifact_id.as_str())
+            }
+            Self::Text { .. } | Self::ExternalMediaPlaceholder { .. } => None,
+        }
+    }
+
+    /// Compact text representation for non-image items sent to LLM wire protocols.
+    pub fn describe_attachment_text(&self) -> Option<String> {
+        match self {
+            Self::Text { .. } | Self::ImageArtifact { .. } => None,
+            Self::FileArtifact {
+                artifact_id,
+                mime_type,
+                name,
+                byte_len,
+            } => {
+                let name = name.as_deref().unwrap_or("unnamed");
+                match byte_len {
+                    Some(n) => Some(format!(
+                        "[Attached File: id={artifact_id} mime={mime_type} name={name} bytes={n}]"
+                    )),
+                    None => Some(format!(
+                        "[Attached File: id={artifact_id} mime={mime_type} name={name}]"
+                    )),
+                }
+            }
+            Self::ExternalMediaPlaceholder {
+                kind,
+                external_id,
+                mime_type,
+                name,
+                transcription,
+                ..
+            } => {
+                let mut parts = vec![format!("kind={kind}")];
+                if let Some(id) = external_id.as_deref()
+                    && !id.is_empty()
+                {
+                    parts.push(format!("id={id}"));
+                }
+                if let Some(m) = mime_type.as_deref()
+                    && !m.is_empty()
+                {
+                    parts.push(format!("mime={m}"));
+                }
+                if let Some(n) = name.as_deref()
+                    && !n.is_empty()
+                {
+                    parts.push(format!("name={n}"));
+                }
+                let header = format!("[External Media: {}]", parts.join(" "));
+                match transcription.as_deref().filter(|t| !t.trim().is_empty()) {
+                    Some(t) => Some(format!("{header} {t}")),
+                    None => Some(header),
+                }
+            }
         }
     }
 
