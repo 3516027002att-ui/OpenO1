@@ -24,6 +24,12 @@ use crate::state::DaemonState;
 #[derive(Debug, Default, Deserialize)]
 pub struct ListChatsQuery {
     #[serde(default)]
+    pub unassigned: bool,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(default)]
+    pub after_id: Option<String>,
+    #[serde(default)]
     pub project_id: Option<String>,
     #[serde(default)]
     pub include_archived: bool,
@@ -40,18 +46,36 @@ pub async fn list_chats(
     State(state): State<DaemonState>,
     ApiQuery(query): ApiQuery<ListChatsQuery>,
 ) -> ApiResult<Json<Value>> {
-    let chats = state
-        .runtime
-        .list_chats(
-            query.project_id.as_deref(),
-            query.include_archived,
-            query.limit,
-        )
-        .await?;
-    Ok(Json(json!({ "chats": chats })))
+    let limit = query.limit.max(1);
+    let mut chats = state.runtime.storage().chats()
+        .list_page(query.project_id.as_deref(), query.unassigned, query.include_archived,
+            query.after_id.as_deref(), limit.saturating_add(1), query.compact)
+        .await.map_err(openo1_runtime::RuntimeError::from)?;
+    let next = if chats.len() > limit {
+        chats.pop();
+        chats.last().map(|c| &c.id)
+    } else { None };
+    Ok(Json(json!({ "chats": chats, "next_after_id": next })))
 }
 
 /// `POST /v1/chats`
+pub(super) async fn create_chat_with_receipt(
+    State(state): State<DaemonState>,
+    receipt: Option<axum::Extension<crate::security::ChatReceipt>>,
+    ApiJson(mut input): ApiJson<CreateChat>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    if let Some(axum::Extension(receipt)) = receipt {
+        let id = input
+            .id
+            .take()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| openo1_storage::time::new_id(if input.temporary { "chat_tmp" } else { "chat" }));
+        receipt.bind(&id);
+        input.id = Some(id);
+    }
+    create_chat(State(state), ApiJson(input)).await
+}
+
 pub async fn create_chat(
     State(state): State<DaemonState>,
     ApiJson(input): ApiJson<CreateChat>,
@@ -84,7 +108,18 @@ pub async fn delete_chat(
     State(state): State<DaemonState>,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<Value>> {
-    let deleted = state.runtime.delete_chat(&id).await?;
+    // A client can disconnect after the service accepts the delete. Keep cache
+    // invalidation attached to the operation rather than its HTTP response.
+    let operation_id = id.clone();
+    let deleted = tokio::spawn(async move {
+        let deleted = state.runtime.delete_chat(&operation_id).await?;
+        if deleted {
+            state.security.forget_chat_receipts(&operation_id);
+        }
+        Ok::<_, openo1_runtime::RuntimeError>(deleted)
+    })
+    .await
+    .map_err(|_| ApiError::internal("chat deletion task interrupted"))??;
     if !deleted {
         return Err(ApiError::not_found("chat", id));
     }
@@ -246,6 +281,19 @@ pub async fn activate_chat_branch(
     Ok(Json(json!({ "chat": chat })))
 }
 
+/// A separate URL ensures older daemons cannot silently discard a turn ID.
+pub async fn interrupt_chat_turn(
+    State(state): State<DaemonState>,
+    ApiPath((chat_id, turn_id)): ApiPath<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let interrupted = state.runtime.chat_engine().interrupt_turn(&chat_id, &turn_id);
+    Ok(Json(json!({
+        "chat_id": chat_id,
+        "turn_id": turn_id,
+        "interrupted": interrupted,
+    })))
+}
+
 /// `POST /v1/chats/{id}/interrupt`
 pub async fn interrupt_chat(
     State(state): State<DaemonState>,
@@ -369,6 +417,18 @@ pub struct ListWorkNotificationsQuery {
     pub status: Option<WorkNotificationStatus>,
     #[serde(default = "default_notifications_limit")]
     pub limit: usize,
+    pub before_id: Option<String>,
+    pub branch_id: Option<String>,
+    #[serde(default)]
+    pub order: InboxOrder,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InboxOrder {
+    #[default]
+    Asc,
+    Desc,
 }
 
 fn default_notifications_limit() -> usize {
@@ -381,13 +441,29 @@ pub async fn list_chat_work_notifications(
     ApiPath(chat_id): ApiPath<String>,
     ApiQuery(query): ApiQuery<ListWorkNotificationsQuery>,
 ) -> ApiResult<Json<Value>> {
-    let notifications = state
-        .runtime
-        .list_chat_work_notifications(&chat_id, query.status, query.limit)
+    if state.runtime.storage().chats().is_temporary_id(&chat_id) {
+        // Check existence, but never query a branch in the persistent Work database.
+        state.runtime.get_chat(&chat_id).await?;
+        return Ok(Json(json!({
+            "chat_id": chat_id, "branch_id": query.branch_id,
+            "next_before_id": null, "notifications": [],
+        })));
+    }
+    let page = state.runtime.storage().works()
+        .inbox_page(&chat_id, openo1_storage::repo::works::notifications::InboxQuery {
+            status: query.status,
+            branch_id: query.branch_id.clone(),
+            before_id: query.before_id,
+            descending: matches!(query.order, InboxOrder::Desc),
+            proactive: false,
+            limit: query.limit,
+        })
         .await?;
     Ok(Json(json!({
         "chat_id": chat_id,
-        "notifications": notifications,
+        "branch_id": query.branch_id,
+        "next_before_id": page.next_before_id,
+        "notifications": page.notifications,
     })))
 }
 

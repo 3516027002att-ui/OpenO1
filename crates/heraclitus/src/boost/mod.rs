@@ -2,6 +2,7 @@ pub mod engine;
 pub mod host_tools;
 pub mod model_router;
 pub mod prompt_assembler;
+mod sampling;
 pub mod spawn_policy;
 pub mod supervisor;
 pub mod triage;

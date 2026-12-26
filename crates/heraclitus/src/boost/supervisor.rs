@@ -3,13 +3,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use openo1_core::ApprovalBroker;
 use openo1_core::ContextManager;
+use openo1_core::ModelError;
 use openo1_core::ModelRequest;
 use openo1_core::ModelResponse;
 use openo1_core::TurnHook;
@@ -103,6 +104,51 @@ impl WorkerStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerModelFailure {
+    ContextFull,
+    QuotaOrRateLimit,
+    AccessDenied,
+    Unsupported,
+    RequestFailed,
+}
+
+impl WorkerModelFailure {
+    fn classify(error: &ModelError) -> Self {
+        match error {
+            ModelError::Api {
+                status: 400 | 413 | 422,
+                message,
+            } => {
+                let lower = message.to_ascii_lowercase();
+                if [
+                    "context_length_exceeded",
+                    "maximum context length",
+                    "context window exceeded",
+                    "input is too long",
+                    "上下文长度超限",
+                    "超过最大上下文长度",
+                ]
+                .iter()
+                .any(|marker| lower.contains(marker))
+                {
+                    Self::ContextFull
+                } else {
+                    Self::Unsupported
+                }
+            }
+            ModelError::Api {
+                status: 402 | 429, ..
+            } => Self::QuotaOrRateLimit,
+            ModelError::Api {
+                status: 401 | 403, ..
+            } => Self::AccessDenied,
+            ModelError::Api { status: 404, .. } | ModelError::Configuration(_) => Self::Unsupported,
+            _ => Self::RequestFailed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerSnapshot {
     pub worker_id: String,
@@ -119,6 +165,12 @@ pub struct WorkerSnapshot {
     pub usage: TokenUsage,
     pub tool_calls_count: usize,
     pub steering_messages_applied: usize,
+    #[serde(default)]
+    pub work_steering_delivered: usize,
+    #[serde(skip)]
+    pub(crate) model_failure: Option<WorkerModelFailure>,
+    #[serde(skip)]
+    pending_user_inputs: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +179,7 @@ pub enum SupervisorEvent {
         worker_id: String,
         archetype: WorkerArchetype,
         route_id: String,
+        sampling: Option<openo1_protocol::reasoning::SamplingSnapshot>,
     },
     ReceiptRecorded {
         worker_id: String,
@@ -179,6 +232,30 @@ pub enum SupervisorEvent {
     },
 }
 
+pub(super) const WORKER_HISTORY_TOKENS: usize = 100_000;
+
+/// Ordinary Boost only. All stages keep draft messages private, but only
+/// the executing specialist owns history, steering and automatic sampling.
+#[derive(Clone, Copy)]
+pub enum BoostDispatch {
+    Specialist {
+        round: usize,
+        pending_steering: usize,
+        legacy_prompt: bool,
+    },
+    Review {
+        round: usize,
+    },
+}
+
+impl BoostDispatch {
+    fn round(self) -> usize {
+        match self {
+            Self::Specialist { round, .. } | Self::Review { round } => round,
+        }
+    }
+}
+
 pub struct WorkerDispatchSpec {
     pub worker_id: Option<String>,
     pub packet: WorkPacket,
@@ -196,6 +273,7 @@ pub struct WorkerDispatchSpec {
     pub binary_artifact_writer: Option<Arc<dyn BinaryArtifactWriter>>,
     pub daemon_loopback_port: Option<u16>,
     pub initial_history: Option<ContextManager>,
+    pub boost: Option<BoostDispatch>,
     pub artifact_store: Option<Arc<ArtifactStore>>,
     pub track_file_changes: bool,
     pub budget_mode: BudgetMode,
@@ -210,7 +288,9 @@ struct ManagedWorker {
     snapshot: Arc<StdMutex<WorkerSnapshot>>,
     cancel: CancellationToken,
     pause_tx: watch::Sender<bool>,
-    steer_tx: mpsc::UnboundedSender<String>,
+    steer_tx: mpsc::UnboundedSender<(String, bool)>,
+    specialist_history: Option<Arc<Mutex<ContextManager>>>,
+    specialist_plan: Option<Arc<Mutex<Option<openo1_protocol::UpdatePlanArgs>>>>,
     join_handle: Option<JoinHandle<()>>,
     drained: CancellationToken,
     watchdog_notified: AtomicBool,
@@ -223,6 +303,7 @@ struct WorkerCompletion {
     scope_id: Arc<str>,
     snapshot: Arc<StdMutex<WorkerSnapshot>>,
     phase: String,
+    boost_round: Option<usize>,
     broker: Arc<ApprovalBroker>,
     client_tx: mpsc::UnboundedSender<Event>,
     event_tx: mpsc::UnboundedSender<SupervisorEvent>,
@@ -270,7 +351,10 @@ impl Drop for WorkerCompletion {
                 archetype: archetype.as_str().to_string(),
                 status: status.as_str().to_string(),
                 phase: std::mem::take(&mut self.phase),
-                summary: outcome.last_agent_message.clone(),
+                summary: match self.boost_round {
+                    Some(round) => Some(format!("{} · 第 {round} 轮", archetype.as_str())),
+                    None => outcome.last_agent_message.clone(),
+                },
             },
         });
         let event = if status == WorkerStatus::Cancelled {
@@ -288,7 +372,36 @@ impl Drop for WorkerCompletion {
     }
 }
 
+/// One host-dispatched final answer, separate from worker state, debug
+/// output, checkpoints and the model context. A replacement candidate
+/// gets its own buffer even when the supervisor reuses the worker name.
+#[derive(Clone, Default)]
+pub(super) struct FinalDisplay(Arc<StdMutex<String>>);
+
+impl FinalDisplay {
+    fn next_response(&self) -> openo1_core::DeltaCallback {
+        // A pre-tool reply is not the final answer.
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        let buffer = Arc::clone(&self.0);
+        Arc::new(move |delta| {
+            let mut text = buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let limit = openo1_protocol::event::REASONING_DISPLAY_BYTES;
+            if text.len() <= limit {
+                let end = delta.ceil_char_boundary((limit + 1 - text.len()).min(delta.len()));
+                text.push_str(&delta[..end]);
+            }
+        })
+    }
+
+    pub(super) fn take(self) -> Option<String> {
+        let mut buffer = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!buffer.trim().is_empty()).then(|| std::mem::take(&mut *buffer))
+    }
+}
+
 pub struct ReceiptTurnHook {
+    work_intent: Option<openo1_protocol::WorkIntent>,
+    final_display: Option<FinalDisplay>,
     run_id: String,
     worker_id: String,
     archetype: WorkerArchetype,
@@ -297,12 +410,15 @@ pub struct ReceiptTurnHook {
     completion: Arc<WorkerCompletion>,
     client_event_tx: mpsc::UnboundedSender<Event>,
     pause_rx: Mutex<watch::Receiver<bool>>,
-    steer_rx: Mutex<mpsc::UnboundedReceiver<String>>,
+    steer_rx: Mutex<mpsc::UnboundedReceiver<(String, bool)>>,
+    pending_steering: AtomicUsize,
+    specialist_history: Option<Arc<Mutex<ContextManager>>>,
     cancel: CancellationToken,
     terminal_submitted: Arc<AtomicBool>,
     limits: Option<crate::BudgetSlice>,
     budget_mode: BudgetMode,
     capability_policy: CapabilityPolicy,
+    work_project: bool,
     daemon_loopback_port: Option<u16>,
     binary_artifact_writer: Option<Arc<dyn BinaryArtifactWriter>>,
     track_primary_workspace: Option<PathBuf>,
@@ -311,8 +427,32 @@ pub struct ReceiptTurnHook {
 
 #[async_trait]
 impl TurnHook for ReceiptTurnHook {
+    fn work_intent(&self) -> Option<openo1_protocol::WorkIntent> {
+        self.work_intent
+    }
+
+    fn deferred_reasoning(&self) -> Option<openo1_core::DeltaCallback> {
+        self.final_display.as_ref().map(FinalDisplay::next_response)
+    }
+
     fn configure_tool_context(&self, ctx: &mut ToolContext) {
         ctx.work_id = Some(self.run_id.clone());
+        let snapshot = Arc::clone(&self.snapshot);
+        ctx.user_wait_observer = Some(Arc::new(move |started| {
+            // Use the watchdog's lock for both the counter and the clock.
+            // A poll cannot see zero pending inputs with a stale timestamp.
+            let mut snap = snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if started {
+                snap.pending_user_inputs += 1;
+            } else {
+                snap.pending_user_inputs -= 1;
+                if snap.pending_user_inputs == 0 {
+                    let now = now_epoch_ms();
+                    snap.last_activity_ms = now;
+                    snap.last_progress_ms = now;
+                }
+            }
+        }));
         if let (Some(root), Some(artifacts)) = (&self.track_primary_workspace, &self.artifact_store)
         {
             // A running spawn_blocking patch can outlive an aborted turn.
@@ -333,6 +473,7 @@ impl TurnHook for ReceiptTurnHook {
             }));
         }
         ctx.capability_policy = self.capability_policy.clone();
+        ctx.work_project = self.work_project;
         ctx.daemon_loopback_port = self.daemon_loopback_port;
         if let Some(ref writer) = self.binary_artifact_writer {
             ctx.binary_artifact_writer = Some(Arc::clone(writer));
@@ -413,11 +554,18 @@ impl TurnHook for ReceiptTurnHook {
         let mut applied = 0usize;
         {
             let mut steer_rx = self.steer_rx.lock().await;
-            while let Ok(guidance) = steer_rx.try_recv() {
-                req.input.push(ResponseItem::message(
-                    Role::Developer,
+            while let Ok((guidance, work)) = steer_rx.try_recv() {
+                let item = ResponseItem::message(
+                    if work { Role::User } else { Role::Developer },
                     format!("[Supervisor Steering]\n{guidance}"),
-                ));
+                );
+                if let Some(history) = &self.specialist_history {
+                    history.lock().await.record_item(item.clone());
+                }
+                req.input.push(item);
+                if work {
+                    self.pending_steering.fetch_add(1, Ordering::Relaxed);
+                }
                 applied += 1;
             }
         }
@@ -451,11 +599,32 @@ impl TurnHook for ReceiptTurnHook {
         }
     }
 
+    fn on_model_error(&self, error: &ModelError) {
+        let kind = WorkerModelFailure::classify(error);
+        self.snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .model_failure = Some(kind);
+    }
+
     async fn on_model_response(&self, _step: usize, resp: &ModelResponse) {
+        // A queued message is acknowledged only after its request got a response.
+        let delivered = self.pending_steering.swap(0, Ordering::Relaxed);
+        if delivered > 0 {
+            let _ = self.client_event_tx.send(Event {
+                id: self.run_id.clone(),
+                msg: EventMsg::WorkSteering {
+                    run_id: self.run_id.clone(),
+                    status: "delivered".into(),
+                    count: delivered as u64,
+                },
+            });
+        }
         let mut snap = self
             .snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snap.work_steering_delivered += delivered;
         snap.usage += resp.usage;
         snap.last_activity_ms = now_epoch_ms();
     }
@@ -491,7 +660,11 @@ impl TurnHook for ReceiptTurnHook {
                 .get("workdir")
                 .and_then(serde_json::Value::as_str)
                 .map(String::from),
-            workspace_fingerprint_after: None,
+            workspace_fingerprint_after: result
+                .metadata
+                .get("workspace_fingerprint_after")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
             workspace_remained_clean: result
                 .metadata
                 .get("workspace_remained_clean")
@@ -551,6 +724,10 @@ impl TurnHook for ReceiptTurnHook {
 }
 
 pub struct SubagentSupervisor {
+    pub(super) interactive_tools: openo1_tools::ToolRegistry,
+    pub(super) work_intent: Option<openo1_protocol::WorkIntent>,
+    project_instructions: Option<Arc<str>>,
+    pub(super) independent_scratch: bool,
     run_id: String,
     model_router: Arc<ModelRouter>,
     prompt_assembler: PromptAssembler,
@@ -612,6 +789,10 @@ impl SubagentSupervisor {
             run_id: run_id.into(),
             model_router,
             prompt_assembler: PromptAssembler::new(),
+            project_instructions: None,
+            work_intent: None,
+            interactive_tools: Default::default(),
+            independent_scratch: false,
             coordinator,
             capabilities,
             approvals,
@@ -626,6 +807,14 @@ impl SubagentSupervisor {
             watchdog_timeout: Duration::from_secs(60),
             workflow_clock: None,
         }
+    }
+
+    pub(crate) fn bind_work_project(&mut self, instructions: Arc<str>) {
+        self.project_instructions = Some(instructions);
+    }
+
+    pub(super) fn work_permissions(&self) -> &SessionApprovals {
+        &self.approvals
     }
 
     pub(crate) fn set_workflow_clock(&mut self, started: std::time::Instant, limit_ms: u64) {
@@ -655,6 +844,35 @@ impl SubagentSupervisor {
         preference: Option<&str>,
         nested: bool,
     ) -> String {
+        self.dispatch_inner(spec, preference, nested, None, None)
+    }
+
+    pub(super) fn dispatch_specialist(
+        &mut self,
+        spec: WorkerDispatchSpec,
+        plan: Option<openo1_protocol::UpdatePlanArgs>,
+    ) -> String {
+        self.dispatch_inner(spec, None, false, None, plan)
+    }
+
+    /// A workflow may also contain a synthesizer. Only the host's final
+    /// delivery call is allowed to retain a provider-visible summary.
+    pub(super) fn dispatch_final(&mut self, spec: WorkerDispatchSpec) -> (String, FinalDisplay) {
+        debug_assert_eq!(spec.packet.archetype, WorkerArchetype::Synthesizer);
+        debug_assert_eq!(spec.phase, OrchestrationPhase::Synthesis);
+        let display = FinalDisplay::default();
+        let id = self.dispatch_inner(spec, None, false, Some(display.clone()), None);
+        (id, display)
+    }
+
+    fn dispatch_inner(
+        &mut self,
+        mut spec: WorkerDispatchSpec,
+        preference: Option<&str>,
+        nested: bool,
+        final_display: Option<FinalDisplay>,
+        saved_plan: Option<openo1_protocol::UpdatePlanArgs>,
+    ) -> String {
         let worker_id = spec.worker_id.unwrap_or_else(|| {
             format!(
                 "w_{}_{}",
@@ -663,6 +881,24 @@ impl SubagentSupervisor {
             )
         });
         let now = now_epoch_ms();
+        let boost_round = spec.boost.map(BoostDispatch::round);
+        let specialist = matches!(spec.boost, Some(BoostDispatch::Specialist { .. }));
+        let (sampling_round, pending_steering) = match spec.boost {
+            Some(BoostDispatch::Specialist {
+                round,
+                pending_steering,
+                legacy_prompt,
+            }) => (
+                (!legacy_prompt || round > 1).then_some(round),
+                pending_steering,
+            ),
+            _ => (None, 0),
+        };
+        // Packets may include project memory, steering or unverified findings.
+        let public_objective = boost_round.map_or_else(
+            || spec.packet.objective.clone(),
+            |round| format!("{} · 第 {round} 轮", spec.packet.archetype.as_str()),
+        );
         let snapshot = Arc::new(StdMutex::new(WorkerSnapshot {
             worker_id: worker_id.clone(),
             parent_id: self.run_id.clone(),
@@ -674,10 +910,13 @@ impl SubagentSupervisor {
             current_phase: spec.phase.as_str().to_string(),
             last_activity_ms: now,
             last_progress_ms: now,
-            progress_summary: spec.packet.objective.clone(),
+            progress_summary: public_objective.clone(),
             usage: TokenUsage::default(),
             tool_calls_count: 0,
             steering_messages_applied: 0,
+            work_steering_delivered: 0,
+            model_failure: None,
+            pending_user_inputs: 0,
         }));
 
         let worker_cancel = self.root_cancel.child_token();
@@ -691,11 +930,72 @@ impl SubagentSupervisor {
             spec.phase,
             preference,
         );
+        let sampling_defaults = super::sampling::specialist_defaults(
+            sampling_round,
+            spec.packet.archetype,
+            &spec.goal.raw_prompt,
+            resolved_model.temperature,
+        );
+        let sampling = if specialist {
+            resolved_model
+                .client
+                .model_capabilities(&resolved_model.model)
+                .map(|caps| {
+                    let params = caps.sampling_params(
+                        resolved_model.reasoning_effort,
+                        resolved_model.temperature,
+                        sampling_defaults,
+                    );
+                    openo1_protocol::reasoning::SamplingSnapshot::from_params(
+                        params,
+                        resolved_model.temperature.is_some(),
+                    )
+                })
+        } else {
+            None
+        };
+        let host_ctx = HostToolContext {
+            worker_id: worker_id.clone(),
+            route_id: spec.packet.route_id.clone(),
+            node_id: spec.packet.node_id.clone(),
+            archetype: spec.packet.archetype,
+            signal_tx,
+            terminal_submitted: Arc::clone(&terminal_submitted),
+        };
+        let mut registry = build_worker_registry_from_capabilities(
+            &spec.packet.tool_scope,
+            &self.capabilities,
+            &spec.capability_policy,
+            CapabilityExecutionTier::WorkBoost,
+            resolved_model.client.preferred_apply_patch_mode(),
+            host_ctx,
+        );
+        // A verifier, critic or nested subtask must never interrupt the
+        // user. Only the primary team may request a decision or present work.
+        let interactive = !nested && !matches!(spec.packet.archetype,
+            WorkerArchetype::Verifier | WorkerArchetype::AdversarialCritic);
+        if interactive {
+            registry.merge(&self.interactive_tools);
+            spec.packet.tool_scope.allowed_tools.extend(self.interactive_tools.names());
+        }
+        let work_intent = self.work_intent.filter(|_| interactive && final_display.is_none());
+        if work_intent == Some(openo1_protocol::WorkIntent::Goal) {
+            // update_plan only records progress. Read-only investigators and
+            // planners need it as well to surface a structured goal blocker.
+            registry.register(Arc::new(openo1_tools::handlers::PlanHandler));
+            spec.packet.tool_scope.allowed_tools.insert("update_plan".into());
+        }
         let mut instructions = self.prompt_assembler.assemble_view(
             (!nested).then_some(&spec.goal),
             &spec.packet,
             if nested { &[] } else { &spec.negative_memory },
+            specialist,
+            Some(&registry),
         );
+        if let Some(project) = &self.project_instructions {
+            instructions.push_str("\n\n");
+            instructions.push_str(project);
+        }
         if !nested {
             let cap_appendix = self.capabilities.render_prompt_appendix(
                 &spec.capability_policy,
@@ -708,22 +1008,10 @@ impl SubagentSupervisor {
             }
         }
 
-        let host_ctx = HostToolContext {
-            worker_id: worker_id.clone(),
-            route_id: spec.packet.route_id.clone(),
-            node_id: spec.packet.node_id.clone(),
-            archetype: spec.packet.archetype,
-            signal_tx,
-            terminal_submitted: Arc::clone(&terminal_submitted),
-        };
-
-        let registry = build_worker_registry_from_capabilities(
-            &spec.packet.tool_scope,
-            &self.capabilities,
-            &spec.capability_policy,
-            CapabilityExecutionTier::WorkBoost,
-            resolved_model.client.preferred_apply_patch_mode(),
-            host_ctx,
+        super::prompt_assembler::append_workspace_guidance(
+            &mut instructions,
+            &registry,
+            self.independent_scratch,
         );
         let router = Arc::new(ToolRouter::new(registry));
         // Wire daemon-level `ResourceCoordinator`: workspace locks are partitioned by
@@ -737,13 +1025,23 @@ impl SubagentSupervisor {
             scope_id: Arc::clone(&scope_id),
             snapshot: Arc::clone(&snapshot),
             phase: spec.phase.as_str().to_string(),
+            boost_round,
             broker: Arc::clone(&self.approval_broker),
             client_tx: self.client_event_tx.clone(),
             event_tx: self.event_tx.clone(),
             drained: drained.clone(),
             outcome: OnceLock::new(),
         });
+        // A new lease and approval scope are created every round. Only the
+        // specialist's conversation survives, never its old tool authority.
+        let history = Arc::new(Mutex::new(spec.initial_history.unwrap_or_default()));
+        let specialist_history = specialist.then(|| Arc::clone(&history));
+        let plan_state = Arc::new(Mutex::new(saved_plan));
+        let specialist_plan = (specialist && work_intent == Some(openo1_protocol::WorkIntent::Goal))
+            .then(|| Arc::clone(&plan_state));
         let hook = Arc::new(ReceiptTurnHook {
+            work_intent,
+            final_display,
             run_id: self.run_id.clone(),
             worker_id: worker_id.clone(),
             archetype: spec.packet.archetype,
@@ -753,12 +1051,15 @@ impl SubagentSupervisor {
             client_event_tx: self.client_event_tx.clone(),
             pause_rx: Mutex::new(pause_rx),
             steer_rx: Mutex::new(steer_rx),
+            pending_steering: AtomicUsize::new(pending_steering),
+            specialist_history: specialist_history.clone(),
             cancel: worker_cancel.clone(),
             terminal_submitted,
             limits: (!matches!(spec.budget_mode, BudgetMode::Unlimited))
                 .then(|| spec.packet.budget_slice.clone()),
             budget_mode: spec.budget_mode,
             capability_policy: spec.capability_policy.clone(),
+            work_project: self.project_instructions.is_some(),
             daemon_loopback_port: spec.daemon_loopback_port,
             binary_artifact_writer: spec.binary_artifact_writer.clone(),
             track_primary_workspace,
@@ -786,13 +1087,14 @@ impl SubagentSupervisor {
                 archetype: archetype.as_str().to_string(),
                 status: WorkerStatus::Running.as_str().to_string(),
                 phase: completion.phase.clone(),
-                summary: Some(spec.packet.objective.clone()),
+                summary: Some(public_objective),
             },
         });
         let _ = completion.event_tx.send(SupervisorEvent::WorkerStarted {
             worker_id: wid_clone.clone(),
             archetype,
             route_id: spec.packet.route_id,
+            sampling,
         });
 
         let cancel_on_abort = worker_cancel.clone().drop_guard();
@@ -881,7 +1183,7 @@ impl SubagentSupervisor {
 
             let params = TurnParams {
                 submission_id: format!("{run_id_clone}:{wid_clone}"),
-                items: vec![UserInputItem::text(spec.packet.objective.clone())],
+                items: vec![UserInputItem::text(spec.packet.objective)],
                 cwd: spec.effective_workdir,
                 workspace_root: spec.workspace_root,
                 role_tag: archetype.as_str().to_string(),
@@ -891,17 +1193,20 @@ impl SubagentSupervisor {
                 approval_policy: spec.approval_policy,
                 sandbox_policy: spec.sandbox_policy,
                 truncation_policy: spec.truncation_policy,
-                max_turns: spec.packet.budget_slice.max_steps.max(1),
-                max_history_tokens: 100_000,
+                max_turns: (!(work_intent == Some(openo1_protocol::WorkIntent::Goal)
+                    && matches!(spec.budget_mode, BudgetMode::Unlimited)))
+                    .then_some(spec.packet.budget_slice.max_steps.max(1)),
+                max_history_tokens: WORKER_HISTORY_TOKENS,
                 max_output_tokens: resolved_model.max_output_tokens,
                 reasoning_effort: resolved_model.reasoning_effort,
                 temperature: resolved_model.temperature,
+                sampling_defaults,
                 model_client: resolved_model.client,
                 runtime,
-                history: Arc::new(Mutex::new(spec.initial_history.unwrap_or_default())),
+                history,
                 approvals,
                 approval_broker: Arc::clone(&broker),
-                plan_state: Arc::new(Mutex::new(None)),
+                plan_state,
                 access_policy: Some(Arc::new(spec.packet.tool_scope)),
                 verification_shell_policy: spec.verification_shell_policy,
                 raw_output_recorder: spec.raw_output_recorder,
@@ -966,6 +1271,8 @@ impl SubagentSupervisor {
                 cancel: worker_cancel,
                 pause_tx,
                 steer_tx,
+                specialist_history,
+                specialist_plan,
                 join_handle: Some(join_handle),
                 drained,
                 watchdog_notified: AtomicBool::new(false),
@@ -1050,9 +1357,57 @@ impl SubagentSupervisor {
         self.workers.get(target)
     }
 
+    pub(crate) async fn take_specialist_snapshot(
+        &mut self,
+        worker_id: &str,
+    ) -> Option<(crate::ContextSnapshot, Option<openo1_protocol::UpdatePlanArgs>)> {
+        let worker = self.workers.get_mut(worker_id)?;
+        let history = worker.specialist_history.take()?;
+        let plan = match worker.specialist_plan.take() {
+            Some(plan) => plan.lock().await.take(),
+            None => None,
+        };
+        let mut history = std::mem::take(&mut *history.lock().await);
+        history.ensure_call_outputs_paired();
+        history.compact_if_needed(WORKER_HISTORY_TOKENS, 12);
+        Some((crate::ContextSnapshot {
+            items: history.into_prompt_without_reasoning(),
+            compaction: None,
+        }, plan))
+    }
+
+    /// Call only after receipt collection, budget commit and report validation.
+    /// Unlimited serial rounds must not retain every verifier's channels and scope.
+    pub(crate) fn forget_reclaimed(&mut self, worker_id: &str) {
+        if let Some(worker) = self.workers.get(worker_id)
+            && worker.join_handle.is_none()
+            && worker.drained.is_cancelled()
+            && !self.in_flight_workers.contains(worker_id)
+            && !self.worker_by_scope.contains_key(&worker.scope_id)
+        {
+            self.workers.remove(worker_id);
+        }
+    }
+
+    pub(crate) fn steer_work(&self, target: Option<&str>, guidance: &str) -> bool {
+        if let Some(target) = target {
+            return self
+                .control_worker(target)
+                .is_some_and(|worker| worker.steer_tx.send((guidance.to_owned(), true)).is_ok());
+        }
+        // One Work-level delivery, even if Pro has multiple active recipients.
+        let mut sent = false;
+        for id in &self.in_flight_workers {
+            if let Some(w) = self.workers.get(id) {
+                sent |= w.steer_tx.send((guidance.to_owned(), !sent)).is_ok();
+            }
+        }
+        sent
+    }
+
     pub fn steer(&self, worker_id: &str, guidance: String) -> bool {
         if let Some(w) = self.control_worker(worker_id) {
-            w.steer_tx.send(guidance).is_ok()
+            w.steer_tx.send((guidance, false)).is_ok()
         } else {
             false
         }
@@ -1062,7 +1417,7 @@ impl SubagentSupervisor {
         let mut sent = 0usize;
         for wid in &self.in_flight_workers {
             if let Some(w) = self.workers.get(wid)
-                && w.steer_tx.send(guidance.to_string()).is_ok()
+                && w.steer_tx.send((guidance.to_string(), false)).is_ok()
             {
                 sent += 1;
             }
@@ -1159,7 +1514,7 @@ impl SubagentSupervisor {
                 WorkerStatus::Running | WorkerStatus::WaitingTool
             );
             let idle_ms = now.saturating_sub(snap.last_progress_ms);
-            if is_running && idle_ms >= timeout_ms {
+            if is_running && snap.pending_user_inputs == 0 && idle_ms >= timeout_ms {
                 worker.watchdog_notified.store(true, Ordering::SeqCst);
                 return Some(SupervisorEvent::WatchdogTimeout {
                     worker_id: wid.clone(),
@@ -1298,6 +1653,7 @@ mod tests {
             binary_artifact_writer: None,
             daemon_loopback_port: None,
             initial_history: None,
+            boost: None,
             artifact_store: None,
             track_file_changes: false,
             budget_mode: BudgetMode::default(),
@@ -1408,6 +1764,7 @@ mod tests {
             binary_artifact_writer: None,
             daemon_loopback_port: None,
             initial_history: None,
+            boost: None,
             artifact_store: None,
             track_file_changes: false,
             budget_mode: BudgetMode::default(),
@@ -1505,6 +1862,13 @@ mod tests {
             assert_eq!(wa, wb);
             assert_ne!(sa, sb);
             assert_ne!(sa, wa);
+            // Both workers have passed the idle threshold while waiting for
+            // the user. Neither should invalidate the rest of the workflow.
+            for sup in [&mut a, &mut b] {
+                sup.workers[&wa].snapshot.lock().unwrap().last_progress_ms = 0;
+                assert!(sup.check_watchdogs().is_none());
+                assert_eq!(sup.inspect(&wa).unwrap().pending_user_inputs, 1);
+            }
             assert!(!a.cancel(&sb));
             assert!(!b.pause(&sa));
             assert!(a.pause(&sa));
@@ -1513,6 +1877,8 @@ mod tests {
             assert!(a.cancel(&sa));
             a.reclaim_all().await;
             assert_eq!(a.inspect(&wa).unwrap().status, WorkerStatus::Cancelled);
+            assert_eq!(a.inspect(&wa).unwrap().pending_user_inputs, 0);
+            assert_eq!(b.inspect(&wb).unwrap().pending_user_inputs, 1);
             assert!(broker.get_pending(&pa).is_none());
             assert!(broker.get_pending(&pb).is_some());
             assert!(!a.cancel(&sa));
@@ -1536,6 +1902,7 @@ mod tests {
             }
             b.reclaim_all().await;
             assert_eq!(b.inspect(&wb).unwrap().status, WorkerStatus::Completed);
+            assert_eq!(b.inspect(&wb).unwrap().pending_user_inputs, 0);
             assert_eq!(
                 std::fs::read_to_string(second.path().join("note.txt")).unwrap(),
                 "approved\n"

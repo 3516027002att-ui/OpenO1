@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::Row;
+use rusqlite::Transaction;
 use rusqlite::params;
 use rusqlite::types::Value;
 
@@ -44,6 +45,9 @@ use crate::time::new_id;
 use crate::time::now_epoch_ms;
 use crate::time::u64_to_i64;
 
+pub mod dream;
+mod chat_page;
+
 /// Repository for Dual-Track 5-Layer `memories`, `memory_mesh_edges`, `thinking_threads`,
 /// `dream_config`/`dream_runs`, and sub-millisecond hybrid parallel `memory_recall`.
 #[derive(Clone)]
@@ -62,6 +66,16 @@ impl MemoryRepo {
 
     pub async fn create_memory(
         &self,
+        actor: WriteActor,
+        input: CreateMemory,
+    ) -> StorageResult<MemoryEntry> {
+        self.db
+            .write_tx(move |tx| Self::create_memory_tx(tx, actor, input))
+            .await
+    }
+
+    fn create_memory_tx(
+        tx: &Transaction<'_>,
         actor: WriteActor,
         input: CreateMemory,
     ) -> StorageResult<MemoryEntry> {
@@ -94,77 +108,73 @@ impl MemoryRepo {
         let salience_bps = input.salience_bps.min(10_000);
         let now = now_epoch_ms();
 
-        self.db
-            .write_tx(move |tx| {
-                tx.execute(
-                    "INSERT INTO memories (
-                        id, chain_id, previous_version_id, track, layer, status,
-                        version, user_locked, anchor_handle, title, summary_text,
-                        detail_text, tags_json, source_chat_id, source_node_range,
-                        confidence_bps, salience_bps, created_at_ms, updated_at_ms,
-                        last_confirmed_at_ms
-                     ) VALUES (
-                        ?1, ?2, NULL, ?3, ?4, 'active',
-                        1, ?5, ?6, ?7, ?8,
-                        ?9, ?10, ?11, ?12,
-                        ?13, ?14, ?15, ?15,
-                        ?15
-                     )",
-                    params![
-                        id,
-                        chain_id,
-                        input.layer.track().as_str(),
-                        input.layer.as_str(),
-                        i64::from(input.user_locked),
-                        anchor_handle,
-                        input.title,
-                        input.summary_text,
-                        input.detail_text,
-                        tags_json,
-                        input.source_chat_id,
-                        input.source_node_range,
-                        i64::from(confidence_bps),
-                        i64::from(salience_bps),
-                        u64_to_i64(now),
-                    ],
-                )?;
+        tx.execute(
+            "INSERT INTO memories (
+                id, chain_id, previous_version_id, track, layer, status,
+                version, user_locked, anchor_handle, title, summary_text,
+                detail_text, tags_json, source_chat_id, source_node_range,
+                confidence_bps, salience_bps, created_at_ms, updated_at_ms,
+                last_confirmed_at_ms
+             ) VALUES (
+                ?1, ?2, NULL, ?3, ?4, 'active',
+                1, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?15,
+                ?15
+             )",
+            params![
+                id,
+                chain_id,
+                input.layer.track().as_str(),
+                input.layer.as_str(),
+                i64::from(input.user_locked),
+                anchor_handle,
+                input.title,
+                input.summary_text,
+                input.detail_text,
+                tags_json,
+                input.source_chat_id,
+                input.source_node_range,
+                i64::from(confidence_bps),
+                i64::from(salience_bps),
+                u64_to_i64(now),
+            ],
+        )?;
 
-                let fts_body =
-                    combine_memory_fts_body(&input.summary_text, &input.detail_text, &input.tags);
-                upsert_fts_document(
-                    tx,
-                    RecallEntityKind::Memory.as_str(),
-                    &id,
-                    input.source_chat_id.as_deref().unwrap_or("global"),
-                    input.layer.as_str(),
-                    &input.title,
-                    &fts_body,
-                )?;
+        let fts_body =
+            combine_memory_fts_body(&input.summary_text, &input.detail_text, &input.tags);
+        upsert_fts_document(
+            tx,
+            RecallEntityKind::Memory.as_str(),
+            &id,
+            input.source_chat_id.as_deref().unwrap_or("global"),
+            input.layer.as_str(),
+            &input.title,
+            &fts_body,
+        )?;
 
-                Ok(MemoryEntry {
-                    id,
-                    chain_id,
-                    previous_version_id: None,
-                    track: input.layer.track(),
-                    layer: input.layer,
-                    status: MemoryStatus::Active,
-                    version: 1,
-                    user_locked: input.user_locked,
-                    anchor_handle,
-                    title: input.title,
-                    summary_text: input.summary_text,
-                    detail_text: input.detail_text,
-                    tags: input.tags,
-                    source_chat_id: input.source_chat_id,
-                    source_node_range: input.source_node_range,
-                    confidence_bps,
-                    salience_bps,
-                    created_at_ms: now,
-                    updated_at_ms: now,
-                    last_confirmed_at_ms: now,
-                })
-            })
-            .await
+        Ok(MemoryEntry {
+            id,
+            chain_id,
+            previous_version_id: None,
+            track: input.layer.track(),
+            layer: input.layer,
+            status: MemoryStatus::Active,
+            version: 1,
+            user_locked: input.user_locked,
+            anchor_handle,
+            title: input.title,
+            summary_text: input.summary_text,
+            detail_text: input.detail_text,
+            tags: input.tags,
+            source_chat_id: input.source_chat_id,
+            source_node_range: input.source_node_range,
+            confidence_bps,
+            salience_bps,
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_confirmed_at_ms: now,
+        })
     }
 
     pub async fn get_memory(&self, id: &str) -> StorageResult<Option<MemoryEntry>> {
@@ -298,186 +308,192 @@ impl MemoryRepo {
         patch: UpdateMemoryPatch,
     ) -> StorageResult<MemoryEntry> {
         let id = id.to_string();
+        self.db
+            .write_tx(move |tx| Self::update_memory_cas_tx(tx, id, actor, patch))
+            .await
+    }
+
+    fn update_memory_cas_tx(
+        tx: &Transaction<'_>,
+        id: String,
+        actor: WriteActor,
+        patch: UpdateMemoryPatch,
+    ) -> StorageResult<MemoryEntry> {
         let now = now_epoch_ms();
 
-        self.db
-            .write_tx(move |tx| {
-                let current = tx
-                    .query_row(
-                        "SELECT id, chain_id, previous_version_id, track, layer, status,
-                                version, user_locked, anchor_handle, title, summary_text,
-                                detail_text, tags_json, source_chat_id, source_node_range,
-                                confidence_bps, salience_bps, created_at_ms, updated_at_ms,
-                                last_confirmed_at_ms
-                         FROM memories WHERE id = ?1",
-                        params![id],
-                        row_to_memory_sql,
-                    )
-                    .optional()?
-                    .transpose()?
-                    .ok_or_else(|| StorageError::NotFound {
-                        entity: "memory",
-                        id: id.clone(),
-                    })?;
-
-                if current.status != MemoryStatus::Active {
-                    return Err(StorageError::Conflict {
-                        entity: "memory",
-                        id,
-                        reason: format!("memory is {:?}, not active", current.status),
-                    });
-                }
-
-                if actor != WriteActor::User {
-                    if current.layer == MemoryLayer::LA1 {
-                        return Err(StorageError::Locked {
-                            entity: "memory",
-                            id,
-                            reason: "L-A1 persistent instructions cannot be modified automatically"
-                                .to_string(),
-                        });
-                    }
-                    if actor == WriteActor::Dream && current.layer == MemoryLayer::LA2 {
-                        return Err(StorageError::Locked {
-                            entity: "memory",
-                            id,
-                            reason: "Dream cannot overwrite user-pinned L-A2 memory".to_string(),
-                        });
-                    }
-                    if current.user_locked {
-                        return Err(StorageError::Locked {
-                            entity: "memory",
-                            id,
-                            reason: "memory is user_locked".to_string(),
-                        });
-                    }
-                }
-
-                // Explicit SQL-level CAS guard (`WHERE id = ? AND version = ? AND user_locked = 0`
-                // for non-User actors) guaranteeing zero TOCTOU overwrite.
-                let changed = if actor == WriteActor::User {
-                    tx.execute(
-                        "UPDATE memories
-                         SET status = 'superseded', updated_at_ms = ?3
-                         WHERE id = ?1 AND version = ?2 AND status = 'active'",
-                        params![id, u64_to_i64(patch.expected_version), u64_to_i64(now)],
-                    )?
-                } else {
-                    tx.execute(
-                        "UPDATE memories
-                         SET status = 'superseded', updated_at_ms = ?3
-                         WHERE id = ?1 AND version = ?2 AND status = 'active' AND user_locked = 0",
-                        params![id, u64_to_i64(patch.expected_version), u64_to_i64(now)],
-                    )?
-                };
-                if changed == 0 {
-                    return Err(StorageError::Conflict {
-                        entity: "memory",
-                        id,
-                        reason: format!(
-                            "CAS version mismatch: expected {}, actual {}",
-                            patch.expected_version, current.version
-                        ),
-                    });
-                }
-
-                delete_fts_document(tx, RecallEntityKind::Memory.as_str(), &current.id)?;
-
-                let new_row_id = new_id("mem");
-                let next_version = current.version.saturating_add(1);
-                let title = patch.title.unwrap_or(current.title);
-                let summary_text = patch.summary_text.unwrap_or(current.summary_text);
-                let detail_text = patch.detail_text.unwrap_or(current.detail_text);
-                let tags = patch.tags.unwrap_or(current.tags);
-                let user_locked = if actor == WriteActor::User {
-                    patch.user_locked.unwrap_or(current.user_locked)
-                } else {
-                    current.user_locked
-                };
-                let source_chat_id = patch.source_chat_id.unwrap_or(current.source_chat_id);
-                let source_node_range =
-                    patch.source_node_range.unwrap_or(current.source_node_range);
-                let confidence_bps = patch
-                    .confidence_bps
-                    .unwrap_or(current.confidence_bps)
-                    .min(10_000);
-                let salience_bps = patch
-                    .salience_bps
-                    .unwrap_or(current.salience_bps)
-                    .min(10_000);
-                let tags_json = serde_json::to_string(&tags)?;
-
-                tx.execute(
-                    "INSERT INTO memories (
-                        id, chain_id, previous_version_id, track, layer, status,
+        let current = tx
+            .query_row(
+                "SELECT id, chain_id, previous_version_id, track, layer, status,
                         version, user_locked, anchor_handle, title, summary_text,
                         detail_text, tags_json, source_chat_id, source_node_range,
                         confidence_bps, salience_bps, created_at_ms, updated_at_ms,
                         last_confirmed_at_ms
-                     ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, 'active',
-                        ?6, ?7, ?8, ?9, ?10,
-                        ?11, ?12, ?13, ?14,
-                        ?15, ?16, ?17, ?18,
-                        ?18
-                     )",
-                    params![
-                        new_row_id,
-                        current.chain_id,
-                        current.id,
-                        current.track.as_str(),
-                        current.layer.as_str(),
-                        u64_to_i64(next_version),
-                        i64::from(user_locked),
-                        current.anchor_handle,
-                        title,
-                        summary_text,
-                        detail_text,
-                        tags_json,
-                        source_chat_id,
-                        source_node_range,
-                        i64::from(confidence_bps),
-                        i64::from(salience_bps),
-                        u64_to_i64(current.created_at_ms),
-                        u64_to_i64(now),
-                    ],
-                )?;
+                 FROM memories WHERE id = ?1",
+                params![id],
+                row_to_memory_sql,
+            )
+            .optional()?
+            .transpose()?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "memory",
+                id: id.clone(),
+            })?;
 
-                let fts_body = combine_memory_fts_body(&summary_text, &detail_text, &tags);
-                upsert_fts_document(
-                    tx,
-                    RecallEntityKind::Memory.as_str(),
-                    &new_row_id,
-                    source_chat_id.as_deref().unwrap_or("global"),
-                    current.layer.as_str(),
-                    &title,
-                    &fts_body,
-                )?;
+        if current.status != MemoryStatus::Active {
+            return Err(StorageError::Conflict {
+                entity: "memory",
+                id,
+                reason: format!("memory is {:?}, not active", current.status),
+            });
+        }
 
-                Ok(MemoryEntry {
-                    id: new_row_id,
-                    chain_id: current.chain_id,
-                    previous_version_id: Some(current.id),
-                    track: current.track,
-                    layer: current.layer,
-                    status: MemoryStatus::Active,
-                    version: next_version,
-                    user_locked,
-                    anchor_handle: current.anchor_handle,
-                    title,
-                    summary_text,
-                    detail_text,
-                    tags,
-                    source_chat_id,
-                    source_node_range,
-                    confidence_bps,
-                    salience_bps,
-                    created_at_ms: current.created_at_ms,
-                    updated_at_ms: now,
-                    last_confirmed_at_ms: now,
-                })
-            })
-            .await
+        if actor != WriteActor::User {
+            if current.layer == MemoryLayer::LA1 {
+                return Err(StorageError::Locked {
+                    entity: "memory",
+                    id,
+                    reason: "L-A1 persistent instructions cannot be modified automatically"
+                        .to_string(),
+                });
+            }
+            if actor == WriteActor::Dream && current.layer == MemoryLayer::LA2 {
+                return Err(StorageError::Locked {
+                    entity: "memory",
+                    id,
+                    reason: "Dream cannot overwrite user-pinned L-A2 memory".to_string(),
+                });
+            }
+            if current.user_locked {
+                return Err(StorageError::Locked {
+                    entity: "memory",
+                    id,
+                    reason: "memory is user_locked".to_string(),
+                });
+            }
+        }
+
+        // Explicit SQL-level CAS guard (`WHERE id = ? AND version = ? AND user_locked = 0`
+        // for non-User actors) guaranteeing zero TOCTOU overwrite.
+        let changed = if actor == WriteActor::User {
+            tx.execute(
+                "UPDATE memories
+                 SET status = 'superseded', updated_at_ms = ?3
+                 WHERE id = ?1 AND version = ?2 AND status = 'active'",
+                params![id, u64_to_i64(patch.expected_version), u64_to_i64(now)],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE memories
+                 SET status = 'superseded', updated_at_ms = ?3
+                 WHERE id = ?1 AND version = ?2 AND status = 'active' AND user_locked = 0",
+                params![id, u64_to_i64(patch.expected_version), u64_to_i64(now)],
+            )?
+        };
+        if changed == 0 {
+            return Err(StorageError::Conflict {
+                entity: "memory",
+                id,
+                reason: format!(
+                    "CAS version mismatch: expected {}, actual {}",
+                    patch.expected_version, current.version
+                ),
+            });
+        }
+
+        delete_fts_document(tx, RecallEntityKind::Memory.as_str(), &current.id)?;
+
+        let new_row_id = new_id("mem");
+        let next_version = current.version.saturating_add(1);
+        let title = patch.title.unwrap_or(current.title);
+        let summary_text = patch.summary_text.unwrap_or(current.summary_text);
+        let detail_text = patch.detail_text.unwrap_or(current.detail_text);
+        let tags = patch.tags.unwrap_or(current.tags);
+        let user_locked = if actor == WriteActor::User {
+            patch.user_locked.unwrap_or(current.user_locked)
+        } else {
+            current.user_locked
+        };
+        let source_chat_id = patch.source_chat_id.unwrap_or(current.source_chat_id);
+        let source_node_range = patch.source_node_range.unwrap_or(current.source_node_range);
+        let confidence_bps = patch
+            .confidence_bps
+            .unwrap_or(current.confidence_bps)
+            .min(10_000);
+        let salience_bps = patch
+            .salience_bps
+            .unwrap_or(current.salience_bps)
+            .min(10_000);
+        let tags_json = serde_json::to_string(&tags)?;
+
+        tx.execute(
+            "INSERT INTO memories (
+                id, chain_id, previous_version_id, track, layer, status,
+                version, user_locked, anchor_handle, title, summary_text,
+                detail_text, tags_json, source_chat_id, source_node_range,
+                confidence_bps, salience_bps, created_at_ms, updated_at_ms,
+                last_confirmed_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, 'active',
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18,
+                ?18
+             )",
+            params![
+                new_row_id,
+                current.chain_id,
+                current.id,
+                current.track.as_str(),
+                current.layer.as_str(),
+                u64_to_i64(next_version),
+                i64::from(user_locked),
+                current.anchor_handle,
+                title,
+                summary_text,
+                detail_text,
+                tags_json,
+                source_chat_id,
+                source_node_range,
+                i64::from(confidence_bps),
+                i64::from(salience_bps),
+                u64_to_i64(current.created_at_ms),
+                u64_to_i64(now),
+            ],
+        )?;
+
+        let fts_body = combine_memory_fts_body(&summary_text, &detail_text, &tags);
+        upsert_fts_document(
+            tx,
+            RecallEntityKind::Memory.as_str(),
+            &new_row_id,
+            source_chat_id.as_deref().unwrap_or("global"),
+            current.layer.as_str(),
+            &title,
+            &fts_body,
+        )?;
+
+        Ok(MemoryEntry {
+            id: new_row_id,
+            chain_id: current.chain_id,
+            previous_version_id: Some(current.id),
+            track: current.track,
+            layer: current.layer,
+            status: MemoryStatus::Active,
+            version: next_version,
+            user_locked,
+            anchor_handle: current.anchor_handle,
+            title,
+            summary_text,
+            detail_text,
+            tags,
+            source_chat_id,
+            source_node_range,
+            confidence_bps,
+            salience_bps,
+            created_at_ms: current.created_at_ms,
+            updated_at_ms: now,
+            last_confirmed_at_ms: now,
+        })
     }
 
     /// Soft-deletes a memory with CAS optimistic lock (`status = 'deleted'`, never physically wiped).
@@ -700,51 +716,56 @@ impl MemoryRepo {
         &self,
         input: UpsertMemoryMeshEdge,
     ) -> StorageResult<MemoryMeshEdge> {
+        self.db
+            .write_tx(move |tx| Self::upsert_mesh_edge_tx(tx, input))
+            .await
+    }
+
+    fn upsert_mesh_edge_tx(
+        tx: &Transaction<'_>,
+        input: UpsertMemoryMeshEdge,
+    ) -> StorageResult<MemoryMeshEdge> {
         let id = new_id("edge");
         let weight_bps = input.weight_bps.min(10_000);
         let now = now_epoch_ms();
-        self.db
-            .write_tx(move |tx| {
-                tx.execute(
-                    "INSERT INTO memory_mesh_edges (
-                        id, from_kind, from_id, to_kind, to_id, relation_type,
-                        rationale, weight_bps, created_by, created_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                     ON CONFLICT(from_kind, from_id, to_kind, to_id, relation_type) DO UPDATE SET
-                        rationale = excluded.rationale,
-                        weight_bps = excluded.weight_bps",
-                    params![
-                        id,
-                        input.from_kind,
-                        input.from_id,
-                        input.to_kind,
-                        input.to_id,
-                        input.relation_type,
-                        input.rationale,
-                        i64::from(weight_bps),
-                        input.created_by,
-                        u64_to_i64(now),
-                    ],
-                )?;
-                tx.query_row(
-                    "SELECT id, from_kind, from_id, to_kind, to_id, relation_type,
-                            rationale, weight_bps, created_by, created_at_ms
-                     FROM memory_mesh_edges
-                     WHERE from_kind = ?1 AND from_id = ?2
-                       AND to_kind = ?3 AND to_id = ?4
-                       AND relation_type = ?5",
-                    params![
-                        input.from_kind,
-                        input.from_id,
-                        input.to_kind,
-                        input.to_id,
-                        input.relation_type,
-                    ],
-                    row_to_mesh_edge,
-                )
-                .map_err(StorageError::from)
-            })
-            .await
+        tx.execute(
+            "INSERT INTO memory_mesh_edges (
+                id, from_kind, from_id, to_kind, to_id, relation_type,
+                rationale, weight_bps, created_by, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(from_kind, from_id, to_kind, to_id, relation_type) DO UPDATE SET
+                rationale = excluded.rationale,
+                weight_bps = excluded.weight_bps",
+            params![
+                id,
+                input.from_kind,
+                input.from_id,
+                input.to_kind,
+                input.to_id,
+                input.relation_type,
+                input.rationale,
+                i64::from(weight_bps),
+                input.created_by,
+                u64_to_i64(now),
+            ],
+        )?;
+        tx.query_row(
+            "SELECT id, from_kind, from_id, to_kind, to_id, relation_type,
+                    rationale, weight_bps, created_by, created_at_ms
+             FROM memory_mesh_edges
+             WHERE from_kind = ?1 AND from_id = ?2
+               AND to_kind = ?3 AND to_id = ?4
+               AND relation_type = ?5",
+            params![
+                input.from_kind,
+                input.from_id,
+                input.to_kind,
+                input.to_id,
+                input.relation_type,
+            ],
+            row_to_mesh_edge,
+        )
+        .map_err(StorageError::from)
     }
 
     pub async fn list_mesh_edges(
@@ -807,6 +828,15 @@ impl MemoryRepo {
         &self,
         input: CreateThinkingThread,
     ) -> StorageResult<ThinkingThread> {
+        self.db
+            .write_tx(move |tx| Self::create_thinking_thread_tx(tx, input))
+            .await
+    }
+
+    fn create_thinking_thread_tx(
+        tx: &Transaction<'_>,
+        input: CreateThinkingThread,
+    ) -> StorageResult<ThinkingThread> {
         let topic = input.topic.trim().to_string();
         if topic.is_empty() {
             return Err(StorageError::InvalidArgument(
@@ -821,36 +851,32 @@ impl MemoryRepo {
             .unwrap_or_else(|| make_slug(&topic, &id));
         let now = now_epoch_ms();
 
-        self.db
-            .write_tx(move |tx| {
-                tx.execute(
-                    "INSERT INTO thinking_threads (
-                        id, topic, slug, summary_line, status, merged_into_thread_id,
-                        version, user_locked, created_at_ms, updated_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, 'active', NULL, 1, ?5, ?6, ?6)",
-                    params![
-                        id,
-                        topic,
-                        slug,
-                        input.summary_line,
-                        i64::from(input.user_locked),
-                        u64_to_i64(now),
-                    ],
-                )?;
-                Ok(ThinkingThread {
-                    id,
-                    topic,
-                    slug,
-                    summary_line: input.summary_line,
-                    status: ThinkingThreadStatus::Active,
-                    merged_into_thread_id: None,
-                    version: 1,
-                    user_locked: input.user_locked,
-                    created_at_ms: now,
-                    updated_at_ms: now,
-                })
-            })
-            .await
+        tx.execute(
+            "INSERT INTO thinking_threads (
+                id, topic, slug, summary_line, status, merged_into_thread_id,
+                version, user_locked, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, 'active', NULL, 1, ?5, ?6, ?6)",
+            params![
+                id,
+                topic,
+                slug,
+                input.summary_line,
+                i64::from(input.user_locked),
+                u64_to_i64(now),
+            ],
+        )?;
+        Ok(ThinkingThread {
+            id,
+            topic,
+            slug,
+            summary_line: input.summary_line,
+            status: ThinkingThreadStatus::Active,
+            merged_into_thread_id: None,
+            version: 1,
+            user_locked: input.user_locked,
+            created_at_ms: now,
+            updated_at_ms: now,
+        })
     }
 
     pub async fn list_thinking_threads(
@@ -896,103 +922,119 @@ impl MemoryRepo {
         patch: UpdateThinkingThread,
     ) -> StorageResult<ThinkingThread> {
         let id = id.to_string();
-        let now = now_epoch_ms();
         self.db
-            .write_tx(move |tx| {
-                let mut thread = tx
-                    .query_row(
-                        "SELECT id, topic, slug, summary_line, status, merged_into_thread_id,
-                                version, user_locked, created_at_ms, updated_at_ms
-                         FROM thinking_threads WHERE id = ?1",
-                        params![id],
-                        row_to_thinking_thread,
-                    )
-                    .optional()?
-                    .ok_or_else(|| StorageError::NotFound {
-                        entity: "thinking_thread",
-                        id: id.clone(),
-                    })?;
-
-                if actor != WriteActor::User && thread.user_locked {
-                    return Err(StorageError::Locked {
-                        entity: "thinking_thread",
-                        id,
-                        reason: "thinking thread is user_locked".to_string(),
-                    });
-                }
-
-                if let Some(topic) = patch.topic {
-                    let t = topic.trim().to_string();
-                    if !t.is_empty() {
-                        thread.topic = t;
-                    }
-                }
-                if let Some(summary) = patch.summary_line {
-                    thread.summary_line = summary;
-                }
-                if let Some(status) = patch.status {
-                    thread.status = status;
-                }
-                if actor == WriteActor::User
-                    && let Some(locked) = patch.user_locked
-                {
-                    thread.user_locked = locked;
-                }
-                let next_ver = thread.version.saturating_add(1);
-                thread.updated_at_ms = now;
-
-                let changed = if actor == WriteActor::User {
-                    tx.execute(
-                        "UPDATE thinking_threads
-                         SET topic = ?3, summary_line = ?4, status = ?5,
-                             user_locked = ?6, version = ?7, updated_at_ms = ?8
-                         WHERE id = ?1 AND version = ?2",
-                        params![
-                            thread.id,
-                            u64_to_i64(patch.expected_version),
-                            thread.topic,
-                            thread.summary_line,
-                            thread.status.as_str(),
-                            i64::from(thread.user_locked),
-                            u64_to_i64(next_ver),
-                            u64_to_i64(now),
-                        ],
-                    )?
-                } else {
-                    tx.execute(
-                        "UPDATE thinking_threads
-                         SET topic = ?3, summary_line = ?4, status = ?5,
-                             version = ?6, updated_at_ms = ?7
-                         WHERE id = ?1 AND version = ?2 AND user_locked = 0",
-                        params![
-                            thread.id,
-                            u64_to_i64(patch.expected_version),
-                            thread.topic,
-                            thread.summary_line,
-                            thread.status.as_str(),
-                            u64_to_i64(next_ver),
-                            u64_to_i64(now),
-                        ],
-                    )?
-                };
-                if changed == 0 {
-                    return Err(StorageError::Conflict {
-                        entity: "thinking_thread",
-                        id,
-                        reason: format!(
-                            "CAS version mismatch: expected {}, actual {}",
-                            patch.expected_version, thread.version
-                        ),
-                    });
-                }
-                thread.version = next_ver;
-                Ok(thread)
-            })
+            .write_tx(move |tx| Self::update_thinking_thread_cas_tx(tx, id, actor, patch))
             .await
+    }
+
+    fn update_thinking_thread_cas_tx(
+        tx: &Transaction<'_>,
+        id: String,
+        actor: WriteActor,
+        patch: UpdateThinkingThread,
+    ) -> StorageResult<ThinkingThread> {
+        let now = now_epoch_ms();
+        let mut thread = tx
+            .query_row(
+                "SELECT id, topic, slug, summary_line, status, merged_into_thread_id,
+                        version, user_locked, created_at_ms, updated_at_ms
+                 FROM thinking_threads WHERE id = ?1",
+                params![id],
+                row_to_thinking_thread,
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "thinking_thread",
+                id: id.clone(),
+            })?;
+
+        if actor != WriteActor::User && thread.user_locked {
+            return Err(StorageError::Locked {
+                entity: "thinking_thread",
+                id,
+                reason: "thinking thread is user_locked".to_string(),
+            });
+        }
+
+        if let Some(topic) = patch.topic {
+            let t = topic.trim().to_string();
+            if !t.is_empty() {
+                thread.topic = t;
+            }
+        }
+        if let Some(summary) = patch.summary_line {
+            thread.summary_line = summary;
+        }
+        if let Some(status) = patch.status {
+            thread.status = status;
+        }
+        if actor == WriteActor::User
+            && let Some(locked) = patch.user_locked
+        {
+            thread.user_locked = locked;
+        }
+        let next_ver = thread.version.saturating_add(1);
+        thread.updated_at_ms = now;
+
+        let changed = if actor == WriteActor::User {
+            tx.execute(
+                "UPDATE thinking_threads
+                 SET topic = ?3, summary_line = ?4, status = ?5,
+                     user_locked = ?6, version = ?7, updated_at_ms = ?8
+                 WHERE id = ?1 AND version = ?2",
+                params![
+                    thread.id,
+                    u64_to_i64(patch.expected_version),
+                    thread.topic,
+                    thread.summary_line,
+                    thread.status.as_str(),
+                    i64::from(thread.user_locked),
+                    u64_to_i64(next_ver),
+                    u64_to_i64(now),
+                ],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE thinking_threads
+                 SET topic = ?3, summary_line = ?4, status = ?5,
+                     version = ?6, updated_at_ms = ?7
+                 WHERE id = ?1 AND version = ?2 AND user_locked = 0",
+                params![
+                    thread.id,
+                    u64_to_i64(patch.expected_version),
+                    thread.topic,
+                    thread.summary_line,
+                    thread.status.as_str(),
+                    u64_to_i64(next_ver),
+                    u64_to_i64(now),
+                ],
+            )?
+        };
+        if changed == 0 {
+            return Err(StorageError::Conflict {
+                entity: "thinking_thread",
+                id,
+                reason: format!(
+                    "CAS version mismatch: expected {}, actual {}",
+                    patch.expected_version, thread.version
+                ),
+            });
+        }
+        thread.version = next_ver;
+        Ok(thread)
     }
 
     pub async fn append_thinking_entry(
         &self,
+        input: AppendThinkingEntry,
+    ) -> StorageResult<ThinkingThreadEntry> {
+        self.db
+            .write_tx(move |tx| Self::append_thinking_entry_tx(tx, input))
+            .await
+    }
+
+    fn append_thinking_entry_tx(
+        tx: &Transaction<'_>,
         input: AppendThinkingEntry,
     ) -> StorageResult<ThinkingThreadEntry> {
         if input.viewpoint_delta.trim().is_empty() {
@@ -1004,73 +1046,69 @@ impl MemoryRepo {
         let now = now_epoch_ms();
         let occurred_at_ms = input.occurred_at_ms.unwrap_or(now);
 
-        self.db
-            .write_tx(move |tx| {
-                let topic: String = tx
-                    .query_row(
-                        "SELECT topic FROM thinking_threads WHERE id = ?1",
-                        params![input.thread_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .ok_or_else(|| StorageError::NotFound {
-                        entity: "thinking_thread",
-                        id: input.thread_id.clone(),
-                    })?;
+        let topic: String = tx
+            .query_row(
+                "SELECT topic FROM thinking_threads WHERE id = ?1",
+                params![input.thread_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "thinking_thread",
+                id: input.thread_id.clone(),
+            })?;
 
-                let max_seq: i64 = tx.query_row(
-                    "SELECT COALESCE(MAX(seq), 0) FROM thinking_thread_entries WHERE thread_id = ?1",
-                    params![input.thread_id],
-                    |r| r.get(0),
-                )?;
-                let seq = i64_to_u64(max_seq).saturating_add(1);
+        let max_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM thinking_thread_entries WHERE thread_id = ?1",
+            params![input.thread_id],
+            |r| r.get(0),
+        )?;
+        let seq = i64_to_u64(max_seq).saturating_add(1);
 
-                tx.execute(
-                    "INSERT INTO thinking_thread_entries (
-                        id, thread_id, seq, occurred_at_ms, viewpoint_delta,
-                        source_chat_id, source_node_id, anchor_ref, created_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        id,
-                        input.thread_id,
-                        u64_to_i64(seq),
-                        u64_to_i64(occurred_at_ms),
-                        input.viewpoint_delta,
-                        input.source_chat_id,
-                        input.source_node_id,
-                        input.anchor_ref,
-                        u64_to_i64(now),
-                    ],
-                )?;
+        tx.execute(
+            "INSERT INTO thinking_thread_entries (
+                id, thread_id, seq, occurred_at_ms, viewpoint_delta,
+                source_chat_id, source_node_id, anchor_ref, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                input.thread_id,
+                u64_to_i64(seq),
+                u64_to_i64(occurred_at_ms),
+                input.viewpoint_delta,
+                input.source_chat_id,
+                input.source_node_id,
+                input.anchor_ref,
+                u64_to_i64(now),
+            ],
+        )?;
 
-                tx.execute(
-                    "UPDATE thinking_threads SET updated_at_ms = ?2 WHERE id = ?1",
-                    params![input.thread_id, u64_to_i64(now)],
-                )?;
+        tx.execute(
+            "UPDATE thinking_threads SET updated_at_ms = ?2 WHERE id = ?1",
+            params![input.thread_id, u64_to_i64(now)],
+        )?;
 
-                upsert_fts_document(
-                    tx,
-                    RecallEntityKind::ThinkingEntry.as_str(),
-                    &id,
-                    &input.thread_id,
-                    "thinking",
-                    &topic,
-                    &input.viewpoint_delta,
-                )?;
+        upsert_fts_document(
+            tx,
+            RecallEntityKind::ThinkingEntry.as_str(),
+            &id,
+            &input.thread_id,
+            "thinking",
+            &topic,
+            &input.viewpoint_delta,
+        )?;
 
-                Ok(ThinkingThreadEntry {
-                    id,
-                    thread_id: input.thread_id,
-                    seq,
-                    occurred_at_ms,
-                    viewpoint_delta: input.viewpoint_delta,
-                    source_chat_id: input.source_chat_id,
-                    source_node_id: input.source_node_id,
-                    anchor_ref: input.anchor_ref,
-                    created_at_ms: now,
-                })
-            })
-            .await
+        Ok(ThinkingThreadEntry {
+            id,
+            thread_id: input.thread_id,
+            seq,
+            occurred_at_ms,
+            viewpoint_delta: input.viewpoint_delta,
+            source_chat_id: input.source_chat_id,
+            source_node_id: input.source_node_id,
+            anchor_ref: input.anchor_ref,
+            created_at_ms: now,
+        })
     }
 
     pub async fn list_thinking_entries(
@@ -1602,13 +1640,15 @@ fn resolve_direct_ref(
         }
     }
 
-    // Chat node direct reference (`node_...`).
+    // A direct node ID bypasses FTS. Check its owning chat here as well as
+    // when hydrating search hits, even when the caller knows the exact ID.
     if allowed_kinds.contains(&RecallEntityKind::ChatNode)
         && let Some((id, chat_id, role, preview, content, created)) = conn
             .query_row(
-                "SELECT id, chat_id, role, preview_text, content_text, created_at_ms
-                 FROM chat_nodes
-                 WHERE id = ?1 AND visibility = 'visible' AND branch_role = 'active'",
+                "SELECT n.id, n.chat_id, n.role, n.preview_text, n.content_text, n.created_at_ms
+                 FROM chat_nodes n JOIN chats c ON c.id = n.chat_id
+                 WHERE n.id = ?1 AND n.visibility = 'visible' AND n.branch_role = 'active'
+                   AND c.temporary = 0",
                 params![reference],
                 |r| {
                     Ok((
@@ -1970,9 +2010,10 @@ fn hydrate_recall_hits_batch(
                  FROM memories WHERE status = 'active' AND id IN (",
             ),
             RecallEntityKind::ChatNode => sql.push_str(
-                "SELECT id, chat_id, role, preview_text, content_text, created_at_ms
-                 FROM chat_nodes
-                 WHERE visibility = 'visible' AND branch_role = 'active' AND id IN (",
+                "SELECT n.id, n.chat_id, n.role, n.preview_text, n.content_text, n.created_at_ms
+                 FROM chat_nodes n JOIN chats c ON c.id = n.chat_id
+                 WHERE n.visibility = 'visible' AND n.branch_role = 'active'
+                   AND c.temporary = 0 AND n.id IN (",
             ),
             RecallEntityKind::ProjectMemory => sql.push_str(
                 "SELECT id, project_id, category, title, content, created_at_ms

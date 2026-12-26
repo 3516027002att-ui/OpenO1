@@ -89,12 +89,12 @@ pub(super) fn apply_resume_guidance(
 
 /// A verification verdict covers exactly one set of accepted findings. Even
 /// unchanged files do not make an earlier verdict valid for a new round.
-pub(super) fn begin_pro_round(state: &mut SharedState) {
+pub(super) fn begin_execution_round(state: &mut SharedState) {
     let route_id = &state.active_route_id;
     for verdict in &mut state.verdicts {
         if verdict.route_id == *route_id && !verdict.stale {
             verdict.stale = true;
-            verdict.stale_reason = Some("superseded by a new Pro execution round".into());
+            verdict.stale_reason = Some("superseded by a new execution round".into());
         }
     }
     if let Some(route) = state.routes.get_mut(route_id)
@@ -139,8 +139,9 @@ fn matches_report(report: &WorkerReport, route: &str, node: &str, role: WorkerAr
 }
 
 pub(super) fn requires_citation_sources(state: &SharedState) -> bool {
-    uses_pro_branches(state)
-        && state.goal.verification_mode == VerificationMode::CitationAndEvidence
+    state.is_boost()
+        || (uses_pro_branches(state)
+            && state.goal.verification_mode == VerificationMode::CitationAndEvidence)
 }
 
 // Older checkpoints cannot prove which dispatch actually generated a read.
@@ -152,6 +153,13 @@ fn has_sources(state: &SharedState, report: &WorkerReport) -> bool {
 /// Historical reports are retained as evidence. Only the current publication
 /// for each completed node is input to verification and final synthesis.
 pub(super) fn current_reports<'a>(state: &'a SharedState, route: &str) -> Vec<&'a WorkerReport> {
+    if state.is_boost() {
+        return state
+            .specialist_report()
+            .filter(|r| r.route_id == route)
+            .into_iter()
+            .collect();
+    }
     if !uses_pro_branches(state) {
         return state
             .reports
@@ -219,6 +227,9 @@ impl BranchQueue {
         plan: &DelegationPlan,
         round: usize,
     ) -> Result<Option<Self>, String> {
+        if state.is_boost() {
+            return Ok(None);
+        }
         let map = state.problem_map.as_ref().ok_or("缺少执行计划。")?;
         let branches = &map.independent_branches;
         if !uses_pro_branches(state) || branches.is_empty() {
@@ -415,6 +426,7 @@ fn packet(
     let branch = state
         .problem_map
         .as_ref()
+        .filter(|_| !state.is_boost())
         .and_then(|map| map.independent_branches.get(index));
     let (node_id, archetype, context_brief) = if let (Some(queue), Some(branch)) = (queue, branch) {
         let node = node_id(round, &branch.branch_id);
@@ -450,16 +462,38 @@ fn packet(
         route_id: state.active_route_id.clone(),
         node_id,
         archetype,
-        objective: objective(branch.map_or(&state.goal.raw_prompt, |b| &b.objective)),
-        constraints: state.round_guidance.iter().cloned().collect(),
+        objective: if state.is_boost() {
+            specialist::task(state)
+        } else {
+            objective(branch.map_or(&state.goal.raw_prompt, |b| &b.objective))
+        },
+        // Specialist repair notes are already in the user task. Publishing
+        // them as developer constraints would duplicate untrusted content.
+        constraints: if state.is_boost() {
+            vec![]
+        } else {
+            state.round_guidance.iter().cloned().collect()
+        },
         tool_scope,
         budget_slice: BudgetSlice {
             max_tokens: 24_000,
             max_tool_calls: 12,
             max_steps: state.profile.default_worker_step_limit,
         },
-        spawn_policy: SpawnPolicyEngine::decide(archetype, &state.active_route_id, None),
-        context_brief,
+        spawn_policy: if let Some(session) = &state.boost
+            && !session.history.items.is_empty()
+        {
+            SpawnPolicy::ContinueSameWorker {
+                worker_id: session.worker_id.clone(),
+            }
+        } else {
+            SpawnPolicyEngine::decide(archetype, &state.active_route_id, None)
+        },
+        context_brief: if state.is_boost() {
+            specialist::instructions(state)
+        } else {
+            context_brief
+        },
         required_receipts: true,
     }
 }
@@ -534,7 +568,7 @@ impl<F: Fn(EventMsg)> merge::ExecutionRound<'_, F> {
             if self.cancel.is_cancelled() {
                 return Err(TurnAbortReason::Interrupted.into());
             }
-            if uses_pro_branches(self.state) {
+            if uses_pro_branches(self.state) || self.state.is_boost() {
                 self.state.budget.elapsed_wall_ms = self
                     .state
                     .budget
@@ -544,7 +578,7 @@ impl<F: Fn(EventMsg)> merge::ExecutionRound<'_, F> {
                     self.state
                         .budget
                         .exhaustion_events
-                        .push("Pro execution exceeded wall-time budget".into());
+                        .push("execution exceeded wall-time budget".into());
                     return Err(TurnAbortReason::BudgetExhausted.into());
                 }
             }
@@ -593,6 +627,17 @@ impl<F: Fn(EventMsg)> merge::ExecutionRound<'_, F> {
                             .is_some_and(|snapshot| snapshot.status == WorkerStatus::Cancelled)
                     })
                     .map_err(|failure| self.stop_batch(failure))?;
+            } else if self.state.is_boost() {
+                let report = self.state.reports.get(first_report).ok_or_else(|| {
+                    self.stop_batch((
+                        TurnAbortReason::VerificationFailed,
+                        "专员未提交本轮报告。".into(),
+                    ))
+                })?;
+                if let Some(session) = self.state.boost.as_mut() {
+                    session.report_id = Some(report.report_id.clone());
+                    session.gaps.clone_from(&report.remaining_gaps);
+                }
             } else if !uses_pro_branches(self.state) {
                 return Ok(());
             }

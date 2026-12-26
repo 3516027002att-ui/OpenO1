@@ -24,6 +24,20 @@ pub async fn get_health(State(state): State<DaemonState>) -> ApiResult<Json<Valu
         "status": rt.status,
         "api_version": API_VERSION,
         "daemon_version": env!("CARGO_PKG_VERSION"),
+        "idle_shutdown": true,
+        "work_model_override": true,
+        "work_permissions": true,
+        "user_questions": true,
+        "panel_requests": true,
+        "work_intents": true,
+        "work_boost_route": true,
+        "work_command_history": true,
+        "work_history": true,
+        "chat_annotation_snapshots": true,
+        "chat_typing_lease": true,
+        "chat_interrupt_turn_id": true,
+        "chat_branch_notifications": true,
+        "temporary_chat_in_memory": true,
         "pid": std::process::id(),
         "uptime_ms": state.uptime_ms(),
         "latest_event_seq": rt.latest_event_seq,
@@ -34,6 +48,30 @@ pub async fn get_health(State(state): State<DaemonState>) -> ApiResult<Json<Valu
         "providers_configured": rt.providers_configured,
         "desktop_lease": rt.desktop_lease,
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShutdownRequest {
+    expected_pid: u32,
+    expected_started_at_ms: u64,
+}
+
+/// Acknowledge this instance only. Normal HTTP drain finishes delivering the
+/// reply before the runtime and database close and discovery is withdrawn.
+pub async fn shutdown(
+    State(state): State<DaemonState>,
+    ApiJson(request): ApiJson<ShutdownRequest>,
+) -> ApiResult<Json<Value>> {
+    if request.expected_pid != std::process::id()
+        || request.expected_started_at_ms != state.started_at_ms
+        || state.shutdown.is_cancelled()
+    {
+        return Err(ApiError::conflict("daemon_changed", "服务实例已变化，请重新连接。"));
+    }
+    state.runtime.prepare_idle_shutdown()?;
+    state.shutdown.cancel();
+    Ok(Json(json!({ "stopping": true, "pid": std::process::id() })))
 }
 
 /// `GET /v1/capabilities`

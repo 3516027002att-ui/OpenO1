@@ -16,34 +16,30 @@ pub struct EffectiveBudget {
     /// Basis points (0..=10000) locked exclusively for Verifier / Synthesizer.
     pub verifier_reserve_bps: u16,
     /// Optional 3-mode token budget contract (`OutputTokens | TotalTokens | Unlimited`).
-    /// When `None`, defaults to `BudgetMode::TotalTokens(self.total_token_limit)`.
+    /// New runs store an explicit mode. A missing mode in a legacy checkpoint
+    /// keeps its original numeric token, tool call and wall time limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_mode: Option<BudgetMode>,
 }
 
 impl Default for EffectiveBudget {
     fn default() -> Self {
-        Self {
-            total_token_limit: 200_000,
-            total_tool_call_limit: 120,
-            total_wall_ms_limit: 300_000,
-            verifier_reserve_bps: 2500,
-            budget_mode: None,
-        }
+        Self::with_mode(BudgetMode::default())
     }
 }
 
 impl EffectiveBudget {
     pub fn with_mode(mode: BudgetMode) -> Self {
-        let total_token_limit = match mode {
-            BudgetMode::OutputTokens(limit) | BudgetMode::TotalTokens(limit) => limit,
-            BudgetMode::Unlimited => u64::MAX,
-        };
+        // These companion limits apply only to a metered Work. Unlimited
+        // bypasses all three checks while still recording actual consumption.
         Self {
-            total_token_limit,
-            budget_mode: Some(mode),
-            ..Self::default()
+            total_token_limit: u64::MAX,
+            total_tool_call_limit: 120,
+            total_wall_ms_limit: 300_000,
+            verifier_reserve_bps: 2500,
+            budget_mode: None,
         }
+        .with_budget_mode(mode)
     }
 
     pub fn with_budget_mode(mut self, mode: BudgetMode) -> Self {
@@ -476,6 +472,35 @@ impl BudgetLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlimited_work_keeps_metering_and_legacy_checkpoints_keep_their_limits() {
+        let mut ledger = BudgetLedger::new(EffectiveBudget::default());
+        let role = WorkerArchetype::Implementer;
+        ledger.record_direct_spend(role, 200_001, 121, 300_001);
+        let encoded = serde_json::to_string(&ledger).unwrap();
+        let resumed: BudgetLedger = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(resumed.effective_mode(), BudgetMode::Unlimited);
+        assert_eq!(resumed.spent_usage().total_tokens, 200_001);
+        assert_eq!(resumed.spent_tool_calls, 121);
+        assert_eq!(resumed.elapsed_wall_ms, 300_001);
+        assert_eq!(resumed.available_tokens_for(role), u64::MAX);
+        assert_eq!(resumed.available_tool_calls_for(role), usize::MAX);
+        assert!(!resumed.is_token_budget_exceeded());
+        assert!(!resumed.is_wall_time_exhausted());
+
+        let mut legacy: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let budget = legacy["budget"].as_object_mut().unwrap();
+        budget.remove("budget_mode");
+        budget.insert("total_token_limit".into(), 200_000.into());
+        budget.insert("total_tool_call_limit".into(), 120.into());
+        budget.insert("total_wall_ms_limit".into(), 300_000.into());
+        let resumed: BudgetLedger = serde_json::from_value(legacy).unwrap();
+        assert_eq!(resumed.effective_mode(), BudgetMode::TotalTokens(200_000));
+        assert_eq!(resumed.available_tool_calls_for(role), 0);
+        assert!(resumed.is_token_budget_exceeded());
+        assert!(resumed.is_wall_time_exhausted());
+    }
 
     #[test]
     fn budget_ledger_locks_verifier_reserve_floor_and_commits_two_phase() {

@@ -31,6 +31,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ApiError;
 
+mod chat_receipts;
+pub(crate) use chat_receipts::ChatReceipt;
+
 pub const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 pub const MAX_IDEMPOTENCY_RESPONSE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 pub const IDEMPOTENCY_TTL: Duration = Duration::from_secs(10 * 60);
@@ -471,6 +474,7 @@ struct IdempotencyLookupKey {
 
 #[derive(Debug, Clone)]
 struct CachedIdempotentResponse {
+    chat: Option<ChatReceipt>,
     status: StatusCode,
     content_type: Option<HeaderValue>,
     etag: Option<HeaderValue>,
@@ -482,6 +486,7 @@ impl CachedIdempotentResponse {
     // Never hand that operation to a waiter merely because its receipt is unavailable.
     fn unknown_rollback() -> Self {
         Self {
+            chat: None,
             status: StatusCode::INTERNAL_SERVER_ERROR,
             content_type: Some(HeaderValue::from_static("application/json")),
             etag: None,
@@ -492,6 +497,9 @@ impl CachedIdempotentResponse {
     }
 
     fn to_replayed_response(&self) -> Response {
+        if let Some(error) = self.chat.as_ref().and_then(ChatReceipt::deletion_error) {
+            return error.into_response();
+        }
         let mut resp = (self.status, self.body.clone()).into_response();
         if let Some(ref ct) = self.content_type {
             resp.headers_mut().insert(header::CONTENT_TYPE, ct.clone());
@@ -511,6 +519,7 @@ enum IdempotencySlot {
     InFlight {
         body_hash: String,
         generation: u64,
+        chat: Option<ChatReceipt>,
         tx: watch::Sender<Option<CachedIdempotentResponse>>,
     },
     Completed {
@@ -535,9 +544,14 @@ pub struct IdempotencyStore {
 }
 
 enum ClaimOutcome {
-    Leader { generation: u64 },
+    Leader {
+        generation: u64,
+    },
     Replay(CachedIdempotentResponse),
-    Wait(watch::Receiver<Option<CachedIdempotentResponse>>),
+    Wait(
+        watch::Receiver<Option<CachedIdempotentResponse>>,
+        Option<ChatReceipt>,
+    ),
     PayloadConflict,
     Full,
 }
@@ -615,17 +629,26 @@ impl IdempotencyStore {
         }
         // Compact queue if stale tombstones ever accumulate beyond 4x max_entries.
         if inner.order.len() > self.max_entries.saturating_mul(4) {
-            let entries = &inner.entries;
-            inner.order.retain(|(queued_gen, _, key)| {
-                matches!(
-                    entries.get(key),
-                    Some(IdempotencySlot::Completed { generation, .. }) if *generation == *queued_gen
-                )
-            });
+            Self::compact_order_locked(inner);
         }
     }
 
-    fn claim(&self, key: &IdempotencyLookupKey, body_hash: &str) -> ClaimOutcome {
+    fn compact_order_locked(inner: &mut IdempotencyInner) {
+        let entries = &inner.entries;
+        inner.order.retain(|(queued_gen, _, key)| {
+            matches!(
+                entries.get(key),
+                Some(IdempotencySlot::Completed { generation, .. }) if *generation == *queued_gen
+            )
+        });
+    }
+
+    fn claim(
+        &self,
+        key: &IdempotencyLookupKey,
+        body_hash: &str,
+        chat: Option<&ChatReceipt>,
+    ) -> ClaimOutcome {
         let mut inner = self
             .inner
             .lock()
@@ -648,13 +671,14 @@ impl IdempotencyStore {
                 }
                 IdempotencySlot::InFlight {
                     body_hash: existing_hash,
+                    chat,
                     tx,
                     ..
                 } => {
                     if existing_hash != body_hash {
                         return ClaimOutcome::PayloadConflict;
                     }
-                    return ClaimOutcome::Wait(tx.subscribe());
+                    return ClaimOutcome::Wait(tx.subscribe(), chat.clone());
                 }
                 IdempotencySlot::Completed { .. } => {
                     // Expired entry; fall through and replace cleanly with a fresh generation.
@@ -674,6 +698,7 @@ impl IdempotencyStore {
             IdempotencySlot::InFlight {
                 body_hash: body_hash.to_string(),
                 generation,
+                chat: chat.cloned(),
                 tx,
             },
         );
@@ -783,7 +808,7 @@ async fn handle_idempotent_post(
         .map(|pq| pq.as_str())
         .unwrap_or_else(|| req.uri().path())
         .to_string();
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let body_bytes = match axum::body::to_bytes(body, MAX_JSON_BODY_BYTES).await {
         Ok(b) => b,
         Err(_) => {
@@ -798,9 +823,13 @@ async fn handle_idempotent_post(
     hasher.update(&body_bytes);
     let body_hash = hasher.finalize_hex();
     let lookup_key = IdempotencyLookupKey { path, key };
+    let chat = match ChatReceipt::for_request(&mut parts).await {
+        Ok(chat) => chat,
+        Err(error) => return error.into_response(),
+    };
 
     loop {
-        match store.claim(&lookup_key, &body_hash) {
+        match store.claim(&lookup_key, &body_hash, chat.as_ref()) {
             ClaimOutcome::Replay(cached) => {
                 return cached.to_replayed_response();
             }
@@ -811,7 +840,7 @@ async fn handle_idempotent_post(
                 )
                 .into_response();
             }
-            ClaimOutcome::Wait(mut rx) if rollback => {
+            ClaimOutcome::Wait(mut rx, _) if rollback => {
                 // This request will never dispatch. Do not pin a second copy of
                 // the request or the downstream service while another client writes.
                 drop((body_bytes, parts, next));
@@ -822,7 +851,7 @@ async fn handle_idempotent_post(
                     .unwrap_or_else(CachedIdempotentResponse::unknown_rollback)
                     .to_replayed_response();
             }
-            ClaimOutcome::Wait(mut rx) => {
+            ClaimOutcome::Wait(mut rx, owner) => {
                 loop {
                     if let Some(cached) = rx.borrow().clone() {
                         return cached.to_replayed_response();
@@ -831,6 +860,11 @@ async fn handle_idempotent_post(
                         // Re-check final value in case leader sent and dropped tx simultaneously.
                         if let Some(cached) = rx.borrow().clone() {
                             return cached.to_replayed_response();
+                        }
+                        // A deleted chat must never transfer its old submission
+                        // to a waiter, even if the same ID was recreated.
+                        if let Some(error) = owner.as_ref().and_then(ChatReceipt::deletion_error) {
+                            return error.into_response();
                         }
                         // Leader aborted/failed without caching; retry claiming leadership.
                         break;
@@ -889,12 +923,16 @@ async fn handle_idempotent_post(
                 };
 
                 let cached = CachedIdempotentResponse {
+                    chat: chat.clone(),
                     status: resp_parts.status,
                     content_type: resp_parts.headers.get(header::CONTENT_TYPE).cloned(),
                     etag: resp_parts.headers.get(header::ETAG).cloned(),
                     body: resp_bytes.clone(),
                 };
                 guard.finish(Some(cached));
+                if let Some(error) = chat.as_ref().and_then(ChatReceipt::deletion_error) {
+                    return error.into_response();
+                }
 
                 return Response::from_parts(resp_parts, Body::from(resp_bytes));
             }

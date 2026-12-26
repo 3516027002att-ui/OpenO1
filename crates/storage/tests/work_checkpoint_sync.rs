@@ -5,7 +5,70 @@ use openo1_storage::{
 };
 
 #[tokio::test]
-async fn work_tiers_distinguish_inheritance_from_explicit_standard() -> StorageResult<()> {
+async fn work_model_override_survives_updates_and_resume_without_changing_defaults()
+-> StorageResult<()> {
+    use openo1_protocol::WorkModelSelection;
+    use openo1_storage::{UpdateWorkState, WorkRecord, WorkStatus};
+
+    let dir = tempfile::tempdir()?;
+    let storage = Storage::open_in_dir(dir.path())?;
+    let bindings = storage.settings().list_model_bindings().await?;
+    let selection = WorkModelSelection {
+        provider_id: "p".into(),
+        model_id: "custom/model".into(),
+    };
+    let input: CreateWork = serde_json::from_str(r#"{"prompt":"inspect"}"#)?;
+    assert!(
+        serde_json::to_value(&input)?
+            .get("model_override")
+            .is_none()
+    );
+    let legacy = storage.works().create_work(input.clone()).await?;
+    let json = serde_json::to_value(&legacy)?;
+    assert!(json.get("model_override").is_none());
+    assert_eq!(serde_json::from_value::<WorkRecord>(json)?, legacy);
+    let repo = storage.works();
+    let work = repo
+        .create_work(CreateWork {
+            model_override: Some(selection.clone()),
+            ..input
+        })
+        .await?;
+    assert_eq!(work.model_override.as_ref(), Some(&selection));
+    let running = repo
+        .update_work_state(
+            &work.id,
+            UpdateWorkState {
+                status: Some(WorkStatus::Running),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(running.model_override.as_ref(), Some(&selection));
+    repo.update_work_checkpoint(&work.id, checkpoint(1)).await?;
+    storage.shutdown().await?;
+    drop(storage);
+
+    let reopened = Storage::open_in_dir(dir.path())?;
+    let repo = reopened.works();
+    repo.mark_inflight_works_interrupted_resumable().await?;
+    let resumed = repo.get_work(&work.id).await?.unwrap();
+    assert_eq!(resumed.status, WorkStatus::InterruptedResumable);
+    assert_eq!(resumed.checkpoint_seq, 1);
+    assert_eq!(resumed.model_override, Some(selection));
+    let listed = repo.list_works(None, None, None, 10).await?;
+    assert!(listed.contains(&resumed));
+    assert!(
+        listed
+            .iter()
+            .any(|w| w.id == legacy.id && w.model_override.is_none())
+    );
+    assert_eq!(reopened.settings().list_model_bindings().await?, bindings);
+    reopened.shutdown().await
+}
+
+#[tokio::test]
+async fn work_tiers_are_independent_of_legacy_chat_defaults() -> StorageResult<()> {
     use openo1_protocol::OrchestrationProfileKind::{Boost, Pro, Standard};
     let dir = tempfile::tempdir()?;
     let storage = Storage::open_in_dir(dir.path())?;
@@ -19,8 +82,10 @@ async fn work_tiers_distinguish_inheritance_from_explicit_standard() -> StorageR
             .await?;
         for (parent, requested, effective) in [
             (None, None, Standard),
-            (Some(&chat.id), None, tier),
+            (Some(&chat.id), None, Standard),
             (Some(&chat.id), Some("standard"), Standard),
+            (Some(&chat.id), Some("boost"), Boost),
+            (Some(&chat.id), Some("pro"), Pro),
             (Some(&chat.id), Some("deep_research"), Pro),
             (Some(&chat.id), Some("deep-research"), Pro),
         ] {

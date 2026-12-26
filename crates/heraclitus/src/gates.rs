@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use openo1_protocol::OrchestrationProfileKind;
 use openo1_tools::sha256_hex;
@@ -321,6 +323,29 @@ pub struct DelegationGate;
 
 impl DelegationGate {
     pub fn evaluate(state: &SharedState) -> (GateDecision, DelegationPlan) {
+        if state.is_boost()
+            && let Some(session) = state.boost.as_deref()
+        {
+            let role = crate::BoostRoute::from_goal(&state.goal).specialist();
+            return (
+                GateDecision {
+                    gate_name: "delegation_gate".into(),
+                    passed: role.is_some(),
+                    score_bps: if role.is_some() { 10_000 } else { 0 },
+                    reason: if role.is_some() {
+                        session.reason.clone()
+                    } else {
+                        "当前任务没有可用的专员路线，已停止派发。".into()
+                    },
+                    missing_items: Vec::new(),
+                },
+                DelegationPlan::SingleWorker {
+                    archetype: role.unwrap_or(WorkerArchetype::Investigator),
+                    requires_independent_verifier: true,
+                    reason: session.reason.clone(),
+                },
+            );
+        }
         let Some(map) = &state.problem_map else {
             return (
                 GateDecision {
@@ -736,7 +761,7 @@ impl ReorganizationGate {
         let latest_verdict_failed = state
             .latest_valid_verdict_for(&active_route_id)
             .is_some_and(|v| !v.passed || !v.workspace_remained_clean);
-        let severe_blockers = unresolved_severe_blocker_ids(state);
+        let severe_blockers = unresolved_gate_blocker_ids(state);
 
         if latest_verdict_failed || !severe_blockers.is_empty() {
             let reason = if latest_verdict_failed {
@@ -786,16 +811,21 @@ fn unresolved_blocker_ids(state: &SharedState) -> Vec<String> {
         .collect()
 }
 
-fn unresolved_severe_blocker_ids(state: &SharedState) -> Vec<String> {
+fn unresolved_gate_blocker_ids(state: &SharedState) -> Vec<String> {
+    let delegated = state.is_boost();
     state
         .blockers
         .values()
         .filter(|b| {
             !b.resolved
-                && matches!(
-                    b.severity,
-                    BlockerSeverity::High | BlockerSeverity::Critical
-                )
+                && if delegated {
+                    b.route_id == state.active_route_id
+                } else {
+                    matches!(
+                        b.severity,
+                        BlockerSeverity::High | BlockerSeverity::Critical
+                    )
+                }
         })
         .map(|b| b.blocker_id.clone())
         .collect()
@@ -823,7 +853,21 @@ impl TerminationGate {
         }) {
             missing.push("unfinished or unsuccessful workflow invocation".to_string());
         }
-        let severe_blockers = unresolved_severe_blocker_ids(state);
+        if state.is_boost() {
+            match state.specialist_report() {
+                None => missing.push("缺少本轮专员报告与回执归属。".into()),
+                Some(report) => missing.extend(report.remaining_gaps.iter().cloned()),
+            }
+            if let Some(session) = state.boost.as_deref()
+                && session.delivered < session.steering.len()
+            {
+                missing.push("有新的用户要求待专员处理。".into());
+            }
+            if let Some(verdict) = state.latest_valid_verdict_for(&route.route_id) {
+                missing.extend(verdict.blocking_issues.iter().cloned());
+            }
+        }
+        let severe_blockers = unresolved_gate_blocker_ids(state);
         if !severe_blockers.is_empty() {
             missing.push(format!(
                 "unresolved blockers: {}",
@@ -832,17 +876,23 @@ impl TerminationGate {
         }
 
         // Check for unaddressed counterexamples against active route or recorded claims
-        let has_counterexample = state.evidence.values().any(|ev| {
-            matches!(&ev.kind, EvidenceKind::Counterexample { target_hypothesis, .. }
-                if target_hypothesis == &route.hypothesis
-                    || target_hypothesis == &route.route_id
-                    || state.claims.contains_key(target_hypothesis))
+        let check = state.latest_valid_verdict_for(&route.route_id);
+        let has_counterexample = state.active_counterexamples().any(|ev| {
+            !state.is_boost()
+                || !check.is_some_and(|v| {
+                    v.passed
+                        && v.checked_criteria
+                            .contains(&format!("counterexample:{}", ev.evidence_id))
+                })
         });
         if has_counterexample {
             missing.push("unaddressed counterexample against active route".to_string());
         }
 
-        let explicit_criteria = state.goal.explicit_criteria_ids();
+        let mut explicit_criteria = state.goal.explicit_criteria_ids();
+        if let Some(session) = state.boost.as_deref() {
+            explicit_criteria.extend((1..=session.steering.len()).map(|n| format!("update_{n}")));
+        }
 
         if state.goal.verification_mode != VerificationMode::NoneRequired {
             match state.latest_valid_verdict_for(&route.route_id) {
@@ -957,6 +1007,70 @@ impl TerminationGate {
 /// runtime receipts/evidence and matches the verified workspace fingerprint.
 pub struct PostSynthesisVerifierGate;
 
+/// Ordinary Boost can reuse a specialist's worker ID across dispatches. Only
+/// the approved verdict carries the checked subset for this publication.
+/// Never reconstruct this set from the worker ID or the global receipt log.
+struct ApprovedCitations<'a> {
+    receipts: HashSet<&'a str>,
+    evidence: HashSet<&'a str>,
+}
+
+impl<'a> ApprovedCitations<'a> {
+    fn current(state: &'a SharedState, candidate: &FinalCandidate) -> Option<Self> {
+        let route = state.active_route()?;
+        let report = state.specialist_report()?;
+        let verdict = state.latest_valid_verdict_for(&route.route_id)?;
+        if candidate.route_id != route.route_id
+            || report.route_id != route.route_id
+            || !state.boost.as_ref()?.verified
+            || report.node_id != format!("r{}_single", state.current_round.checked_sub(1)?)
+            || !verdict.passed
+            || !verdict.workspace_remained_clean
+            || verdict.verified_workspace_fingerprint != route.latest_workspace_fingerprint
+            || !verdict.blocking_issues.is_empty()
+            || !verdict.missing_criteria.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            receipts: verdict.receipt_ids.iter().map(String::as_str).collect(),
+            evidence: verdict.evidence_ids.iter().map(String::as_str).collect(),
+        })
+    }
+
+    fn check_markers(&self, state: &SharedState, answer: &str, issues: &mut Vec<String>) {
+        // Evidence IDs are model-selected. Explicit markers can name any ID,
+        // while arbitrary bare words in prose must not become citations.
+        static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)\[(?:runtime_)?(evidence|receipt)_id\s*[:=：]\s*([^\]\r\n]*)\]")
+                .expect("valid citation marker")
+        });
+        for captures in MARKER.captures_iter(answer) {
+            let id = captures[2].trim();
+            let allowed = if captures[1].eq_ignore_ascii_case("evidence") {
+                self.evidence.contains(id) && state.evidence.contains_key(id)
+            } else {
+                self.receipts.contains(id) && state.runtime_receipts.contains_key(id)
+            };
+            if !allowed {
+                issues.push("交付正文引用了本轮未核验的证据或回执编号。".into());
+                return;
+            }
+        }
+        static BARE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:^|[^A-Za-z0-9_])((?:ev_|(?:v_)?r[0-9]+_)[A-Za-z0-9_-]+)")
+                .expect("valid evidence token")
+        });
+        for captures in BARE.captures_iter(answer) {
+            let id = &captures[1];
+            if !self.evidence.contains(id) || !state.evidence.contains_key(id) {
+                issues.push("交付正文引用了本轮未核验的证据编号。".into());
+                break;
+            }
+        }
+    }
+}
+
 impl PostSynthesisVerifierGate {
     pub fn evaluate(state: &SharedState, candidate: &FinalCandidate) -> GateDecision {
         let mut issues = Vec::new();
@@ -973,24 +1087,58 @@ impl PostSynthesisVerifierGate {
             ));
         }
 
+        let approved = if state.is_boost() {
+            let approved = ApprovedCitations::current(state, candidate);
+            if let Some(scope) = &approved {
+                scope.check_markers(state, &candidate.answer_markdown, &mut issues);
+            } else {
+                issues.push("缺少当前路线、本轮专员报告对应的通过判决。".into());
+            }
+            approved
+        } else {
+            None
+        };
+        let valid_receipt = |rid: &str| {
+            state.runtime_receipts.get(rid).is_some_and(|receipt| {
+                approved.as_ref().is_none_or(|scope| {
+                    scope.receipts.contains(rid)
+                        && receipt.receipt_id == rid
+                        && receipt.run_id == state.run_id
+                })
+            })
+        };
         for rid in &candidate.cited_receipt_ids {
-            if !state.runtime_receipts.contains_key(rid) {
+            if !valid_receipt(rid) {
+                if state.is_boost() {
+                    issues.push(format!("交付引用的回执 {rid} 未经本轮核验。"));
+                    continue;
+                }
                 issues.push(format!("fabricated cited_receipt_id '{rid}'"));
             }
         }
         for eid in &candidate.cited_evidence_ids {
-            if !state.evidence.contains_key(eid) {
+            if approved
+                .as_ref()
+                .is_some_and(|scope| !scope.evidence.contains(eid.as_str()))
+            {
+                issues.push(format!("交付引用的证据 {eid} 未经本轮核验。"));
+            } else if !state.evidence.contains_key(eid) {
                 issues.push(format!("unknown cited_evidence_id '{eid}'"));
             }
         }
 
         // Scan inline `[runtime_receipt_id: ...]` mentions in answer_markdown to prevent fabrication.
-        if let Ok(re) = Regex::new(r"rcpt_[A-Za-z0-9_-]+") {
-            for m in re.find_iter(&candidate.answer_markdown) {
-                let rid = m.as_str();
-                if !state.runtime_receipts.contains_key(rid) {
-                    issues.push(format!("fabricated inline receipt reference '{rid}'"));
-                }
+        static RECEIPT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"rcpt_[A-Za-z0-9_-]+").expect("valid runtime receipt reference")
+        });
+        for m in RECEIPT.find_iter(&candidate.answer_markdown) {
+            let rid = m.as_str();
+            if !valid_receipt(rid) {
+                issues.push(if state.is_boost() {
+                    format!("交付正文引用的回执 {rid} 未经本轮核验。")
+                } else {
+                    format!("fabricated inline receipt reference '{rid}'")
+                });
             }
         }
 

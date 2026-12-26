@@ -11,6 +11,7 @@
 //! - [`WorkManager`]: concurrent `Standard`/`Boost`/`Workflow` Works with compile-time memory
 //!   isolation, rehydratable multi-client approvals, CAS diff/rollback, and desktop emergency stop.
 
+mod attachment_text;
 pub mod chat_engine;
 pub mod chat_tools;
 pub mod dream;
@@ -19,6 +20,7 @@ pub mod event_bus;
 mod lifecycle;
 pub mod memory_service;
 pub mod model_pool;
+pub mod interactions;
 pub mod work_manager;
 
 use std::collections::BTreeMap;
@@ -211,7 +213,6 @@ pub struct OpenO1Runtime {
     chat_engine: Arc<ChatEngine>,
     capabilities: Arc<CapabilityRegistry>,
     approval_broker: Arc<ApprovalBroker>,
-    home_dir: PathBuf,
     daemon_loopback_port: Arc<AtomicU16>,
 }
 
@@ -273,7 +274,7 @@ impl OpenO1Runtime {
             Arc::clone(&approval_broker),
             binary_artifact_writer,
             raw_output_recorder,
-            config.home_dir.clone(),
+            config.home_dir,
             Arc::clone(&daemon_loopback_port),
             config.zone1_idle_refresh_ms,
         );
@@ -296,7 +297,6 @@ impl OpenO1Runtime {
             chat_engine,
             capabilities,
             approval_broker,
-            home_dir: config.home_dir,
             daemon_loopback_port,
         }))
     }
@@ -328,6 +328,12 @@ impl OpenO1Runtime {
         shutdown: CancellationToken,
     ) -> Vec<tokio::task::JoinHandle<()>> {
         vec![self.dream_engine.spawn_scheduler(shutdown)]
+    }
+
+    /// Reserve shutdown for an idle daemon. The caller must immediately signal
+    /// HTTP drain on success and then run the normal shutdown sequence.
+    pub fn prepare_idle_shutdown(&self) -> RuntimeResult<()> {
+        self.work_manager.lifecycle.close_if_idle(&self.approval_broker)
     }
 
     /// Gracefully stops active Chat turns, active Works, Dream runs, capability resources, and SQLite.
@@ -534,13 +540,21 @@ impl OpenO1Runtime {
                 .as_deref()
                 .is_none_or(|p| p.trim().is_empty())
         {
+            // Invalid Chat or Work metadata must not create a local directory.
+            if input.project_kind == Some(openo1_storage::ProjectKind::Chat)
+                || !input.instructions.is_empty()
+                || input.name.trim().is_empty()
+            {
+                return Err(RuntimeError::InvalidArgument(
+                    "托管工作目录需要有效的 Work 项目名称，项目指令请写入 AGENTS.md。".into(),
+                ));
+            }
             let id = input
                 .id
-                .clone()
+                .take()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("proj_{}", uuid::Uuid::new_v4().simple()));
-            let sandbox_dir = self.home_dir.join("sandboxes").join(&id);
-            std::fs::create_dir_all(&sandbox_dir)?;
+            let sandbox_dir = self.work_manager.managed_directory(&id, None, true)?;
             input.id = Some(id);
             input.workspace_path = Some(sandbox_dir.to_string_lossy().into_owned());
         }
@@ -881,7 +895,17 @@ impl OpenO1Runtime {
         self.work_manager.get_work(work_id).await
     }
 
-    pub async fn create_work(&self, req: StartWorkRequest) -> RuntimeResult<WorkRecord> {
+    pub async fn create_work(&self, mut req: StartWorkRequest) -> RuntimeResult<WorkRecord> {
+        work_manager::require_available_tier(req.execution_tier)?;
+        // Only explicit client requests resolve IDs from storage. Chat delegation
+        // can reuse a subset of its own verified turn snapshot, never fetch blobs.
+        if let Some(spec) = &mut req.dispatch_spec {
+            let files = attachment_text::load(&self.storage, &spec.artifact_ids).await?;
+            if !files.is_empty() {
+                if !spec.context_brief.is_empty() { spec.context_brief.push_str("\n\n"); }
+                spec.context_brief.push_str(&files);
+            }
+        }
         self.work_manager.create_work(req).await
     }
 
@@ -901,7 +925,12 @@ impl OpenO1Runtime {
         self.work_manager.resume_work(work_id, req).await
     }
 
-    pub async fn inject_work(&self, work_id: &str, injection: WorkInjection) -> RuntimeResult<()> {
+    pub async fn inject_work(&self, work_id: &str, mut injection: WorkInjection) -> RuntimeResult<()> {
+        let files = attachment_text::load(&self.storage, &injection.artifact_ids).await?;
+        if !files.is_empty() {
+            if !injection.message.is_empty() { injection.message.push_str("\n\n"); }
+            injection.message.push_str(&files);
+        }
         self.work_manager.inject_work(work_id, injection).await
     }
 

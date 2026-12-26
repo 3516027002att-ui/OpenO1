@@ -277,6 +277,13 @@ impl BlockingCommit for PatchCommit {
             return Err(ToolError::Aborted("turn interrupted".into()));
         }
         let observer = context.patch_observer.as_deref();
+        if context.work_project && !matches!(context.sandbox_policy, SandboxPolicy::DangerFullAccess) {
+            // Recheck after approval and lock acquisition, before the first
+            // write. Includes both ends of a move and existing hard links.
+            crate::project_file::check_write_targets(&context.workspace_root, &self.resolved_paths)
+                .map_err(|err| ToolError::RespondToModel(format!("项目文件写入被拒绝。{err}")))?;
+        }
+        context.check_permission()?;
         let summary = apply_hunks_with_verified_paths(
             &self.hunks,
             &context.cwd,

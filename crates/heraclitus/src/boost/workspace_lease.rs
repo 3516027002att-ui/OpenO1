@@ -950,8 +950,18 @@ impl WorkspaceLeaseManager {
         &self,
         requests: &[LeaseRequest],
     ) -> Result<Vec<WorkspaceLease>, LeaseError> {
+        self.acquire_scoped_leases(requests, true)
+    }
+
+    /// Without a host command grant, use the existing serialized path for
+    /// overlapping writes. Non-overlapping workers retain direct leases.
+    pub(crate) fn acquire_scoped_leases(
+        &self,
+        requests: &[LeaseRequest],
+        allow_git: bool,
+    ) -> Result<Vec<WorkspaceLease>, LeaseError> {
         let contending_workers = detect_contending_writers(&self.workspace_root, requests);
-        let baseline = if contending_workers.is_empty() {
+        let baseline = if !allow_git || contending_workers.is_empty() {
             None
         } else {
             merge_gate::Baseline::capture(&self.workspace_root, &self.scratch_root)?

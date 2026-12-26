@@ -31,6 +31,10 @@ impl ToolRouter {
         self.registry.specs()
     }
 
+    pub fn specs_for_context(&self, ctx: &ToolContext) -> Vec<ToolSpec> {
+        self.registry.specs_for_context(ctx)
+    }
+
     pub fn handler(&self, name: &str) -> Option<&Arc<dyn ToolHandler>> {
         self.registry.get(name)
     }

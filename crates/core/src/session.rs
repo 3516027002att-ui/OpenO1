@@ -33,7 +33,7 @@ pub struct SessionConfig {
     pub approval_policy: ApprovalPolicy,
     pub sandbox_policy: SandboxPolicy,
     pub truncation_policy: TruncationPolicy,
-    pub max_turns: usize,
+    pub max_turns: Option<usize>,
     pub max_history_tokens: usize,
 }
 
@@ -48,7 +48,7 @@ impl SessionConfig {
             approval_policy: ApprovalPolicy::default(),
             sandbox_policy: SandboxPolicy::default(),
             truncation_policy: TruncationPolicy::default(),
-            max_turns: 32,
+            max_turns: None,
             max_history_tokens: 120_000,
         }
     }
@@ -56,7 +56,7 @@ impl SessionConfig {
 
 pub const DEFAULT_INSTRUCTIONS: &str = "\
 You are a precise coding and reasoning agent operating inside a workspace.
-Use the provided tools (`read_file`, `list_dir`, `grep_files`, `apply_patch`, `exec_command`, `shell_command`, `update_plan`) to inspect files, make targeted edits, and verify changes before claiming completion.";
+Use the tools available for this task to inspect files, make targeted edits, and verify changes before claiming completion. When a result is partial, follow its continuation instructions before drawing conclusions. Never repeat an operation with side effects just to recover output.";
 
 pub struct Session;
 

@@ -1,0 +1,2 @@
+# Keep future include_str! migration checksums independent of core.autocrlf.
+crates/storage/src/sql/*.sql text eol=lf

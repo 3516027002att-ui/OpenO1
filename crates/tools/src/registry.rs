@@ -4,6 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use openo1_protocol::CapabilityKind;
 
+use crate::context::ToolContext;
 use crate::context::ToolError;
 use crate::context::ToolInvocation;
 use crate::locks::ConcurrencyDomain;
@@ -46,6 +47,16 @@ pub trait ToolHandler: Send + Sync {
     }
 
     fn spec(&self) -> ToolSpec;
+
+    fn spec_for_context(&self, _context: &ToolContext) -> ToolSpec {
+        self.spec()
+    }
+
+    /// Derived pages already have a durable source. They still emit normal
+    /// events and receipts, without recursively archiving the page itself.
+    fn archive_output(&self) -> bool {
+        true
+    }
 
     fn is_mutating(&self, invocation: &ToolInvocation) -> bool;
 
@@ -110,7 +121,18 @@ impl ToolRegistry {
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.handlers.values().map(|h| h.spec()).collect()
+        self.handlers
+            .values()
+            .map(|handler| handler.spec())
+            .collect()
+    }
+
+    pub(crate) fn specs_for_context(&self, ctx: &ToolContext) -> Vec<ToolSpec> {
+        self.handlers
+            .values()
+            .filter(|h| ctx.permits_work_tool(h.as_ref()))
+            .map(|h| h.spec_for_context(ctx))
+            .collect()
     }
 
     pub fn names(&self) -> Vec<String> {

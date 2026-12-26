@@ -33,8 +33,8 @@ pub struct ResolvedModelRoute {
 /// `(WorkerArchetype, Option<OrchestrationPhase>)` config and environment overrides.
 #[derive(Clone)]
 pub struct ModelRouter {
-    default_client: Arc<dyn ModelClient>,
-    default_model: String,
+    default_route: ResolvedModelRoute,
+    fixed: bool,
     overrides: BTreeMap<(WorkerArchetype, Option<OrchestrationPhase>), RouteModelOverride>,
     override_clients: BTreeMap<(WorkerArchetype, Option<OrchestrationPhase>), Arc<dyn ModelClient>>,
 }
@@ -45,15 +45,35 @@ impl ModelRouter {
         default_model: impl Into<String>,
     ) -> Self {
         Self {
-            default_client,
-            default_model: default_model.into(),
+            default_route: ResolvedModelRoute {
+                client: default_client,
+                model: default_model.into(),
+                reasoning_effort: None,
+                max_output_tokens: None,
+                temperature: None,
+            },
+            fixed: false,
             overrides: BTreeMap::new(),
             override_clients: BTreeMap::new(),
         }
     }
 
+    /// A selection made for one Work wins over all role and workflow preferences.
+    pub fn fixed_for_work(
+        client: Arc<dyn ModelClient>,
+        model: String,
+        effort: Option<ReasoningEffort>,
+    ) -> Self {
+        let mut router = Self::single_default(client, model);
+        router.fixed = true;
+        router.default_route.reasoning_effort = effort;
+        router
+    }
+
     pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
-        self.default_model = model.into();
+        if !self.fixed {
+            self.default_route.model = model.into();
+        }
         self
     }
 
@@ -102,7 +122,7 @@ impl ModelRouter {
 
     /// Loads per-archetype overrides from process environment variables:
     /// - `OPENO1_MODEL_<ARCHETYPE>`
-    /// - `OPENO1_REASONING_EFFORT_<ARCHETYPE>` (`low` | `medium` | `high`)
+    /// - `OPENO1_REASONING_EFFORT_<ARCHETYPE>` (see `ReasoningEffort`)
     /// - `OPENO1_MAX_OUTPUT_TOKENS_<ARCHETYPE>` (`u32`)
     pub fn apply_env_overrides(self) -> Self {
         let env_map: BTreeMap<String, String> = std::env::vars().collect();
@@ -164,19 +184,29 @@ impl ModelRouter {
         phase: OrchestrationPhase,
         preferred: Option<&str>,
     ) -> ResolvedModelRoute {
+        if self.fixed {
+            return self.default_route.clone();
+        }
         // Exact (archetype, Some(phase)) takes precedence over (archetype, None) over default.
         let exact_key = (archetype, Some(phase));
         let broad_key = (archetype, None);
 
         let exact_ov = self.overrides.get(&exact_key);
-        let broad_ov = self.overrides.get(&broad_key);
+        // A phase with its own client is a complete binding (notably Standard
+        // FastPath). Unset parameters must not leak from the Boost client.
+        // Sparse phase overrides without a client still inherit role defaults.
+        let broad_ov = if self.override_clients.contains_key(&exact_key) {
+            None
+        } else {
+            self.overrides.get(&broad_key)
+        };
 
         let client = self
             .override_clients
             .get(&exact_key)
             .or_else(|| self.override_clients.get(&broad_key))
             .cloned()
-            .unwrap_or_else(|| Arc::clone(&self.default_client));
+            .unwrap_or_else(|| Arc::clone(&self.default_route.client));
 
         let model = exact_ov
             .and_then(configured_model)
@@ -187,7 +217,7 @@ impl ModelRouter {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
             })
-            .unwrap_or_else(|| self.default_model.clone());
+            .unwrap_or_else(|| self.default_route.model.clone());
 
         let reasoning_effort = exact_ov
             .and_then(|o| o.reasoning_effort)
@@ -218,12 +248,7 @@ fn configured_model(spec: &RouteModelOverride) -> Option<String> {
 }
 
 fn parse_effort(raw: &str) -> Option<ReasoningEffort> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        _ => None,
-    }
+    ReasoningEffort::parse(&raw.trim().to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -300,6 +325,42 @@ mod tests {
                 .resolve(WorkerArchetype::Implementer, OrchestrationPhase::Execution)
                 .model,
             "default"
+        );
+    }
+
+    #[test]
+    fn standard_does_not_inherit_unset_boost_parameters() {
+        let client = Arc::new(ScriptedMockModelClient::new());
+        let router = ModelRouter::single_default(client.clone(), "base")
+            .with_override(
+                WorkerArchetype::Implementer,
+                None,
+                RouteModelOverride {
+                    model: Some("boost".into()),
+                    reasoning_effort: Some(ReasoningEffort::Max),
+                    max_output_tokens: Some(256),
+                    temperature: Some(1.2),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .with_client_override(
+                WorkerArchetype::Implementer,
+                Some(OrchestrationPhase::FastPath),
+                client,
+                Some("base".into()),
+                None,
+                None,
+            );
+        let route = router.resolve(WorkerArchetype::Implementer, OrchestrationPhase::FastPath);
+        assert_eq!(route.model, "base");
+        assert_eq!(
+            (
+                route.reasoning_effort,
+                route.temperature,
+                route.max_output_tokens
+            ),
+            (None, None, None)
         );
     }
 

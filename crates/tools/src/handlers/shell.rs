@@ -4,8 +4,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use openo1_apply_patch::is_within_allowed_roots;
 use openo1_protocol::ApprovalPolicy;
 use openo1_protocol::CapabilityKind;
+use openo1_protocol::PermissionTier;
 use openo1_protocol::SandboxPolicy;
 use serde::Deserialize;
 use serde_json::json;
@@ -29,6 +31,19 @@ use crate::verification_policy::WorkspaceCleanlinessSnapshot;
 const MIN_TIMEOUT_MS: u64 = 100;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
+const DEFAULT_SHELL: &str = if cfg!(windows) {
+    "powershell.exe"
+} else {
+    "/bin/sh"
+};
+
+fn shell_description() -> String {
+    format!(
+        "Runs a host command and returns its exit code, wall time and output. \
+         The default shell is {DEFAULT_SHELL}. Use its native syntax. \
+         Command chains and pipelines may require approval."
+    )
+}
 
 fn normalize_timeout_ms(timeout: Option<u64>) -> u64 {
     timeout
@@ -95,6 +110,14 @@ struct NormalizedShellArgs {
     max_output_tokens: Option<usize>,
     shell: Option<String>,
     login: Option<bool>,
+}
+
+impl NormalizedShellArgs {
+    fn workdir(&self, ctx: &ToolContext) -> std::path::PathBuf {
+        self.workdir
+            .as_deref()
+            .map_or_else(|| ctx.cwd.clone(), |raw| ctx.resolve_path(raw))
+    }
 }
 
 fn parse_exec_args(payload: &ToolPayload) -> Result<NormalizedShellArgs, ToolError> {
@@ -248,10 +271,57 @@ fn split_simple_words(input: &str) -> Vec<String> {
     words
 }
 
+// Host-controlled verification has a separate command list, scratch
+// environment and before/after workspace checks. Ordinary shells never
+// acquire those permissions through user or session approval.
+fn ordinary_shell_policy(ctx: &ToolContext) -> &SandboxPolicy {
+    if ctx.capability_policy.permission_tier == PermissionTier::ReadOnly {
+        &SandboxPolicy::ReadOnly
+    } else {
+        &ctx.sandbox_policy
+    }
+}
+
+fn check_read_only_shell(
+    args: &NormalizedShellArgs,
+    ctx: &ToolContext,
+    workdir: &Path,
+) -> Result<(), String> {
+    if args.shell.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return Err("custom shell override is forbidden under read-only policy".into());
+    }
+    if args.login == Some(true) {
+        return Err("login shell startup is forbidden under read-only policy".into());
+    }
+    if !is_known_safe_read_only_command(&args.command) {
+        return Err("Command is not on the read-only shell allowlist".into());
+    }
+    if !is_within_allowed_roots(workdir, std::slice::from_ref(&ctx.workspace_root)) {
+        return Err(format!(
+            "read-only shell workdir '{}' is outside allowed workspace",
+            workdir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn shell_authorized(ctx: &ToolContext) -> bool {
+    ctx.capability_policy.allow_shell
+        && (!ctx.work_project
+            || ctx.verification_shell_policy.is_some()
+            || (ctx.capability_policy.permission_tier == PermissionTier::FullAccess
+                && matches!(ctx.sandbox_policy, SandboxPolicy::DangerFullAccess)))
+}
+
 fn evaluate_shell_approval(
     args: &NormalizedShellArgs,
     ctx: &ToolContext,
 ) -> Result<ApprovalRequirement, ToolError> {
+    if !shell_authorized(ctx) {
+        return Ok(ApprovalRequirement::Forbidden {
+            reason: "当前任务未授权执行主机命令。Work 项目需开启全局修改并允许终端。".into(),
+        });
+    }
     if let Some(policy) = &ctx.verification_shell_policy {
         if args.shell.as_deref().is_some_and(|s| !s.trim().is_empty()) {
             return Ok(ApprovalRequirement::Forbidden {
@@ -290,52 +360,36 @@ fn evaluate_shell_approval(
         };
     }
 
-    let is_safe = is_known_safe_read_only_command(&args.command);
-
-    if let Some(raw_dir) = &args.workdir {
-        let resolved = ctx.resolve_path(raw_dir);
-        if !ctx.is_read_allowed(&resolved) {
-            return match ctx.sandbox_policy {
-                SandboxPolicy::DangerFullAccess => Ok(ApprovalRequirement::Skip),
-                _ => Ok(ApprovalRequirement::NeedsApproval {
-                    key: format!("shell:workdir:{}", resolved.display()),
-                    reason: format!(
-                        "Working directory '{}' is outside workspace",
-                        resolved.display()
-                    ),
-                    summary: format!("shell in {} -> {}", resolved.display(), args.command),
-                }),
-            };
-        }
-    }
-
-    match &ctx.sandbox_policy {
+    match ordinary_shell_policy(ctx) {
         SandboxPolicy::ReadOnly => {
-            if is_safe {
-                if ctx.approval_policy == ApprovalPolicy::UnlessTrusted {
-                    Ok(ApprovalRequirement::NeedsApproval {
-                        key: format!("shell:{}", args.command),
-                        reason: "Approval policy requires confirmation".to_string(),
-                        summary: args.command.clone(),
-                    })
-                } else {
-                    Ok(ApprovalRequirement::Skip)
-                }
-            } else if ctx.approval_policy == ApprovalPolicy::Never {
-                Ok(ApprovalRequirement::Forbidden {
-                    reason: "Mutating or non-whitelisted shell command is forbidden under read-only policy with approval=never".to_string(),
-                })
-            } else {
+            if let Err(reason) = check_read_only_shell(args, ctx, &args.workdir(ctx)) {
+                return Ok(ApprovalRequirement::Forbidden { reason });
+            }
+            if ctx.approval_policy == ApprovalPolicy::UnlessTrusted {
                 Ok(ApprovalRequirement::NeedsApproval {
                     key: format!("shell:{}", args.command),
-                    reason: "Command is not classified as read-only under read-only sandbox"
-                        .to_string(),
+                    reason: "Approval policy requires confirmation".to_string(),
                     summary: args.command.clone(),
                 })
+            } else {
+                Ok(ApprovalRequirement::Skip)
             }
         }
         SandboxPolicy::WorkspaceWrite { .. } => {
-            if is_safe {
+            if let Some(raw_dir) = &args.workdir {
+                let resolved = ctx.resolve_path(raw_dir);
+                if !ctx.is_read_allowed(&resolved) {
+                    return Ok(ApprovalRequirement::NeedsApproval {
+                        key: format!("shell:workdir:{}", resolved.display()),
+                        reason: format!(
+                            "Working directory '{}' is outside workspace",
+                            resolved.display()
+                        ),
+                        summary: format!("shell in {} -> {}", resolved.display(), args.command),
+                    });
+                }
+            }
+            if is_known_safe_read_only_command(&args.command) {
                 if ctx.approval_policy == ApprovalPolicy::UnlessTrusted {
                     Ok(ApprovalRequirement::NeedsApproval {
                         key: format!("shell:{}", args.command),
@@ -363,7 +417,7 @@ fn evaluate_shell_approval(
         SandboxPolicy::DangerFullAccess => match ctx.approval_policy {
             ApprovalPolicy::Never | ApprovalPolicy::OnFailure => Ok(ApprovalRequirement::Skip),
             ApprovalPolicy::OnRequest => {
-                if is_safe {
+                if is_known_safe_read_only_command(&args.command) {
                     Ok(ApprovalRequirement::Skip)
                 } else {
                     Ok(ApprovalRequirement::NeedsApproval {
@@ -411,14 +465,14 @@ fn build_shell_command(args: &NormalizedShellArgs, workdir: &Path) -> Command {
         }
         c
     } else if cfg!(windows) {
-        let mut c = Command::new("powershell.exe");
+        let mut c = Command::new(DEFAULT_SHELL);
         if !login {
             c.arg("-NoProfile");
         }
         c.args(["-NonInteractive", "-Command", &args.command]);
         c
     } else {
-        let mut c = Command::new("/bin/sh");
+        let mut c = Command::new(DEFAULT_SHELL);
         c.args(["-c", &args.command]);
         c
     };
@@ -499,10 +553,18 @@ async fn execute_shell(
     args: NormalizedShellArgs,
     ctx: &ToolContext,
 ) -> Result<ToolResult, ToolError> {
-    let workdir = match &args.workdir {
-        Some(raw) => ctx.resolve_path(raw),
-        None => ctx.cwd.clone(),
-    };
+    if !shell_authorized(ctx) {
+        return Err(ToolError::RespondToModel("当前任务未授权执行主机命令。".into()));
+    }
+    let workdir = args.workdir(ctx);
+    // Approval and resource acquisition can both wait. Check the resolved
+    // directory again before using it, including when cwd was implicit.
+    if ctx.verification_shell_policy.is_none()
+        && matches!(ordinary_shell_policy(ctx), SandboxPolicy::ReadOnly)
+    {
+        check_read_only_shell(&args, ctx, &workdir)
+            .map_err(|reason| ToolError::RespondToModel(format!("Rejected: {reason}")))?;
+    }
     if !workdir.is_dir() {
         return Err(ToolError::RespondToModel(format!(
             "working directory does not exist or is not a directory: {}",
@@ -533,6 +595,9 @@ async fn execute_shell(
             command.env(k, v);
         }
     }
+    // Verification snapshots above may take time. Never launch an old
+    // command on the strength of a later permission change.
+    ctx.check_permission()?;
     let mut child = command.spawn().map_err(|err| {
         ToolError::RespondToModel(format!("failed to spawn shell command: {err}"))
     })?;
@@ -562,6 +627,7 @@ async fn execute_shell(
     let cancel = ctx.cancel_token.clone();
 
     let mut timed_out = false;
+    let mut revoked = false;
     let status = tokio::select! {
         biased;
         () = cancel.cancelled() => {
@@ -571,6 +637,13 @@ async fn execute_shell(
             let _ = stdout_task.await;
             let _ = stderr_task.await;
             return Err(ToolError::Aborted("shell command interrupted".to_string()));
+        }
+        () = ctx.permission_changed() => {
+            revoked = true;
+            kill_process_tree(&mut child).await;
+            let s = child.wait().await.ok();
+            tree_guard.disarm();
+            s
         }
         () = tokio::time::sleep(timeout_dur) => {
             timed_out = true;
@@ -608,7 +681,11 @@ async fn execute_shell(
             args.timeout_ms
         ));
     }
+    if revoked {
+        combined.push_str("\n[Work permissions changed. The running command was interrupted. Check any partial effects before continuing.]");
+    }
 
+    let mut verified_fingerprint = None;
     let (workspace_remained_clean, workspace_dirty_paths) = if let Some(before) = before_snapshot {
         let root = ctx.workspace_root.clone();
         let after =
@@ -621,6 +698,7 @@ async fn execute_shell(
                     ))
                 })?;
         let diff = before.diff(&after);
+        verified_fingerprint = Some(after.fingerprint);
         let clean = diff.is_clean();
         let dirty = diff.all_changed_paths();
         if !clean {
@@ -643,13 +721,14 @@ async fn execute_shell(
     // Note: Single truncation is performed centrally by ToolOrchestrator AFTER RawOutputRecorder.
     let rendered =
         format!("Exit code: {exit_code}\nWall time: {wall_secs:.2}s\nOutput:\n{combined}");
-    let succeeded = !timed_out && exit_code == 0 && workspace_remained_clean != Some(false);
+    let succeeded = !timed_out && !revoked && exit_code == 0 && workspace_remained_clean != Some(false);
 
     let mut metadata = json!({
         "command": args.command,
         "workdir": workdir.display().to_string(),
         "exit_code": exit_code,
         "timed_out": timed_out,
+        "permission_revoked": revoked,
         "wall_time_seconds": wall_secs,
         "raw_output_bytes": combined.len(),
     });
@@ -659,6 +738,7 @@ async fn execute_shell(
     if let Some(clean) = workspace_remained_clean {
         metadata["workspace_remained_clean"] = json!(clean);
         metadata["workspace_dirty_paths"] = json!(workspace_dirty_paths);
+        metadata["workspace_fingerprint_after"] = json!(verified_fingerprint);
     }
 
     Ok(ToolResult {
@@ -682,7 +762,7 @@ impl ToolHandler for ExecCommandHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(FunctionToolSpec {
             name: "exec_command".to_string(),
-            description: "Runs a shell command in the workspace and returns its exit code, wall time, and output.".to_string(),
+            description: shell_description(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -699,7 +779,7 @@ impl ToolHandler for ExecCommandHandler {
                     "max_output_tokens": output_tokens_schema(),
                     "shell": {
                         "type": "string",
-                        "description": "Shell binary to launch. Defaults to the platform default shell."
+                        "description": format!("Shell binary to launch. Defaults to {DEFAULT_SHELL}.")
                     },
                     "login": {
                         "type": "boolean",
@@ -773,9 +853,7 @@ impl ToolHandler for ShellCommandHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(FunctionToolSpec {
             name: "shell_command".to_string(),
-            description:
-                "Executes a shell command and returns its exit code, wall time, and output."
-                    .to_string(),
+            description: shell_description(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -847,6 +925,29 @@ impl ToolHandler for ShellCommandHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advertised_shell_matches_the_default_process_and_pipelines_stay_reviewable() {
+        let args = parse_exec_args(&ToolPayload::Function {
+            arguments: json!({"cmd": "ls -la; find . -name '*.md' | head -50"}).to_string(),
+        })
+        .unwrap();
+        let cmd = build_shell_command(&args, Path::new("."));
+        let program = cmd.as_std().get_program().to_str().unwrap();
+        assert_eq!(
+            program,
+            if cfg!(windows) {
+                "powershell.exe"
+            } else {
+                "/bin/sh"
+            }
+        );
+        for spec in [ExecCommandHandler.spec(), ShellCommandHandler.spec()] {
+            let ToolSpec::Function(spec) = spec else { unreachable!() };
+            assert!(spec.description.contains(program));
+        }
+        assert!(!is_known_safe_read_only_command(&args.command));
+    }
 
     #[test]
     fn shell_schema_matches_timeout_and_token_arguments() {

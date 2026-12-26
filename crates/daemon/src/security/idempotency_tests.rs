@@ -12,6 +12,136 @@ use crate::routes::ROLLBACK_PATH;
 
 const URL: &str = "/v1/works/w/rollback?x=1";
 
+#[tokio::test]
+async fn deleting_a_chat_discards_creation_and_exact_route_receipts() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let runtime = openo1_runtime::OpenO1Runtime::open_in_dir(home.path()).await?;
+    let security = SecurityConfig::new("test", 0, vec![]);
+    let state = crate::DaemonState::new(
+        runtime.clone(),
+        security.clone(),
+        0,
+        CancellationToken::new(),
+    );
+    let app = crate::build_router(state);
+    let create = |body| {
+        let mut req = request("/v1/chats?origin=desktop", body);
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        app.clone().oneshot(req)
+    };
+    let explicit = r#"{"temporary":true,"id":"test_x","title_locked":false,"pinned":false}"#;
+    for payload in [
+        r#"{"temporary":true,"title_locked":false,"pinned":false}"#,
+        explicit,
+        explicit,
+    ] {
+        let original = create(payload).await?;
+        assert_eq!(original.status(), StatusCode::CREATED);
+        assert!(
+            !original
+                .headers()
+                .contains_key(&HEADER_IDEMPOTENCY_REPLAYED)
+        );
+        let bytes = to_bytes(original.into_body(), 8192).await?;
+        assert_eq!(
+            replay(create(payload).await?, StatusCode::CREATED).await,
+            bytes
+        );
+        let chat: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let id = chat["chat"]["id"].as_str().unwrap();
+        let url = format!("/v1/chats/{}/interrupt?view=1", id.replace('_', "%5F"));
+        let neighbor = format!("/v1/chats/{id}2/interrupt?view=1");
+        for path in [&url, &neighbor] {
+            assert_eq!(
+                app.clone().oneshot(request(path, "{}")).await?.status(),
+                StatusCode::OK
+            );
+            replay(
+                app.clone().oneshot(request(path, "{}")).await?,
+                StatusCode::OK,
+            )
+            .await;
+        }
+        let mut delete = request(&format!("/v1/chats/{id}"), "");
+        *delete.method_mut() = Method::DELETE;
+        assert_eq!(app.clone().oneshot(delete).await?.status(), StatusCode::OK);
+        replay(
+            app.clone().oneshot(request(&neighbor, "{}")).await?,
+            StatusCode::OK,
+        )
+        .await;
+        let inner = security.idempotency.inner.lock().unwrap();
+        assert!(
+            inner
+                .order
+                .iter()
+                .all(|(_, _, key)| key.path.ends_with("2/interrupt?view=1"))
+        );
+        assert_eq!(inner.order.len(), inner.entries.len());
+    }
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleted_chat_waiters_do_not_redispatch_or_replay_after_recreation() {
+    let security = SecurityConfig::new("test", 0, vec![]);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Notify::new());
+    let calls = writes.clone();
+    let start = release.clone();
+    let handler = move || {
+        let index = calls.fetch_add(1, Ordering::Relaxed);
+        let start = start.clone();
+        async move {
+            if index == 0 {
+                start.notified().await;
+                "old content"
+            } else {
+                "new content"
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/v1/chats/{id}/messages", post(handler.clone()))
+        .route("/v1/chats/{id}/nodes/{node_id}/edit", post(handler.clone()))
+        .route("/v1/chats/{id}/nodes/{node_id}/branch", post(handler))
+        .layer(middleware::from_fn_with_state(
+            security.clone(),
+            security_and_idempotency_middleware,
+        ));
+    let path = "/v1/chats/t%2F1/messages";
+    let mut leader = Box::pin(app.clone().oneshot(request(path, "{}")));
+    let mut waiter = Box::pin(app.clone().oneshot(request(path, "{}")));
+    assert!(futures::poll!(&mut leader).is_pending());
+    assert!(futures::poll!(&mut waiter).is_pending());
+    for op in ["edit", "branch"] {
+        let url = format!("/v1/chats/t%2f1/nodes/n/{op}?variant=1");
+        app.clone().oneshot(request(&url, "{}")).await.unwrap();
+    }
+    security.forget_chat_receipts("t/1");
+    assert!(
+        security
+            .idempotency
+            .inner
+            .lock()
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert_eq!(waiter.await.unwrap().status(), StatusCode::NOT_FOUND);
+    let fresh = app.clone().oneshot(request(path, "new")).await.unwrap();
+    assert_eq!(fresh.status(), StatusCode::OK);
+    release.notify_one();
+    assert_eq!(leader.await.unwrap().status(), StatusCode::NOT_FOUND);
+    let cached = app.oneshot(request(path, "new")).await.unwrap();
+    assert_eq!(replay(cached, StatusCode::OK).await, "new content");
+    assert_eq!(writes.load(Ordering::Relaxed), 4);
+}
+
 fn request(url: &str, payload: &'static str) -> Request {
     Request::post(url)
         .header(header::HOST, "localhost")
@@ -160,22 +290,31 @@ fn full_store_protects_active_claims_and_expires_uncertain_results() {
     };
     for i in 0..16 {
         assert!(matches!(
-            store.claim(&key(i), "a"),
+            store.claim(&key(i), "a", None),
             ClaimOutcome::Leader { .. }
         ));
     }
-    assert!(matches!(store.claim(&key(16), "a"), ClaimOutcome::Full));
-    assert!(matches!(store.claim(&key(0), "a"), ClaimOutcome::Wait(_)));
+    assert!(matches!(
+        store.claim(&key(16), "a", None),
+        ClaimOutcome::Full
+    ));
+    assert!(matches!(
+        store.claim(&key(0), "a", None),
+        ClaimOutcome::Wait(..)
+    ));
     store.finish(
         key(0),
         1,
         Some(CachedIdempotentResponse::unknown_rollback()),
     );
     assert!(matches!(
-        store.claim(&key(0), "b"),
+        store.claim(&key(0), "b", None),
         ClaimOutcome::Leader { .. }
     ));
     // A late finalizer cannot displace the newer operation.
     store.finish(key(0), 1, None);
-    assert!(matches!(store.claim(&key(0), "b"), ClaimOutcome::Wait(_)));
+    assert!(matches!(
+        store.claim(&key(0), "b", None),
+        ClaimOutcome::Wait(..)
+    ));
 }

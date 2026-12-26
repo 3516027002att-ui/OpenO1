@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -9,9 +10,11 @@ use openo1_protocol::formatted_truncate_text;
 use openo1_protocol::take_bytes_at_char_boundary;
 use serde_json::Value;
 
+use crate::capability::workspace_tool_allowed;
 use crate::context::ApprovalRequest;
 use crate::context::ToolError;
 use crate::context::ToolInvocation;
+use crate::context::permissions_changed;
 use crate::locks::ResourceGuard;
 use crate::registry::BlockingCommit;
 use crate::registry::ToolHandler;
@@ -33,7 +36,8 @@ pub enum ApprovalRequirement {
 pub struct ToolOrchestrator;
 
 impl ToolOrchestrator {
-    pub async fn run(handler: &dyn ToolHandler, invocation: ToolInvocation) -> ToolResult {
+    pub async fn run(handler: &dyn ToolHandler, mut invocation: ToolInvocation) -> ToolResult {
+        invocation.context = invocation.context.permission_snapshot();
         let started_at = Instant::now();
         let call_id = invocation.call_id.clone();
         let tool_name = invocation.tool_name.clone();
@@ -78,8 +82,10 @@ impl ToolOrchestrator {
 
     pub(crate) async fn execute_inner(
         handler: &dyn ToolHandler,
-        invocation: ToolInvocation,
+        mut invocation: ToolInvocation,
     ) -> Result<ToolResult, ToolError> {
+        invocation.context = invocation.context.permission_snapshot();
+        invocation.context.check_permission()?;
         let cancel = invocation.context.cancel_token.clone();
         if cancel.is_cancelled() {
             return Err(ToolError::Aborted("turn interrupted".to_string()));
@@ -95,6 +101,15 @@ impl ToolOrchestrator {
             return Err(ToolError::RespondToModel(format!(
                 "Rejected: capability '{}' is disabled under current policy",
                 cap.as_str()
+            )));
+        }
+
+        if !workspace_tool_allowed(handler.name(), &invocation.context.capability_policy)
+            || !invocation.context.permits_work_tool(handler)
+        {
+            return Err(ToolError::RespondToModel(format!(
+                "Rejected: '{}' is disabled under current workspace permissions",
+                handler.name()
             )));
         }
 
@@ -133,13 +148,7 @@ impl ToolOrchestrator {
                 reason,
                 summary,
             } => {
-                let role_tag = invocation.context.role_tag.clone();
-                if !invocation
-                    .context
-                    .approvals
-                    .is_approved(&role_tag, &key)
-                    .await
-                {
+                if !invocation.context.session_approved(&key)? {
                     if invocation.context.approval_policy == ApprovalPolicy::Never {
                         return Err(ToolError::RespondToModel(format!(
                             "Approval required but policy is never: {reason}"
@@ -154,10 +163,12 @@ impl ToolOrchestrator {
                     };
 
                     // Synchronously register BEFORE emitting EventMsg::ApprovalRequested to prevent races.
+                    let _waiting = invocation.context.begin_user_wait();
                     let pending = invocation
                         .context
                         .approval_requester
                         .register(&invocation.context.scope_id, req);
+                    invocation.context.check_permission()?;
 
                     invocation
                         .context
@@ -175,17 +186,15 @@ impl ToolOrchestrator {
                     let decision = tokio::select! {
                         biased;
                         () = cancel.cancelled() => ReviewDecision::Abort,
+                        () = invocation.context.permission_changed() => return Err(permissions_changed()),
                         d = pending.receiver => d.unwrap_or(ReviewDecision::Abort),
                     };
 
+                    invocation.context.check_permission()?;
                     match decision {
                         ReviewDecision::Approved => {}
                         ReviewDecision::ApprovedForSession => {
-                            invocation
-                                .context
-                                .approvals
-                                .approve_for_session(role_tag, key)
-                                .await;
+                            invocation.context.remember_approval(key)?;
                         }
                         ReviewDecision::Denied => {
                             return Err(ToolError::RespondToModel(
@@ -210,9 +219,11 @@ impl ToolOrchestrator {
             () = cancel.cancelled() => {
                 return Err(ToolError::Aborted("turn interrupted".to_string()));
             }
+            () = invocation.context.permission_changed() => return Err(permissions_changed()),
             guard = coordinator.acquire(domain, priority) => guard,
         };
 
+        invocation.context.check_permission()?;
         if cancel.is_cancelled() {
             return Err(ToolError::Aborted("turn interrupted".to_string()));
         }
@@ -220,7 +231,12 @@ impl ToolOrchestrator {
         let call_id = invocation.call_id.clone();
         let tool_name = invocation.tool_name.clone();
         let base_truncation_policy = invocation.context.truncation_policy;
-        let recorder = invocation.context.raw_output_recorder.clone();
+        let recorder = invocation
+            .context
+            .raw_output_recorder
+            .as_ref()
+            .filter(|_| handler.archive_output())
+            .cloned();
 
         let mut out = if let Some(commit) = commit {
             run_blocking_commit(invocation, resource_guard, commit).await?
@@ -261,9 +277,10 @@ impl ToolOrchestrator {
             })
             .unwrap_or(base_truncation_policy);
 
-        let truncated_content = formatted_truncate_text(&out.content, effective_policy);
-        let was_truncated = truncated_content != out.content;
-        out.content = truncated_content;
+        let was_truncated = raw_bytes > effective_policy.byte_budget();
+        if was_truncated {
+            out.content = formatted_truncate_text(&out.content, effective_policy);
+        }
 
         enrich_metadata(
             &mut out.metadata,
@@ -284,9 +301,11 @@ async fn run_blocking_commit(
     commit: Box<dyn BlockingCommit>,
 ) -> Result<ToolResult, ToolError> {
     let cancel = invocation.context.cancel_token.clone();
+    let ctx = Arc::clone(&invocation.context);
     let mut jobs = tokio::task::JoinSet::new();
     let job = jobs.spawn_blocking(move || {
         let _guard = guard;
+        invocation.context.check_permission()?;
         if invocation.context.cancel_token.is_cancelled() {
             return Err(ToolError::Aborted("turn interrupted".into()));
         }
@@ -299,6 +318,12 @@ async fn run_blocking_commit(
             job.abort();
             jobs.join_next().await
         }
+        () = ctx.permission_changed() => {
+            // Already started atomic commits must finish with their receipts.
+            // A queued writer will recheck its generation on the worker.
+            job.abort();
+            jobs.join_next().await
+        }
     };
     match joined {
         Some(Ok(Err(error))) => Err(error),
@@ -306,6 +331,7 @@ async fn run_blocking_commit(
             Err(ToolError::Fatal("patch commit panicked".into()))
         }
         Some(Ok(Ok(result))) if !cancel.is_cancelled() => Ok(result),
+        Some(Err(_)) if ctx.check_permission().is_err() => Err(permissions_changed()),
         _ => Err(ToolError::Aborted("turn interrupted".into())),
     }
 }

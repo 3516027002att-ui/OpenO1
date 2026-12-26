@@ -90,7 +90,7 @@ impl<T, F: FnOnce(StorageResult<T>)> Drop for WriteCompletion<T, F> {
     }
 }
 
-fn execute_write_tx<T>(
+pub(crate) fn execute_write_tx<T>(
     conn: &mut Connection,
     f: impl FnOnce(&Transaction<'_>) -> StorageResult<T>,
 ) -> StorageResult<T> {
@@ -143,6 +143,8 @@ impl Drop for PooledReadConn {
 ///   with a reserved interactive lane for Chat.
 #[derive(Clone)]
 pub struct DbEngine {
+    // All repositories built from the same engine must share one ID namespace.
+    pub(crate) temporary_chats: Arc<crate::repo::chats::TemporaryChats>,
     db_path: PathBuf,
     writer_tx: mpsc::Sender<WriterCommand>,
     read_pool: Arc<ReadPoolInner>,
@@ -172,6 +174,7 @@ impl DbEngine {
         // and all schema migrations are guaranteed visible before read-only readers connect.
         let mut writer_conn = open_writer_connection(&config.db_path, config.busy_timeout_ms)?;
         migrations::run_migrations(&mut writer_conn)?;
+        let temporary_chats = Arc::new(crate::repo::chats::TemporaryChats::open(&writer_conn)?);
 
         let total_readers = config.read_pool_size;
         let reserved_chat = config
@@ -229,6 +232,7 @@ impl DbEngine {
         });
 
         Ok(Self {
+            temporary_chats,
             db_path: config.db_path,
             writer_tx,
             read_pool,
@@ -401,6 +405,7 @@ impl DbEngine {
                 })
                 .await;
             }
+            self.temporary_chats.close_all().await;
             return res;
         }
         Ok(())

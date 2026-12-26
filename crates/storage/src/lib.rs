@@ -56,6 +56,7 @@ pub use openai_import::OpenAiImportReport;
 pub use openai_import::import_openai_export;
 pub use repo::chats::ChatsRepo;
 pub use repo::memory::MemoryRepo;
+pub use repo::memory::dream::project::ChatProjectMemory;
 pub use repo::projects::ProjectsRepo;
 pub use repo::settings::SettingsRepo;
 pub use repo::works::WorksRepo;

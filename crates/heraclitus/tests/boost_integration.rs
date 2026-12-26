@@ -86,11 +86,14 @@ async fn boost_orchestration_end_to_end_fanout_verify_synthesize_and_checkpoint(
     let inv_mock = Arc::new(ScriptedMockModelClient::new());
     inv_mock
         .push_response(ModelResponse {
-            items: vec![ResponseItem::FunctionCall {
-                call_id: "inv_read".into(),
-                name: "read_file".into(),
-                arguments: json!({"file_path": "notes.txt"}).to_string(),
-            }],
+            items: vec![
+                ResponseItem::reasoning("worker-only marker"),
+                ResponseItem::FunctionCall {
+                    call_id: "inv_read".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"file_path": "notes.txt"}).to_string(),
+                },
+            ],
             usage: TokenUsage {
                 input_tokens: 30,
                 output_tokens: 15,
@@ -158,10 +161,13 @@ async fn boost_orchestration_end_to_end_fanout_verify_synthesize_and_checkpoint(
     let synth_mock = Arc::new(ScriptedMockModelClient::new());
     synth_mock
         .push_response(ModelResponse {
-            items: vec![ResponseItem::message(
-                Role::Assistant,
-                "Refactored app.txt to status = ok after parallel audit and independent clean verification.",
-            )],
+            items: vec![
+                ResponseItem::reasoning("final display marker"),
+                ResponseItem::message(
+                    Role::Assistant,
+                    "Refactored app.txt to status = ok after parallel audit and independent clean verification.",
+                ),
+            ],
             usage: TokenUsage {
                 input_tokens: 60,
                 output_tokens: 25,
@@ -225,10 +231,16 @@ async fn boost_orchestration_end_to_end_fanout_verify_synthesize_and_checkpoint(
     let mut saw_phases = Vec::new();
     let mut saw_gates = Vec::new();
     let mut saw_verification = false;
+    let mut disclosures = Vec::new();
     let mut final_msg = None;
 
     while let Some(evt) = handle.next_event().await {
         match evt.msg {
+            EventMsg::AgentReasoningDelta { delta } => {
+                assert_eq!(evt.id, run_id);
+                assert!(saw_gates.contains(&("termination_gate".to_string(), true)));
+                disclosures.push(delta);
+            }
             EventMsg::OrchestrationPhaseChanged { to_phase, .. } => saw_phases.push(to_phase),
             EventMsg::GateEvaluated {
                 gate_name, passed, ..
@@ -265,6 +277,7 @@ async fn boost_orchestration_end_to_end_fanout_verify_synthesize_and_checkpoint(
     assert!(saw_gates.contains(&("post_synthesis_verifier_gate".to_string(), true)));
     assert!(saw_gates.contains(&("termination_gate".to_string(), true)));
     assert!(saw_verification);
+    assert_eq!(disclosures, ["final display marker"]);
     assert!(final_msg.unwrap().contains("status = ok"));
     assert_eq!(
         fs::read_to_string(root.join("app.txt")).unwrap(),
@@ -274,6 +287,8 @@ async fn boost_orchestration_end_to_end_fanout_verify_synthesize_and_checkpoint(
     // Verify atomic checkpoint persisted and passes SHA-256 integrity verification!
     let ckpts = CheckpointStore::new(runtime_dir.path().join("checkpoints")).unwrap();
     let (_seq, persisted): (u64, SharedState) = ckpts.load_latest(&run_id).unwrap();
+    let saved = serde_json::to_string(&persisted).unwrap();
+    assert!(!saved.contains("final display marker") && !saved.contains("worker-only marker"));
     assert_eq!(persisted.phase, OrchestrationPhase::Completed);
     assert!(!persisted.runtime_receipts.is_empty());
 
@@ -384,10 +399,13 @@ async fn post_synthesis_gate_aborts_when_synthesizer_fabricates_receipt_id() {
     let synth_mock = Arc::new(ScriptedMockModelClient::new());
     synth_mock
         .push_response(ModelResponse {
-            items: vec![ResponseItem::message(
-                Role::Assistant,
-                "Verified everything via rcpt_hallucinated_999!",
-            )],
+            items: vec![
+                ResponseItem::reasoning("rejected display marker"),
+                ResponseItem::message(
+                    Role::Assistant,
+                    "Verified everything via rcpt_hallucinated_999!",
+                ),
+            ],
             usage: TokenUsage::default(),
         })
         .await;
@@ -442,6 +460,9 @@ async fn post_synthesis_gate_aborts_when_synthesizer_fabricates_receipt_id() {
             }
             EventMsg::TurnComplete { .. } => {
                 panic!("must NOT emit TurnComplete when Synthesizer fabricates receipt!");
+            }
+            EventMsg::AgentReasoningDelta { .. } => {
+                panic!("a rejected synthesis must not emit a disclosure");
             }
             _ => {}
         }

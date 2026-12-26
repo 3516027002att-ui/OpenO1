@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use openo1_protocol::ContentItem;
 use openo1_protocol::ResponseItem;
@@ -16,14 +19,17 @@ use crate::model::ModelError;
 use crate::model::ModelRequest;
 use crate::model::ModelResponse;
 use crate::model::ProviderConfig;
-use crate::model::SseByteLineDecoder;
+use crate::model::allows_display;
 use crate::model::build_http_client;
+use crate::model::check_http_response;
+use crate::model::check_provider_error;
 use crate::model::compute_item_turns;
 use crate::model::encode_image_data_url;
 use crate::model::format_image_placeholder;
 use crate::model::image_detail_str;
 use crate::model::is_recent_image_turn;
 use crate::model::model_io;
+use crate::model::read_model_stream;
 
 pub struct ResponsesApiClient {
     client: reqwest::Client,
@@ -38,6 +44,27 @@ impl ResponsesApiClient {
 
     fn endpoint(&self) -> String {
         format!("{}/responses", self.config.base_url.trim_end_matches('/'))
+    }
+
+    pub(crate) fn build_request_body(&self, req: &ModelRequest) -> Value {
+        let mut body = json!({
+            "model": req.model,
+            "input": Self::map_input(
+                &req.input,
+                self.config.supports_vision,
+                self.config.artifact_loader.as_deref(),
+            ),
+            "stream": true,
+        });
+        if !req.instructions.trim().is_empty() {
+            body["instructions"] = req.instructions.as_str().into();
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = Value::Array(Self::map_tools(&req.tools));
+            body["parallel_tool_calls"] = req.parallel_tool_calls.into();
+        }
+        self.config.apply_generation_params(req, &mut body);
+        body
     }
 
     fn map_tools(tools: &[ToolSpec]) -> Vec<Value> {
@@ -226,19 +253,50 @@ impl ResponsesApiClient {
         out
     }
 
-    fn parse_output_item(val: &Value) -> Option<ResponseItem> {
-        let item_type = val.get("type")?.as_str()?;
-        match item_type {
+    fn parse_output_item(val: &Value) -> Result<Option<ResponseItem>, ModelError> {
+        check_provider_error(val)?;
+        if val
+            .get("status")
+            .is_some_and(|v| !v.is_null() && v != "completed")
+        {
+            return Err(ModelError::incomplete());
+        }
+        let item_type = val
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(ModelError::incomplete)?;
+        let tool_field = |key: &str| {
+            val.get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(ModelError::invalid_tool)
+        };
+        Ok(match item_type {
             "message" => {
+                if val.get("role").is_some_and(|v| v != "assistant") {
+                    return Err(ModelError::incomplete());
+                }
                 let mut texts = Vec::new();
                 if let Some(parts) = val.get("content").and_then(Value::as_array) {
                     for part in parts {
-                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        if !allows_display(part) {
+                            continue;
+                        }
+                        let field = match part.get("type").and_then(Value::as_str) {
+                            Some("output_text" | "text") => "text",
+                            Some("refusal") => "refusal",
+                            None if part.get("type").is_none() => "text",
+                            _ => continue,
+                        };
+                        if let Some(text) = part.get(field).and_then(Value::as_str) {
                             texts.push(ContentItem::text(text));
                         }
                     }
                 }
-                if texts.is_empty() {
+                if texts
+                    .iter()
+                    .all(|p| p.as_text().is_none_or(|s| s.trim().is_empty()))
+                {
                     None
                 } else {
                     Some(ResponseItem::Message {
@@ -247,44 +305,22 @@ impl ResponsesApiClient {
                     })
                 }
             }
-            "reasoning" => {
-                let mut summary_text = String::new();
-                if let Some(parts) = val.get("summary").and_then(Value::as_array) {
-                    for part in parts {
-                        if let Some(text) = part.get("text").and_then(Value::as_str) {
-                            if !summary_text.is_empty() && !text.is_empty() {
-                                summary_text.push('\n');
-                            }
-                            summary_text.push_str(text);
-                        }
-                    }
-                }
-                if summary_text.is_empty() {
-                    None
-                } else {
-                    Some(ResponseItem::reasoning(summary_text))
-                }
-            }
+            // Public summaries go straight to the live callback, never
+            // through ModelResponse, tool hooks, history or future input.
+            "reasoning" => None,
             "function_call" => Some(ResponseItem::FunctionCall {
-                call_id: val.get("call_id")?.as_str()?.to_string(),
-                name: val.get("name")?.as_str()?.to_string(),
-                arguments: val
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}")
-                    .to_string(),
+                call_id: tool_field("call_id")?,
+                name: tool_field("name")?,
+                arguments: tool_field("arguments")?,
             }),
             "custom_tool_call" => Some(ResponseItem::CustomToolCall {
-                call_id: val.get("call_id")?.as_str()?.to_string(),
-                name: val.get("name")?.as_str()?.to_string(),
-                input: val
-                    .get("input")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
+                call_id: tool_field("call_id")?,
+                name: tool_field("name")?,
+                input: tool_field("input")?,
             }),
+            other if other.ends_with("_call") => return Err(ModelError::invalid_tool()),
             _ => None,
-        }
+        })
     }
 
     fn parse_usage(val: &Value) -> TokenUsage {
@@ -301,70 +337,305 @@ impl ResponsesApiClient {
             total_tokens: val.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
         }
     }
+}
 
-    fn process_sse_line(
-        line: &str,
-        items: &mut Vec<ResponseItem>,
-        fallback_items: &mut Vec<ResponseItem>,
-        usage: &mut TokenUsage,
+/// The completed snapshot can contain items that had no individual done
+/// event. Never append the two lists or execute a partial streamed list.
+#[derive(Default)]
+struct ResponsesOutput {
+    done: BTreeMap<u64, Value>,
+    added: usize,
+    tool_indexes: BTreeMap<u64, &'static str>,
+    tool_item_ids: HashSet<String>,
+    call_ids: HashSet<String>,
+    tool_announced: bool,
+    summaries: PublicSummaries,
+}
+
+/// A summary may arrive as deltas, a final text, a completed part, an
+/// output_item snapshot, and again in response.completed. The prefix is
+/// retained only for this HTTP response. Never manufacture a suffix when
+/// an incompatible snapshot disagrees with text already shown.
+#[derive(Default)]
+struct PublicSummaries {
+    emitted: BTreeMap<(u64, u64), String>,
+}
+
+impl PublicSummaries {
+    fn send(&mut self, key: (u64, u64), text: &str, snapshot: bool, cb: &DeltaCallback) {
+        if text.is_empty() {
+            return;
+        }
+        let separate = !self.emitted.is_empty() && !self.emitted.contains_key(&key);
+        let prefix = self.emitted.entry(key).or_default();
+        let suffix = if snapshot {
+            let Some(extra) = text.strip_prefix(prefix.as_str()) else {
+                return;
+            };
+            extra
+        } else {
+            text
+        };
+        if !suffix.is_empty() {
+            prefix.push_str(suffix);
+            cb(if separate {
+                format!("\n{suffix}")
+            } else {
+                suffix.to_owned()
+            });
+        }
+    }
+
+    fn part(&mut self, key: (u64, u64), part: &Value, cb: &DeltaCallback) {
+        if part.get("type").and_then(Value::as_str) == Some("summary_text")
+            && allows_display(part)
+            && let Some(text) = part.get("text").and_then(Value::as_str)
+        {
+            self.send(key, text, true, cb);
+        }
+    }
+
+    fn item(&mut self, index: u64, item: &Value, cb: &DeltaCallback) {
+        if item.get("type").and_then(Value::as_str) == Some("reasoning")
+            && allows_display(item)
+            && let Some(parts) = item.get("summary").and_then(Value::as_array)
+        {
+            for (i, part) in parts.iter().enumerate() {
+                self.part((index, i as u64), part, cb);
+            }
+        }
+    }
+}
+
+impl ResponsesOutput {
+    fn observe_tool(
+        &mut self,
+        kind: &'static str,
+        index: Option<u64>,
+        item_id: Option<&str>,
+        call_id: Option<&str>,
+    ) -> Result<(), ModelError> {
+        self.tool_announced = true;
+        if let Some(index) = index
+            && self
+                .tool_indexes
+                .insert(index, kind)
+                .is_some_and(|prior| prior != kind)
+        {
+            return Err(ModelError::invalid_tool());
+        }
+        if let Some(id) = item_id
+            && !self.tool_item_ids.contains(id)
+        {
+            self.tool_item_ids.insert(id.to_owned());
+        }
+        if let Some(id) = call_id {
+            self.call_ids.insert(id.to_owned());
+        }
+        Ok(())
+    }
+
+    fn accept(
+        &mut self,
+        mut val: Value,
         on_delta: Option<&DeltaCallback>,
         on_reasoning_delta: Option<&DeltaCallback>,
-    ) -> Result<(), ModelError> {
-        let Some(data) = line.strip_prefix("data:") else {
-            return Ok(());
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            return Ok(());
-        }
-        let val: Value = serde_json::from_str(data)
-            .map_err(|err| ModelError::Parse(format!("invalid SSE JSON: {err}")))?;
-        let evt_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-        match evt_type {
-            "response.output_text.delta" => {
+    ) -> Result<Option<ModelResponse>, ModelError> {
+        let event = val.get("type").and_then(Value::as_str).unwrap_or("");
+        let index = val
+            .get("output_index")
+            .map(|v| v.as_u64().ok_or_else(ModelError::incomplete))
+            .transpose()?;
+        match event {
+            "response.output_text.delta" | "response.refusal.delta" => {
                 if let (Some(cb), Some(delta)) =
                     (on_delta, val.get("delta").and_then(Value::as_str))
+                    && allows_display(&val)
                 {
                     cb(delta.to_string());
                 }
             }
-            "response.reasoning_summary_text.delta" | "response.reasoning.delta" => {
-                if let (Some(cb), Some(delta)) =
-                    (on_reasoning_delta, val.get("delta").and_then(Value::as_str))
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_summary_part.done" => {
+                if let Some(cb) = on_reasoning_delta
+                    && allows_display(&val)
                 {
-                    cb(delta.to_string());
+                    let key = (
+                        index.unwrap_or(self.done.len() as u64),
+                        val.get("summary_index")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                    if event == "response.reasoning_summary_part.done" {
+                        if let Some(part) = val.get("part") {
+                            self.summaries.part(key, part, cb);
+                        }
+                    } else {
+                        let snapshot = event.ends_with(".done");
+                        if let Some(text) = val
+                            .get(if snapshot { "text" } else { "delta" })
+                            .and_then(Value::as_str)
+                        {
+                            self.summaries.send(key, text, snapshot, cb);
+                        }
+                    }
                 }
             }
-            "response.output_item.done" => {
-                if let Some(item_val) = val.get("item")
-                    && let Some(item) = Self::parse_output_item(item_val)
-                {
-                    items.push(item);
+            "response.output_item.added" | "response.output_item.done" => {
+                let item = val.get("item").ok_or_else(ModelError::incomplete)?;
+                let kind = match item.get("type").and_then(Value::as_str) {
+                    Some("function_call") => Some("function_call"),
+                    Some("custom_tool_call") => Some("custom_tool_call"),
+                    Some(_) => None,
+                    None => return Err(ModelError::incomplete()),
+                };
+                if let Some(kind) = kind {
+                    self.observe_tool(
+                        kind,
+                        index,
+                        item.get("id").and_then(Value::as_str),
+                        item.get("call_id").and_then(Value::as_str),
+                    )?;
                 }
+                if event == "response.output_item.added" {
+                    self.added += 1;
+                } else {
+                    if item
+                        .get("status")
+                        .is_some_and(|v| !v.is_null() && v != "completed")
+                    {
+                        return Err(ModelError::incomplete());
+                    }
+                    let slot = index.unwrap_or(self.done.len() as u64);
+                    let completed = if item.get("type").and_then(Value::as_str) == Some("reasoning")
+                    {
+                        if let Some(cb) = on_reasoning_delta
+                            && allows_display(&val)
+                        {
+                            self.summaries.item(slot, item, cb);
+                        }
+                        // Preserve the output slot for tool-index validation
+                        // without retaining any other reasoning item fields.
+                        json!({ "type": "reasoning" })
+                    } else {
+                        val["item"].take()
+                    };
+                    if self.done.insert(slot, completed).is_some() {
+                        return Err(ModelError::incomplete());
+                    }
+                }
+            }
+            "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.custom_tool_call_input.delta"
+            | "response.custom_tool_call_input.done" => {
+                let kind = if event.starts_with("response.function_call") {
+                    "function_call"
+                } else {
+                    "custom_tool_call"
+                };
+                self.observe_tool(
+                    kind,
+                    index,
+                    val.get("item_id").and_then(Value::as_str),
+                    None,
+                )?;
             }
             "response.completed" => {
-                if let Some(u) = val.pointer("/response/usage") {
-                    *usage = Self::parse_usage(u);
-                }
-                if let Some(arr) = val.pointer("/response/output").and_then(Value::as_array) {
-                    *fallback_items = arr.iter().filter_map(Self::parse_output_item).collect();
-                }
+                let on_reasoning_delta = on_reasoning_delta.filter(|_| allows_display(&val));
+                let response = val.get_mut("response").ok_or_else(ModelError::incomplete)?;
+                return self.complete(response, true, on_reasoning_delta).map(Some);
             }
-            "response.failed" | "error" => {
-                let msg = val
-                    .pointer("/response/error/message")
-                    .or_else(|| val.pointer("/error/message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream error event")
-                    .to_string();
-                return Err(ModelError::Api {
-                    status: 500,
-                    message: msg,
-                });
+            "response.failed"
+            | "response.error"
+            | "response.incomplete"
+            | "response.cancelled"
+            | "response.canceled" => {
+                if let Some(response) = val.get("response") {
+                    check_provider_error(response)?;
+                    return Err(ModelError::incomplete_response(response));
+                }
+                return Err(ModelError::incomplete());
             }
             _ => {}
         }
-        Ok(())
+        Ok(None)
+    }
+
+    fn complete(
+        &mut self,
+        response: &mut Value,
+        stream: bool,
+        on_reasoning_delta: Option<&DeltaCallback>,
+    ) -> Result<ModelResponse, ModelError> {
+        check_provider_error(response)?;
+        // A response.completed event itself is authoritative when a compatible
+        // endpoint omits the nested status. JSON has no equivalent envelope.
+        if !response.is_object()
+            || response.get("status").map_or(!stream, |v| v != "completed")
+            || response
+                .get("incomplete_details")
+                .is_some_and(|v| !v.is_null())
+        {
+            return Err(ModelError::incomplete_response(response));
+        }
+        let usage = response
+            .get("usage")
+            .map(ResponsesApiClient::parse_usage)
+            .unwrap_or_default();
+        let on_reasoning_delta = on_reasoning_delta.filter(|_| allows_display(response));
+        let output = match response.get_mut("output").map(Value::take) {
+            Some(Value::Array(items)) if items.len() >= self.done.len() => items,
+            None if stream => {
+                // Some providers send usage only in response.completed.
+                let done = std::mem::take(&mut self.done);
+                if done.keys().copied().ne(0..done.len() as u64) {
+                    return Err(ModelError::incomplete());
+                }
+                done.into_values().collect()
+            }
+            _ => return Err(ModelError::incomplete()),
+        };
+        if output.len() < self.added {
+            return Err(ModelError::incomplete());
+        }
+        let mut items = Vec::with_capacity(output.len());
+        for (index, val) in output.iter().enumerate() {
+            let kind = val.get("type").and_then(Value::as_str);
+            if let Some(expected) = self.tool_indexes.remove(&(index as u64))
+                && kind != Some(expected)
+            {
+                return Err(ModelError::invalid_tool());
+            }
+            if matches!(kind, Some("function_call" | "custom_tool_call")) {
+                self.tool_announced = false;
+                if let Some(id) = val.get("id").and_then(Value::as_str) {
+                    self.tool_item_ids.remove(id);
+                }
+                if let Some(id) = val.get("call_id").and_then(Value::as_str) {
+                    self.call_ids.remove(id);
+                }
+            }
+            if let Some(item) = ResponsesApiClient::parse_output_item(val)? {
+                items.push(item);
+            }
+        }
+        if self.tool_announced
+            || !self.tool_indexes.is_empty()
+            || !self.tool_item_ids.is_empty()
+            || !self.call_ids.is_empty()
+        {
+            return Err(ModelError::invalid_tool());
+        }
+        let response = ModelResponse { items, usage };
+        response.validate_output()?;
+        if let Some(cb) = on_reasoning_delta {
+            for (index, item) in output.iter().enumerate() {
+                self.summaries.item(index as u64, item, cb);
+            }
+        }
+        Ok(response)
     }
 }
 
@@ -446,6 +717,10 @@ fn append_tool_attachments_for_responses(
 
 #[async_trait]
 impl ModelClient for ResponsesApiClient {
+    fn model_capabilities(&self, model: &str) -> Option<openo1_protocol::ModelCapabilities> {
+        Some(self.config.capabilities(model))
+    }
+
     fn preferred_apply_patch_mode(&self) -> ApplyPatchMode {
         ApplyPatchMode::Freeform
     }
@@ -467,47 +742,15 @@ impl ModelClient for ResponsesApiClient {
         on_reasoning_delta: Option<DeltaCallback>,
         cancel: CancellationToken,
     ) -> Result<ModelResponse, ModelError> {
-        let mut body = json!({
-            "model": req.model,
-            "instructions": req.instructions,
-            "input": Self::map_input(
-                &req.input,
-                self.config.supports_vision,
-                self.config.artifact_loader.as_deref(),
-            ),
-            "tools": Self::map_tools(&req.tools),
-            "parallel_tool_calls": req.parallel_tool_calls,
-            "stream": true,
-        });
-        if let Some(max_tokens) = req.max_output_tokens {
-            body["max_output_tokens"] = json!(max_tokens);
-        }
-        if let Some(effort) = req.reasoning_effort {
-            body["reasoning"] = json!({ "effort": effort.as_str() });
-        }
-        if let Some(temp) = req.temperature {
-            body["temperature"] = json!(temp);
-        }
-
-        let mut builder = self
-            .client
-            .post(self.endpoint())
-            .bearer_auth(&self.config.api_key)
-            .json(&body);
-        for (k, v) in &self.config.extra_headers {
-            builder = builder.header(k, v);
-        }
-
-        let mut resp = model_io(&cancel, builder.send()).await??;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let text = model_io(&cancel, resp.text()).await?.unwrap_or_default();
-            return Err(ModelError::Api {
-                status: status.as_u16(),
-                message: text,
-            });
-        }
+        let body = self.build_request_body(&req);
+        let builder = self.config.post_model(
+            &self.client,
+            self.endpoint(),
+            req.session_scope.as_deref(),
+            &body,
+        );
+        let resp = model_io(&cancel, builder.send()).await??;
+        let resp = check_http_response(resp, &cancel).await?;
 
         let is_json = resp
             .headers()
@@ -515,71 +758,20 @@ impl ModelClient for ResponsesApiClient {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.contains("application/json"));
 
+        let mut output = ResponsesOutput::default();
         if is_json {
-            let val: Value = model_io(&cancel, resp.json()).await??;
-            let items = val
-                .get("output")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Self::parse_output_item)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let usage = val.get("usage").map(Self::parse_usage).unwrap_or_default();
-            for item in &items {
-                if let Some(cb) = &on_reasoning_delta
-                    && let Some(rc) = item.reasoning_text()
-                {
-                    cb(rc.to_string());
-                }
-                if let Some(cb) = &on_delta
-                    && let Some(txt) = item.message_text()
-                {
-                    cb(txt);
-                }
-            }
-            return Ok(ModelResponse { items, usage });
+            let mut val: Value = model_io(&cancel, resp.json()).await??;
+            let response = output.complete(&mut val, false, on_reasoning_delta.as_ref())?;
+            response.emit_json_deltas(on_delta.as_ref());
+            return Ok(response);
         }
 
-        let mut decoder = SseByteLineDecoder::new();
-        let mut items = Vec::new();
-        let mut fallback_items = Vec::new();
-        let mut usage = TokenUsage::default();
-
-        loop {
-            let chunk = model_io(&cancel, resp.chunk()).await??;
-            let Some(bytes) = chunk else {
-                break;
-            };
-            decoder.push(&bytes);
-
-            while let Some(line) = decoder.next_line() {
-                Self::process_sse_line(
-                    &line,
-                    &mut items,
-                    &mut fallback_items,
-                    &mut usage,
-                    on_delta.as_ref(),
-                    on_reasoning_delta.as_ref(),
-                )?;
-            }
-        }
-
-        if let Some(tail_line) = decoder.finish() {
-            Self::process_sse_line(
-                &tail_line,
-                &mut items,
-                &mut fallback_items,
-                &mut usage,
-                on_delta.as_ref(),
-                on_reasoning_delta.as_ref(),
-            )?;
-        }
-
-        if items.is_empty() && !fallback_items.is_empty() {
-            items = fallback_items;
-        }
-        Ok(ModelResponse { items, usage })
+        let mut completed = None;
+        read_model_stream(resp, &cancel, |val| {
+            completed = output.accept(val, on_delta.as_ref(), on_reasoning_delta.as_ref())?;
+            Ok(completed.is_some())
+        })
+        .await?;
+        completed.ok_or_else(ModelError::incomplete)
     }
 }

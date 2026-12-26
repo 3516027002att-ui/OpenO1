@@ -73,9 +73,31 @@ impl ToolCallRuntime {
             return Vec::new();
         }
 
-        let mut shared_ctx = (*context).clone();
-        shared_ctx.workspace_locks = Arc::clone(&self.lock_manager);
-        let shared_ctx = Arc::new(shared_ctx);
+        let mut shared_ctx = context.permission_snapshot();
+        let shared = Arc::make_mut(&mut shared_ctx);
+        shared.workspace_locks = Arc::clone(&self.lock_manager);
+        // Concurrent replacements of the same goal plan cannot be ordered
+        // by task completion. Reject the conflict and keep the existing plan.
+        let goal = shared.work_intent == Some(openo1_protocol::WorkIntent::Goal);
+        let plan_count = if goal {
+            calls.iter().filter(|c| c.name == "update_plan").count()
+        } else {
+            0
+        };
+        let terminal = |name: &str| {
+            matches!(
+                name,
+                "submit_worker_report" | "submit_problem_map" | "submit_verification_verdict"
+            )
+        };
+        let withhold_submission = goal
+            && calls.iter().any(|c| terminal(&c.name))
+            && (plan_count != 0
+                || shared.plan_state.lock().await.as_ref().is_some_and(|plan| {
+                    plan.plan
+                        .iter()
+                        .any(|step| step.status != openo1_protocol::StepStatus::Completed)
+                }));
 
         let total = calls.len();
         let fallback_calls = calls.clone();
@@ -83,11 +105,12 @@ impl ToolCallRuntime {
         let mut calls_iter = calls.into_iter().enumerate();
         let mut in_flight = 0usize;
 
-        let spawn_one =
-            |join_set: &mut JoinSet<(usize, ToolCall, ToolResult)>, idx: usize, call: ToolCall| {
-                let router = Arc::clone(&self.router);
-                let ctx = Arc::clone(&shared_ctx);
-                join_set.spawn(async move {
+        let spawn_one = |join_set: &mut JoinSet<(usize, ToolCall, ToolResult)>,
+                         idx: usize,
+                         call: ToolCall| {
+            let router = Arc::clone(&self.router);
+            let ctx = Arc::clone(&shared_ctx);
+            join_set.spawn(async move {
                     if ctx.cancel_token.is_cancelled() {
                         return (
                             idx,
@@ -95,10 +118,24 @@ impl ToolCallRuntime {
                             ToolResult::err("Tool call aborted: turn interrupted"),
                         );
                     }
+                    if plan_count > 1 && call.name == "update_plan" {
+                        return (
+                            idx,
+                            call,
+                            ToolResult::err("Send a single update_plan per batch. Conflicting plan updates were not applied."),
+                        );
+                    }
+                    if withhold_submission && terminal(&call.name) {
+                        return (
+                            idx,
+                            call,
+                            ToolResult::err("Finish all plan steps before submitting a report. Submit in a separate batch after the plan update succeeds."),
+                        );
+                    }
                     let result = router.dispatch(call.clone(), ctx).await;
                     (idx, call, result)
                 });
-            };
+        };
 
         while in_flight < MAX_IN_FLIGHT_TOOL_CALLS {
             let Some((idx, call)) = calls_iter.next() else {

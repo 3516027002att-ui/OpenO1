@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use openo1_protocol::OrchestrationProfileKind;
 use openo1_protocol::ReasoningEffort;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -43,6 +42,10 @@ use crate::time::new_id;
 use crate::time::now_epoch_ms;
 use crate::time::u64_to_i64;
 
+mod temporary;
+mod titles;
+pub(crate) use temporary::TemporaryChats;
+
 /// Repository for L2 `chats` and tree-structured `chat_nodes`.
 #[derive(Clone)]
 pub struct ChatsRepo {
@@ -53,122 +56,164 @@ enum AppendMode {
     ResolveParent,
     AtHead {
         effort: Option<ReasoningEffort>,
-        tier: Option<OrchestrationProfileKind>,
+        reports: Vec<String>,
     },
 }
 
 impl ChatsRepo {
+    /// Resolve the stored result through the active Chat head. Never accept
+    /// an artifact ID from the model or accidentally inspect a sibling branch.
+    pub async fn visible_tool_receipt(
+        &self, chat_id: &str, branch_id: &str, project_id: Option<&str>, node_id: &str, index: usize,
+    ) -> StorageResult<Option<serde_json::Value>> {
+        let chat_id = chat_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        let project_id = project_id.map(str::to_owned);
+        let node_id = node_id.to_owned();
+        let path = format!("$[{index}]");
+        self.chat_db(&chat_id).read_interactive(move |conn| {
+            let value: Option<String> = conn.query_row(
+                "WITH RECURSIVE lineage(id,parent_id,depth) AS (
+                    SELECT n.id,n.parent_id,n.depth FROM chats c JOIN chat_nodes n
+                    ON n.id=c.active_leaf_node_id AND n.chat_id=c.id
+                    WHERE c.id=?1 AND c.active_branch_id=?2 AND c.project_id IS ?5
+                          AND n.visibility='visible'
+                    UNION ALL
+                    SELECT p.id,p.parent_id,p.depth FROM chat_nodes p JOIN lineage child
+                    ON p.id=child.parent_id AND p.depth+1=child.depth
+                    WHERE p.chat_id=?1 AND p.visibility='visible' AND child.id!=?3
+                 )
+                 SELECT json_extract(n.tool_calls_json,?4) FROM lineage l
+                 JOIN chat_nodes n ON n.id=l.id
+                 WHERE n.id=?3 AND n.role='assistant' AND n.branch_role='active'",
+                params![chat_id, branch_id, node_id, path, project_id], |row| row.get(0)
+            ).optional()?.flatten();
+            Ok(value.map(|s| serde_json::from_str(&s)).transpose()?)
+        }).await
+    }
+
     pub fn new(db: DbEngine) -> Self {
         Self { db }
     }
 
     pub async fn create_chat(&self, input: CreateChat) -> StorageResult<Chat> {
+        if input.temporary && input.project_id.is_some() {
+            return Err(StorageError::InvalidArgument("临时聊天不能加入项目。".into()));
+        }
+        let reference_memory = input.reference_memory.unwrap_or(!input.temporary);
+        let do_not_remember = input.temporary || input.do_not_remember;
         let id = input
             .id
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| new_id("chat"));
+            .unwrap_or_else(|| new_id(if input.temporary { "chat_tmp" } else { "chat" }));
         let title = input
             .title
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "New Chat".to_string());
+            .unwrap_or_else(|| if input.temporary { "临时聊天" } else { titles::EMPTY }.to_owned());
         let active_branch_id = new_id("br");
         let now = now_epoch_ms();
 
-        self.db
-            .write_tx(move |tx| {
-                if let Some(ref pid) = input.project_id {
-                    let exists: bool = tx
-                        .query_row("SELECT 1 FROM projects WHERE id = ?1", params![pid], |_| {
-                            Ok(true)
-                        })
-                        .optional()?
-                        .unwrap_or(false);
-                    if !exists {
-                        return Err(StorageError::NotFound {
-                            entity: "project",
-                            id: pid.clone(),
-                        });
-                    }
+        self.insert_chat(id.clone(), input.temporary, move |tx| {
+            if let Some(ref pid) = input.project_id {
+                let exists: bool = tx
+                    .query_row("SELECT 1 FROM projects WHERE id = ?1 AND project_kind = 'chat'", params![pid], |_| {
+                        Ok(true)
+                    })
+                    .optional()?
+                    .unwrap_or(false);
+                if !exists {
+                    return Err(StorageError::NotFound {
+                        entity: "project",
+                        id: pid.clone(),
+                    });
                 }
+            }
 
-                let metadata_json = serde_json::to_string(&input.metadata)?;
-                tx.execute(
-                    "INSERT INTO chats (
-                        id, project_id, title, title_locked, pinned, archived,
-                        active_branch_id, active_leaf_node_id, memory_snapshot_version,
-                        memory_snapshot_json, reasoning_effort, execution_tier,
-                        created_at_ms, updated_at_ms, last_message_at_ms,
-                        starred, do_not_remember, external_source, external_id, metadata_json
-                     ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, 0,
-                        ?6, NULL, 0,
-                        NULL, ?7, ?8,
-                        ?9, ?9, ?9,
-                        ?10, ?11, ?12, ?13, ?14
-                     )",
-                    params![
-                        id,
-                        input.project_id,
-                        title,
-                        i64::from(input.title_locked),
-                        i64::from(input.pinned),
-                        active_branch_id,
-                        input.reasoning_effort.map(|e| e.as_str()),
-                        execution_tier_to_str(input.execution_tier),
-                        u64_to_i64(now),
-                        i64::from(input.starred),
-                        i64::from(input.do_not_remember),
-                        input.external_source,
-                        input.external_id,
-                        metadata_json,
-                    ],
-                )?;
-
-                Ok(Chat {
+            let metadata_json = serde_json::to_string(&input.metadata)?;
+            tx.execute(
+                "INSERT INTO chats (
+                    id, project_id, title, title_locked, pinned, archived,
+                    active_branch_id, active_leaf_node_id, memory_snapshot_version,
+                    memory_snapshot_json, reasoning_effort, execution_tier,
+                    created_at_ms, updated_at_ms, last_message_at_ms,
+                    starred, do_not_remember, external_source, external_id, metadata_json, temporary, reference_memory
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, 0,
+                    ?6, NULL, 0,
+                    NULL, ?7, ?8,
+                    ?9, ?9, ?9,
+                    ?10, ?11, ?12, ?13, ?14, ?15, ?16
+                 )",
+                params![
                     id,
-                    project_id: input.project_id,
+                    input.project_id,
                     title,
-                    title_locked: input.title_locked,
-                    pinned: input.pinned,
-                    archived: false,
-                    starred: input.starred,
-                    do_not_remember: input.do_not_remember,
+                    i64::from(input.title_locked),
+                    i64::from(input.pinned),
                     active_branch_id,
-                    active_leaf_node_id: None,
-                    memory_snapshot_version: 0,
-                    memory_snapshot_json: None,
-                    reasoning_effort: input.reasoning_effort,
-                    execution_tier: input.execution_tier,
-                    external_source: input.external_source,
-                    external_id: input.external_id,
-                    metadata: input.metadata,
-                    created_at_ms: now,
-                    updated_at_ms: now,
-                    last_message_at_ms: now,
-                })
+                    input.reasoning_effort.map(|e| e.as_str()),
+                    execution_tier_to_str(input.execution_tier),
+                    u64_to_i64(now),
+                    i64::from(input.starred),
+                    i64::from(do_not_remember),
+                    input.external_source,
+                    input.external_id,
+                    metadata_json,
+                    input.temporary,
+                    reference_memory,
+                ],
+            )?;
+
+            Ok(Chat {
+                id,
+                project_id: input.project_id,
+                title,
+                title_locked: input.title_locked,
+                pinned: input.pinned,
+                archived: false,
+                starred: input.starred,
+                do_not_remember,
+                temporary: input.temporary,
+                reference_memory,
+                active_branch_id,
+                active_leaf_node_id: None,
+                memory_snapshot_version: 0,
+                memory_snapshot_json: None,
+                reasoning_effort: input.reasoning_effort,
+                execution_tier: input.execution_tier,
+                external_source: input.external_source,
+                external_id: input.external_id,
+                metadata: input.metadata,
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_message_at_ms: now,
             })
-            .await
+        })
+        .await
     }
 
     pub async fn get_chat(&self, id: &str) -> StorageResult<Option<Chat>> {
         let id = id.to_string();
-        self.db
-            .read_interactive(move |conn| {
-                conn.query_row(
-                    "SELECT id, project_id, title, title_locked, pinned, archived,
-                            active_branch_id, active_leaf_node_id, memory_snapshot_version,
-                            memory_snapshot_json, reasoning_effort, execution_tier,
-                            created_at_ms, updated_at_ms, last_message_at_ms,
-                            starred, do_not_remember, external_source, external_id, metadata_json
-                     FROM chats WHERE id = ?1",
-                    params![id],
-                    row_to_chat,
-                )
-                .optional()
-                .map_err(StorageError::from)
-            })
-            .await
+        let db = self.chat_db(&id);
+        if matches!(db, temporary::ChatDb::Temporary(_, None)) {
+            return Ok(None);
+        }
+        db.read_interactive(move |conn| {
+            conn.query_row(
+                "SELECT id, project_id, title, title_locked, pinned, archived,
+                        active_branch_id, active_leaf_node_id, memory_snapshot_version,
+                        memory_snapshot_json, reasoning_effort, execution_tier,
+                        created_at_ms, updated_at_ms, last_message_at_ms,
+                        starred, do_not_remember, external_source, external_id, metadata_json, temporary, reference_memory
+                 FROM chats WHERE id = ?1",
+                params![id],
+                row_to_chat,
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+        .await
     }
 
     pub async fn list_chats(
@@ -177,92 +222,93 @@ impl ChatsRepo {
         include_archived: bool,
         limit: usize,
     ) -> StorageResult<Vec<Chat>> {
-        let project_id = project_id.map(str::to_string);
-        let limit = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
-        self.db
-            .read_interactive(move |conn| {
-                let mut out = Vec::new();
-                match (project_id, include_archived) {
-                    (Some(pid), true) => {
-                        let mut stmt = conn.prepare(
-                            "SELECT id, project_id, title, title_locked, pinned, archived,
-                                    active_branch_id, active_leaf_node_id, memory_snapshot_version,
-                                    memory_snapshot_json, reasoning_effort, execution_tier,
-                                    created_at_ms, updated_at_ms, last_message_at_ms,
-                                    starred, do_not_remember, external_source, external_id, metadata_json
-                             FROM chats
-                             WHERE project_id = ?1
-                             ORDER BY archived ASC, pinned DESC, last_message_at_ms DESC
-                             LIMIT ?2",
-                        )?;
-                        let mut rows = stmt.query(params![pid, limit])?;
-                        while let Some(row) = rows.next()? {
-                            out.push(row_to_chat(row)?);
-                        }
-                    }
-                    (Some(pid), false) => {
-                        let mut stmt = conn.prepare(
-                            "SELECT id, project_id, title, title_locked, pinned, archived,
-                                    active_branch_id, active_leaf_node_id, memory_snapshot_version,
-                                    memory_snapshot_json, reasoning_effort, execution_tier,
-                                    created_at_ms, updated_at_ms, last_message_at_ms,
-                                    starred, do_not_remember, external_source, external_id, metadata_json
-                             FROM chats
-                             WHERE project_id = ?1 AND archived = 0
-                             ORDER BY pinned DESC, last_message_at_ms DESC
-                             LIMIT ?2",
-                        )?;
-                        let mut rows = stmt.query(params![pid, limit])?;
-                        while let Some(row) = rows.next()? {
-                            out.push(row_to_chat(row)?);
-                        }
-                    }
-                    (None, true) => {
-                        let mut stmt = conn.prepare(
-                            "SELECT id, project_id, title, title_locked, pinned, archived,
-                                    active_branch_id, active_leaf_node_id, memory_snapshot_version,
-                                    memory_snapshot_json, reasoning_effort, execution_tier,
-                                    created_at_ms, updated_at_ms, last_message_at_ms,
-                                    starred, do_not_remember, external_source, external_id, metadata_json
-                             FROM chats
-                             ORDER BY archived ASC, pinned DESC, last_message_at_ms DESC
-                             LIMIT ?1",
-                        )?;
-                        let mut rows = stmt.query(params![limit])?;
-                        while let Some(row) = rows.next()? {
-                            out.push(row_to_chat(row)?);
-                        }
-                    }
-                    (None, false) => {
-                        let mut stmt = conn.prepare(
-                            "SELECT id, project_id, title, title_locked, pinned, archived,
-                                    active_branch_id, active_leaf_node_id, memory_snapshot_version,
-                                    memory_snapshot_json, reasoning_effort, execution_tier,
-                                    created_at_ms, updated_at_ms, last_message_at_ms,
-                                    starred, do_not_remember, external_source, external_id, metadata_json
-                             FROM chats
-                             WHERE archived = 0
-                             ORDER BY pinned DESC, last_message_at_ms DESC
-                             LIMIT ?1",
-                        )?;
-                        let mut rows = stmt.query(params![limit])?;
-                        while let Some(row) = rows.next()? {
-                            out.push(row_to_chat(row)?);
-                        }
-                    }
+        self.list_page(project_id, false, include_archived, None, limit, false).await
+    }
+
+    /// Seek by the complete sort key. Tree pages never load the (possibly very
+    /// large) personal snapshot or external import payload into the sidebar.
+    pub async fn list_page(
+        &self, project_id: Option<&str>, unassigned: bool, include_archived: bool,
+        after_id: Option<&str>, limit: usize, compact: bool,
+    ) -> StorageResult<Vec<Chat>> {
+        if project_id.is_some() && unassigned {
+            return Err(StorageError::InvalidArgument("不能同时指定项目和未分组。".into()));
+        }
+        let project = project_id.map(str::to_owned);
+        let cursor = after_id.map(str::to_owned);
+        let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        self.db.read_interactive(move |conn| {
+            let mut filters = String::from("temporary = 0");
+            let mut args = Vec::<Value>::new();
+            if let Some(pid) = project {
+                filters.push_str(" AND project_id = ?");
+                args.push(pid.into());
+            } else if unassigned {
+                filters.push_str(" AND project_id IS NULL");
+            }
+            if !include_archived {
+                filters.push_str(" AND archived = 0");
+            }
+            let tx = conn.unchecked_transaction()?;
+            if let Some(id) = cursor {
+                let (archived, pinned, last): (i64, i64, i64) = tx.query_row(
+                    &format!("SELECT archived,pinned,last_message_at_ms FROM chats WHERE {filters} AND id = ?"),
+                    rusqlite::params_from_iter(args.iter().cloned().chain([Value::from(id.clone())])),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                ).optional()?.ok_or_else(|| StorageError::InvalidArgument("聊天列表已变化，请刷新。".into()))?;
+                if include_archived {
+                    filters.push_str(" AND (archived > ? OR (archived = ? AND (pinned,last_message_at_ms,id) < (?,?,?)))");
+                    args.extend([Value::from(archived), Value::from(archived)]);
+                } else {
+                    filters.push_str(" AND (pinned,last_message_at_ms,id) < (?,?,?)");
                 }
-                Ok(out)
-            })
-            .await
+                args.extend([pinned.into(), last.into(), id.into()]);
+            }
+            args.push(limit.into());
+            let (snapshot, metadata) = if compact { ("NULL", "'{}'") }
+                else { ("memory_snapshot_json", "metadata_json") };
+            let sql = format!("SELECT id, project_id, title, title_locked, pinned, archived,
+                active_branch_id, active_leaf_node_id, memory_snapshot_version,
+                {snapshot}, reasoning_effort, execution_tier, created_at_ms, updated_at_ms,
+                last_message_at_ms, starred, do_not_remember, external_source, external_id,
+                {metadata}, temporary, reference_memory FROM chats WHERE {filters}
+                ORDER BY archived, pinned DESC, last_message_at_ms DESC, id DESC LIMIT ?");
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(args), row_to_chat)?;
+            Ok(rows.collect::<Result<Vec<_>,_>>()?)
+        }).await
     }
 
     pub async fn update_chat(&self, id: &str, patch: UpdateChat) -> StorageResult<Chat> {
         let id = id.to_string();
         let now = now_epoch_ms();
-        self.db
+        self.chat_db(&id)
             .write_tx(move |tx| {
                 let mut chat = fetch_chat_tx(tx, &id)?;
+                if chat.temporary && (patch.do_not_remember == Some(false)
+                    || patch.project_id.as_ref().is_some_and(Option::is_some))
+                {
+                    return Err(StorageError::InvalidArgument("临时聊天不能加入项目或参与记忆整理。".into()));
+                }
+                if let Some(enabled) = patch.reference_memory {
+                    if enabled != chat.reference_memory
+                        && (chat.active_leaf_node_id.is_some()
+                            || tx.prepare("SELECT 1 FROM chat_nodes WHERE chat_id = ?1")?.exists([&id])?)
+                    {
+                        return Err(StorageError::InvalidArgument("请在首条消息前选择是否参考记忆。".into()));
+                    }
+                    if !enabled {
+                        chat.memory_snapshot_json = None;
+                        chat.memory_snapshot_version = 0;
+                    }
+                    chat.reference_memory = enabled;
+                }
                 if let Some(proj) = patch.project_id {
+                    if let Some(ref pid) = proj
+                        && !tx.prepare("SELECT 1 FROM projects WHERE id = ?1 AND project_kind = 'chat'")?.exists([pid])?
+                    {
+                        return Err(StorageError::NotFound { entity: "chat_project", id: pid.clone() });
+                    }
                     chat.project_id = proj;
                 }
                 if let Some(title) = patch.title {
@@ -289,9 +335,6 @@ impl ChatsRepo {
                 if let Some(effort) = patch.reasoning_effort {
                     chat.reasoning_effort = effort;
                 }
-                if let Some(tier) = patch.execution_tier {
-                    chat.execution_tier = tier;
-                }
                 if let Some(metadata) = patch.metadata {
                     chat.metadata = metadata;
                 }
@@ -306,11 +349,13 @@ impl ChatsRepo {
                         pinned = ?5,
                         archived = ?6,
                         reasoning_effort = ?7,
-                        execution_tier = ?8,
-                        updated_at_ms = ?9,
-                        starred = ?10,
-                        do_not_remember = ?11,
-                        metadata_json = ?12
+                        updated_at_ms = ?8,
+                        starred = ?9,
+                        do_not_remember = ?10,
+                        metadata_json = ?11,
+                        reference_memory = ?12,
+                        memory_snapshot_json = CASE WHEN ?12 THEN memory_snapshot_json ELSE NULL END,
+                        memory_snapshot_version = CASE WHEN ?12 THEN memory_snapshot_version ELSE 0 END
                      WHERE id = ?1",
                     params![
                         chat.id,
@@ -320,11 +365,11 @@ impl ChatsRepo {
                         i64::from(chat.pinned),
                         i64::from(chat.archived),
                         chat.reasoning_effort.map(|e| e.as_str()),
-                        execution_tier_to_str(chat.execution_tier),
                         u64_to_i64(chat.updated_at_ms),
                         i64::from(chat.starred),
                         i64::from(chat.do_not_remember),
                         metadata_json,
+                        chat.reference_memory,
                     ],
                 )?;
                 Ok(chat)
@@ -350,7 +395,7 @@ impl ChatsRepo {
                 let changed = tx.execute(
                     "UPDATE chats
                      SET title = ?2, updated_at_ms = ?3
-                     WHERE id = ?1 AND title_locked = 0",
+                     WHERE id = ?1 AND title_locked = 0 AND temporary = 0",
                     params![id, title, u64_to_i64(now)],
                 )?;
                 Ok(changed > 0)
@@ -374,7 +419,7 @@ impl ChatsRepo {
                      SET memory_snapshot_version = ?2,
                          memory_snapshot_json = ?3,
                          updated_at_ms = ?4
-                     WHERE id = ?1",
+                     WHERE id = ?1 AND reference_memory = 1 AND temporary = 0",
                     params![
                         chat_id,
                         u64_to_i64(snapshot_version),
@@ -393,10 +438,31 @@ impl ChatsRepo {
             .await
     }
 
+    /// Legacy, disk-backed temporary rows only. New sessions never enter these tables.
+    /// Only the daemon owning the data directory calls this at startup.
+    pub async fn purge_temporary_chats(&self) -> StorageResult<()> {
+        self.db.write_tx(move |tx| {
+            tx.execute_batch(
+                "DELETE FROM event_log WHERE chat_id IN (SELECT id FROM chats WHERE temporary = 1);
+                 DELETE FROM approvals WHERE chat_id IN (SELECT id FROM chats WHERE temporary = 1);
+                 UPDATE chat_nodes SET parent_id = NULL WHERE chat_id IN (SELECT id FROM chats WHERE temporary = 1);
+                 DELETE FROM chats WHERE temporary = 1;"
+            )?;
+            Ok(())
+        }).await
+    }
+
     pub async fn delete_chat(&self, id: &str) -> StorageResult<bool> {
+        if self.is_temporary_id(id) {
+            return Ok(self.delete_temporary(id).await);
+        }
         let id = id.to_string();
         self.db
             .write_tx(move |tx| {
+                if tx.prepare("SELECT 1 FROM chats WHERE id = ?1 AND temporary = 1")?.exists([&id])? {
+                    tx.execute("DELETE FROM event_log WHERE chat_id = ?1", [&id])?;
+                    tx.execute("DELETE FROM approvals WHERE chat_id = ?1", [&id])?;
+                }
                 let mut stmt = tx.prepare("SELECT id FROM chat_nodes WHERE chat_id = ?1")?;
                 let node_ids: Vec<String> = stmt
                     .query_map(params![id], |row| row.get(0))?
@@ -425,7 +491,7 @@ impl ChatsRepo {
     // -----------------------------------------------------------------------
 
     pub async fn append_node(&self, input: AppendChatNode) -> StorageResult<ChatNode> {
-        self.append_node_inner(input, AppendMode::ResolveParent).await
+        self.append_node_inner(input, AppendMode::ResolveParent).await.map(|(node, _)| node)
     }
 
     /// Compare the caller's branch and leaf with the live head in the write
@@ -435,23 +501,43 @@ impl ChatsRepo {
         &self,
         input: AppendChatNode,
         effort: Option<ReasoningEffort>,
-        tier: Option<OrchestrationProfileKind>,
     ) -> StorageResult<ChatNode> {
-        self.append_node_inner(input, AppendMode::AtHead { effort, tier }).await
+        self.append_at_head_with_title(input, effort).await.map(|(node, _)| node)
+    }
+
+    /// Return the new title only when the same transaction actually assigned it.
+    /// Looking it up after commit could race a rename or another branch.
+    pub async fn append_at_head_with_title(
+        &self,
+        input: AppendChatNode,
+        effort: Option<ReasoningEffort>,
+    ) -> StorageResult<(ChatNode, Option<String>)> {
+        self.append_node_inner(input, AppendMode::AtHead { effort, reports: Vec::new() }).await
+    }
+
+    /// The report and its inbox acknowledgements must either both commit or
+    /// both roll back, including when the daemon exits mid-synthesis.
+    pub async fn append_work_report_at_head(
+        &self, input: AppendChatNode, reports: Vec<String>,
+    ) -> StorageResult<ChatNode> {
+        if reports.is_empty() || input.role != ChatRole::Assistant {
+            return Err(StorageError::InvalidArgument("Expected an assistant report and its source IDs".into()));
+        }
+        self.append_node_inner(input, AppendMode::AtHead { effort: None, reports }).await.map(|(node, _)| node)
     }
 
     async fn append_node_inner(
         &self,
         input: AppendChatNode,
         mode: AppendMode,
-    ) -> StorageResult<ChatNode> {
+    ) -> StorageResult<(ChatNode, Option<String>)> {
         let now = now_epoch_ms();
-        self.db
+        self.chat_db(&input.chat_id)
             .write_tx(move |tx| {
                 let chat = fetch_chat_tx(tx, &input.chat_id)?;
-                let (effort, tier) = match mode {
-                    AppendMode::ResolveParent => (None, None),
-                    AppendMode::AtHead { effort, tier } => {
+                let effort = match mode {
+                    AppendMode::ResolveParent => None,
+                    AppendMode::AtHead { effort, reports } => {
                         if input.branch_id.as_ref() != Some(&chat.active_branch_id)
                             || input.parent_id != chat.active_leaf_node_id
                         {
@@ -461,7 +547,10 @@ impl ChatsRepo {
                                 reason: "active branch or leaf changed before append".into(),
                             });
                         }
-                        (effort, tier)
+                        if !reports.is_empty() {
+                            super::works::notifications::acknowledge_at_head(tx, &chat, &reports, now)?;
+                        }
+                        effort
                     }
                 };
                 let parent_id = match input.parent_id {
@@ -496,6 +585,8 @@ impl ChatsRepo {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| new_id("node"));
                 let preview = make_preview_text(&input.content_text);
+                let title = (input.role == ChatRole::User && titles::eligible(&chat))
+                    .then(|| titles::initial(&input.content_text, &input.attachments, &input.annotations));
 
                 let attachments_json = serde_json::to_string(&input.attachments)?;
                 let annotations_json = serde_json::to_string(&input.annotations)?;
@@ -548,15 +639,16 @@ impl ChatsRepo {
                          updated_at_ms = ?4,
                          last_message_at_ms = ?4,
                          reasoning_effort = COALESCE(?5, reasoning_effort),
-                         execution_tier = COALESCE(?6, execution_tier)
+                         title = COALESCE(?6, title)
                      WHERE id = ?1",
                     params![
                         input.chat_id, branch_id, node_id, u64_to_i64(now),
-                        effort.map(|value| value.as_str()), tier.map(execution_tier_to_str),
+                        effort.map(|value| value.as_str()),
+                        title,
                     ],
                 )?;
 
-                if matches!(input.role, ChatRole::User | ChatRole::Assistant) {
+                if !chat.temporary && matches!(input.role, ChatRole::User | ChatRole::Assistant) {
                     upsert_fts_document(
                         tx,
                         RecallEntityKind::ChatNode.as_str(),
@@ -568,7 +660,7 @@ impl ChatsRepo {
                     )?;
                 }
 
-                Ok(ChatNode {
+                Ok((ChatNode {
                     id: node_id,
                     chat_id: input.chat_id,
                     parent_id,
@@ -590,29 +682,39 @@ impl ChatsRepo {
                     usage: input.usage,
                     metadata: input.metadata,
                     created_at_ms: now,
-                })
+                }, title))
             })
             .await
     }
 
+    /// Unscoped lookups deliberately cannot enumerate temporary trees.
     pub async fn get_node(&self, node_id: &str) -> StorageResult<Option<ChatNode>> {
+        self.read_node(None, node_id).await
+    }
+
+    pub async fn get_chat_node(&self, chat_id: &str, node_id: &str) -> StorageResult<Option<ChatNode>> {
+        self.read_node(Some(chat_id), node_id).await
+    }
+
+    async fn read_node(&self, chat_id: Option<&str>, node_id: &str) -> StorageResult<Option<ChatNode>> {
+        let db = chat_id.map_or(temporary::ChatDb::Persistent(&self.db), |id| self.chat_db(id));
+        let chat_id = chat_id.map(str::to_owned);
         let node_id = node_id.to_string();
-        self.db
-            .read_interactive(move |conn| {
-                conn.query_row(
-                    "SELECT id, chat_id, parent_id, branch_id, branch_role, visibility,
-                            revert_group_id, dream_state, depth, seq, role,
-                            content_text, preview_text, NULL,
-                            attachments_json, annotations_json, reactions_json,
-                            tool_calls_json, usage_json, metadata_json, created_at_ms
-                     FROM chat_nodes WHERE id = ?1",
-                    params![node_id],
-                    row_to_chat_node_sql,
-                )
-                .optional()?
-                .transpose()
-            })
-            .await
+        db.read_interactive(move |conn| {
+            conn.query_row(
+                "SELECT id, chat_id, parent_id, branch_id, branch_role, visibility,
+                        revert_group_id, dream_state, depth, seq, role,
+                        content_text, preview_text, NULL,
+                        attachments_json, annotations_json, reactions_json,
+                        tool_calls_json, usage_json, metadata_json, created_at_ms
+                 FROM chat_nodes WHERE id = ?1 AND (?2 IS NULL OR chat_id = ?2)",
+                params![node_id, chat_id],
+                row_to_chat_node_sql,
+            )
+            .optional()?
+            .transpose()
+        })
+        .await
     }
 
     /// Non-destructively edits a node (PRD §4.1):
@@ -631,7 +733,7 @@ impl ChatsRepo {
         let target_node_id = target_node_id.to_string();
         let now = now_epoch_ms();
 
-        self.db
+        self.chat_db(&chat_id)
             .write_tx(move |tx| {
                 let target = fetch_visible_node_tx(tx, &chat_id, &target_node_id)?;
                 let subtree_ids = collect_descendant_ids_tx(tx, &chat_id, &target_node_id, false)?;
@@ -698,7 +800,7 @@ impl ChatsRepo {
                     params![chat_id, new_branch_id, new_node_id, u64_to_i64(now)],
                 )?;
 
-                if matches!(target.role, ChatRole::User | ChatRole::Assistant) {
+                if !is_temporary(tx, &chat_id)? && matches!(target.role, ChatRole::User | ChatRole::Assistant) {
                     upsert_fts_document(
                         tx,
                         RecallEntityKind::ChatNode.as_str(),
@@ -758,7 +860,7 @@ impl ChatsRepo {
         let parent_node_id = parent_node_id.to_string();
         let now = now_epoch_ms();
 
-        self.db
+        self.chat_db(&chat_id)
             .write_tx(move |tx| {
                 let parent = fetch_visible_node_tx(tx, &chat_id, &parent_node_id)?;
                 let new_branch_id = new_id("br");
@@ -809,7 +911,7 @@ impl ChatsRepo {
                     params![chat_id, new_branch_id, new_node_id, u64_to_i64(now)],
                 )?;
 
-                if matches!(role, ChatRole::User | ChatRole::Assistant) {
+                if !is_temporary(tx, &chat_id)? && matches!(role, ChatRole::User | ChatRole::Assistant) {
                     upsert_fts_document(
                         tx,
                         RecallEntityKind::ChatNode.as_str(),
@@ -865,7 +967,7 @@ impl ChatsRepo {
         let target_node_id = target_node_id.to_string();
         let now = now_epoch_ms();
 
-        self.db
+        self.chat_db(&chat_id)
             .write_tx(move |tx| {
                 let target = fetch_visible_node_tx(tx, &chat_id, &target_node_id)?;
                 let visible_subtree =
@@ -943,7 +1045,7 @@ impl ChatsRepo {
             seq: i64,
         }
 
-        self.db
+        self.chat_db(&chat_id)
             .write_tx(move |tx| {
                 let mut stmt = tx.prepare(
                     "SELECT id, branch_id, branch_role, role, preview_text, content_text, depth, seq
@@ -1002,8 +1104,9 @@ impl ChatsRepo {
                 )?;
 
                 let mut best_leaf: Option<(i64, i64, String, String)> = None;
+                let temporary = is_temporary(tx, &chat_id)?;
                 for item in &restored {
-                    if item.branch_role == "active"
+                    if !temporary && item.branch_role == "active"
                         && (item.role == "user" || item.role == "assistant")
                     {
                         upsert_fts_document(
@@ -1053,7 +1156,7 @@ impl ChatsRepo {
         let branch_id = branch_id.to_string();
         let now = now_epoch_ms();
 
-        self.db
+        self.chat_db(&chat_id)
             .write_tx(move |tx| {
                 let mut chat = fetch_chat_tx(tx, &chat_id)?;
                 let leaf: Option<String> = tx
@@ -1105,7 +1208,7 @@ impl ChatsRepo {
         }
         let now = now_epoch_ms();
 
-        self.db
+        self.chat_db(&chat_id)
             .write_tx(move |tx| {
                 let raw: String = tx
                     .query_row(
@@ -1152,7 +1255,7 @@ impl ChatsRepo {
         let emoji = emoji.to_string();
         let actor = actor.to_string();
 
-        self.db
+        self.chat_db(&chat_id)
             .write_tx(move |tx| {
                 let raw: String = tx
                     .query_row(
@@ -1191,7 +1294,7 @@ impl ChatsRepo {
     ) -> StorageResult<Vec<ChatOutlineItem>> {
         let chat_id = chat_id.to_string();
         let branch_id = branch_id.map(str::to_string);
-        self.db
+        self.chat_db(&chat_id)
             .read_interactive(move |conn| {
                 let Some(leaf_id) = resolve_lineage_leaf(conn, &chat_id, branch_id.as_deref())?
                 else {
@@ -1245,6 +1348,85 @@ impl ChatsRepo {
             .await
     }
 
+    /// Map the visible ancestry of an exact active head to prompt items, oldest first.
+    /// The mapper runs leaf first, once per node. Preview, reactions, usage and
+    /// metadata are omitted from the projection. Tool receipts stay available.
+    pub async fn map_active_prompt_lineage<T, F>(
+        &self,
+        chat_id: &str,
+        branch_id: &str,
+        expected_leaf: Option<&str>,
+        mut map: F,
+    ) -> StorageResult<Vec<T>>
+    where
+        T: Send + 'static,
+        F: FnMut(ChatNode) -> Option<T> + Send + 'static,
+    {
+        let chat_id = chat_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        let mut next = expected_leaf.map(str::to_owned);
+        self.chat_db(&chat_id)
+            .read_interactive(move |conn| {
+                // Keep the head check and every parent lookup in one WAL snapshot.
+                let tx = conn.unchecked_transaction()?;
+                let changed = || StorageError::Conflict {
+                    entity: "chat_branch",
+                    id: chat_id.clone(),
+                    reason: "chat lineage changed while preparing history".into(),
+                };
+                let current: bool = tx
+                    .query_row(
+                        "SELECT active_branch_id = ?2 AND active_leaf_node_id IS ?3
+                         FROM chats WHERE id = ?1",
+                        params![chat_id, branch_id, next],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| StorageError::NotFound {
+                        entity: "chat",
+                        id: chat_id.clone(),
+                    })?;
+                if !current {
+                    return Err(changed());
+                }
+
+                // One indexed lookup per edge, without page rescans or a second
+                // in-memory copy of all nodes. Parents may belong to older branches.
+                let mut node_query = tx.prepare_cached(
+                    "SELECT id, chat_id, parent_id, branch_id, branch_role, visibility,
+                            revert_group_id, dream_state, depth, seq, role,
+                            content_text, '', NULL, attachments_json, annotations_json, '[]',
+                            tool_calls_json, NULL, '{}', created_at_ms
+                     FROM chat_nodes WHERE id = ?1 AND chat_id = ?2",
+                )?;
+                let mut items = Vec::new();
+                // (chat_id, seq) is unique. Avoid retaining every variable-length
+                // node ID or relying on depth values for cycle detection.
+                let mut visited = HashSet::new();
+                while let Some(id) = next {
+                    let mut rows = node_query.query(params![id, chat_id])?;
+                    let row = rows.next()?.ok_or_else(changed)?;
+                    if row.get_ref(5)? == rusqlite::types::ValueRef::Text(b"reverted") {
+                        if visited.is_empty() {
+                            return Err(changed());
+                        }
+                        break;
+                    }
+                    if !visited.insert(row.get::<_, i64>(9)?) {
+                        return Err(changed());
+                    }
+                    let node = row_to_chat_node_sql(row)??;
+                    next = node.parent_id.clone();
+                    if let Some(item) = map(node) {
+                        items.push(item);
+                    }
+                }
+                items.reverse();
+                Ok(items)
+            })
+            .await
+    }
+
     /// Cursor-paginated virtualized window query over the active (or specified) branch lineage.
     ///
     /// - `before_depth`: fetch up to `limit` nodes strictly older than `before_depth` (scrolling up).
@@ -1267,7 +1449,7 @@ impl ChatsRepo {
         let branch_id = branch_id.map(str::to_string);
         let limit = limit.clamp(1, 200);
 
-        self.db
+        self.chat_db(&chat_id)
             .read_interactive(move |conn| {
                 let chat = fetch_chat_tx(conn, &chat_id)?;
                 let target_branch = branch_id.unwrap_or_else(|| chat.active_branch_id.clone());
@@ -1425,7 +1607,7 @@ impl ChatsRepo {
         include_reverted: bool,
     ) -> StorageResult<ChatTreeView> {
         let chat_id = chat_id.to_string();
-        self.db
+        self.chat_db(&chat_id)
             .read_interactive(move |conn| {
                 let chat = fetch_chat_tx(conn, &chat_id)?;
                 let sql = if include_reverted {
@@ -1539,18 +1721,25 @@ impl ChatsRepo {
             .await
     }
 
-    /// Counts pending active visible user turns for Dream idle trigger evaluation (PRD §4.3).
+    /// Count a turn once across both queues. A previously digested personal
+    /// turn can still be pending after attaching its chat to a project.
     pub async fn count_pending_dream_turns(&self) -> StorageResult<u64> {
         self.db
             .read_background(move |conn| {
                 let count: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM chat_nodes n
+                    "SELECT (SELECT COUNT(*) FROM chat_nodes n
                      INNER JOIN chats c ON c.id = n.chat_id
                      WHERE n.dream_state = 'pending'
                        AND n.branch_role = 'active'
                        AND n.visibility = 'visible'
                        AND n.role = 'user'
-                       AND c.do_not_remember = 0",
+                       AND c.do_not_remember = 0 AND c.temporary = 0)
+                     + (SELECT COUNT(*) FROM chat_project_dream_progress q
+                         INDEXED BY idx_chat_project_dream_pending
+                         CROSS JOIN chat_project_dream_sources s
+                         WHERE q.complete = 0 AND q.node_id = s.node_id
+                           AND q.project_id = s.project_id AND s.role = 'user'
+                           AND s.dream_state = 'digested')",
                     [],
                     |row| row.get(0),
                 )?;
@@ -1586,13 +1775,17 @@ impl ChatsRepo {
 // Internal SQLite Helpers
 // ---------------------------------------------------------------------------
 
+fn is_temporary(conn: &Connection, chat_id: &str) -> StorageResult<bool> {
+    Ok(conn.query_row("SELECT temporary FROM chats WHERE id = ?1", [chat_id], |row| row.get(0))?)
+}
+
 fn fetch_chat_tx(conn: &Connection, chat_id: &str) -> StorageResult<Chat> {
     conn.query_row(
         "SELECT id, project_id, title, title_locked, pinned, archived,
                 active_branch_id, active_leaf_node_id, memory_snapshot_version,
                 memory_snapshot_json, reasoning_effort, execution_tier,
                 created_at_ms, updated_at_ms, last_message_at_ms,
-                starred, do_not_remember, external_source, external_id, metadata_json
+                starred, do_not_remember, external_source, external_id, metadata_json, temporary, reference_memory
          FROM chats WHERE id = ?1",
         params![chat_id],
         row_to_chat,
@@ -1647,7 +1840,7 @@ fn next_chat_seq(conn: &Connection, chat_id: &str) -> StorageResult<u64> {
     Ok(max_seq.map(i64_to_u64).unwrap_or(0).saturating_add(1))
 }
 
-fn resolve_lineage_leaf(
+pub(super) fn resolve_lineage_leaf(
     conn: &Connection,
     chat_id: &str,
     branch_id: Option<&str>,
@@ -1801,6 +1994,8 @@ fn row_to_chat(row: &Row<'_>) -> rusqlite::Result<Chat> {
         archived: row.get::<_, i64>(5)? != 0,
         starred: row.get::<_, i64>(15)? != 0,
         do_not_remember: row.get::<_, i64>(16)? != 0,
+        temporary: row.get(20)?,
+        reference_memory: row.get(21)?,
         active_branch_id: row.get(6)?,
         active_leaf_node_id: row.get(7)?,
         memory_snapshot_version: i64_to_u64(row.get(8)?),
@@ -1956,11 +2151,10 @@ mod chat_window_tests {
             annotations: vec![], tool_calls: vec![], usage: None,
             metadata: serde_json::json!({}), dream_state: DreamState::Pending,
         };
-        let first = repo.append_at_head(input.clone(), Some(ReasoningEffort::Low),
-            Some(OrchestrationProfileKind::Boost)).await?;
+        let first = repo.append_at_head(input.clone(), Some(ReasoningEffort::Low)).await?;
         let committed = repo.get_chat(&chat_id).await?.unwrap();
         assert_eq!(committed.active_leaf_node_id.as_ref(), Some(&first.id));
-        assert_eq!(committed.execution_tier, OrchestrationProfileKind::Boost);
+        assert_eq!(committed.execution_tier, chat.execution_tier);
         assert_eq!(committed.reasoning_effort, Some(ReasoningEffort::Low));
         for wrong_branch in [false, true] {
             if wrong_branch {
@@ -1968,8 +2162,7 @@ mod chat_window_tests {
                 input.branch_id = Some("stale".into());
             }
             assert!(matches!(
-                repo.append_at_head(input.clone(), Some(ReasoningEffort::High),
-                    Some(OrchestrationProfileKind::Pro)).await,
+                repo.append_at_head(input.clone(), Some(ReasoningEffort::High)).await,
                 Err(StorageError::Conflict { entity: "chat_branch", .. })
             ));
             assert_eq!(repo.get_chat(&chat_id).await?.unwrap(), committed);
@@ -1977,7 +2170,7 @@ mod chat_window_tests {
         }
         input.branch_id = Some(first.branch_id);
         input.role = ChatRole::Assistant;
-        let reply = repo.append_at_head(input, None, None).await?;
+        let reply = repo.append_at_head(input, None).await?;
         assert_eq!(reply.parent_id.as_ref(), Some(&first.id));
         assert_eq!(repo.get_chat(&chat_id).await?.unwrap().execution_tier, committed.execution_tier);
         storage.shutdown().await

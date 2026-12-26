@@ -4,6 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use openo1_protocol::CapabilityKind;
 use openo1_protocol::CapabilityPolicy;
+use openo1_protocol::PermissionTier;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -45,6 +46,18 @@ use crate::spec::ApplyPatchMode;
 use crate::web::SearchProvider;
 use crate::web::SearchProviderConfig;
 use crate::web::build_search_provider;
+
+/// A workspace package can be active with only one of its two grants.
+/// Reuse the same fine-grained check at registration, dispatch and replay.
+pub fn workspace_tool_allowed(name: &str, policy: &CapabilityPolicy) -> bool {
+    match name {
+        "read_file" | "list_dir" | "grep_files" => policy.allow_workspace_read,
+        "apply_patch" => {
+            policy.allow_workspace_write && policy.permission_tier != PermissionTier::ReadOnly
+        }
+        _ => true,
+    }
+}
 
 /// Minimum execution tier required for a DSH capability package (PRD §2.3).
 #[derive(
@@ -278,7 +291,7 @@ impl CapabilityRegistry {
             .with_prompt_fragment(
                 "workspace.guidance",
                 10,
-                "Use `read_file`, `list_dir`, `grep_files`, and `apply_patch` for targeted, verifiable workspace inspection and edits.",
+                "Use available workspace tools within current permissions. Batch independent operations only. Calls in a batch run concurrently, so wait for the result before issuing a dependent read, edit or verification.",
             ),
         );
 
@@ -291,12 +304,7 @@ impl CapabilityRegistry {
                 ExecutionTier::WorkStandard,
             )
             .with_handler(ExecCommandHandler)
-            .with_handler(ShellCommandHandler)
-            .with_prompt_fragment(
-                "shell.guidance",
-                20,
-                "Prefer read-only inspection commands first; mutating shell commands operate inside the current workspace partition.",
-            ),
+            .with_handler(ShellCommandHandler),
         );
 
         // 3. web
@@ -487,7 +495,9 @@ impl CapabilityRegistry {
                 continue;
             }
             for handler in &pkg.handlers {
-                reg.register(Arc::clone(handler));
+                if workspace_tool_allowed(handler.name(), policy) {
+                    reg.register(Arc::clone(handler));
+                }
             }
         }
         reg

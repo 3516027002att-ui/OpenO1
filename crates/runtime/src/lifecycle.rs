@@ -18,7 +18,9 @@ pub(crate) struct TaskPermit {
 type ShutdownResult = Option<Result<(), String>>;
 
 pub(crate) struct RuntimeLifecycle {
-    admission: Mutex<Option<watch::Sender<()>>>,
+    // Schedulers share the root sender. Each actual task clones the sender,
+    // so an idle scheduler still drains on shutdown without counting as work.
+    admission: Mutex<Option<Arc<watch::Sender<()>>>>,
     draining: watch::Receiver<()>,
     stop: CancellationToken,
     result: OnceLock<watch::Receiver<ShutdownResult>>,
@@ -32,7 +34,7 @@ impl RuntimeLifecycle {
     pub(crate) fn new() -> Arc<Self> {
         let (tx, rx) = watch::channel(());
         Arc::new(Self {
-            admission: Mutex::new(Some(tx)),
+            admission: Mutex::new(Some(Arc::new(tx))),
             draining: rx,
             stop: CancellationToken::new(),
             result: OnceLock::new(),
@@ -46,8 +48,30 @@ impl RuntimeLifecycle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         admission
             .as_ref()
-            .map(|tx| TaskPermit { _held: tx.clone() })
+            .map(|tx| TaskPermit { _held: tx.as_ref().clone() })
             .ok_or_else(RuntimeError::shutting_down)
+    }
+
+    pub(crate) fn scheduler_guard(&self) -> Option<Arc<watch::Sender<()>>> {
+        self.admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Check and close under the same lock as `admit`. A busy result must
+    /// leave the gate open. No new permits can appear once it is closed.
+    pub(crate) fn close_if_idle(&self, approvals: &ApprovalBroker) -> RuntimeResult<()> {
+        let mut admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = admission.as_ref().ok_or_else(RuntimeError::shutting_down)?;
+        if tx.sender_count() != 1 || approvals.pending_count() != 0 {
+            return Err(RuntimeError::Busy("仍有任务或审批正在处理，请完成后再试。".into()));
+        }
+        admission.take();
+        Ok(())
     }
 
     pub(crate) fn child_token(&self) -> CancellationToken {
@@ -487,7 +511,8 @@ mod tests {
             .list_chat_work_notifications(&chat.id, None, 2)
             .await?;
         assert_eq!(inbox.len(), 1);
-        assert_eq!(inbox[0].status, WorkNotificationStatus::Delivered);
+        // Delivery is committed together with the synthesized assistant node.
+        assert_eq!(inbox[0].status, WorkNotificationStatus::Unread);
         timeout(LIMIT, runtime.shutdown())
             .await
             .expect("synthesis stalled shutdown")?;

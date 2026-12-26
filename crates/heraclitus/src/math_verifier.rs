@@ -456,6 +456,18 @@ impl MathDomainVerifier {
         claims: &[MathClaimSpec],
         artifacts: Option<&ArtifactStore>,
     ) -> Result<(Vec<ExecutionReceipt>, ModuleResult), std::io::Error> {
+        self.verify_claims_for_work(state, route_id, workspace_root, claims, artifacts, None).await
+    }
+
+    pub(crate) async fn verify_claims_for_work(
+        &self,
+        state: &SharedState,
+        route_id: &str,
+        workspace_root: &Path,
+        claims: &[MathClaimSpec],
+        artifacts: Option<&ArtifactStore>,
+        grant: Option<(&tokio_util::sync::CancellationToken, &tokio_util::sync::CancellationToken)>,
+    ) -> Result<(Vec<ExecutionReceipt>, ModuleResult), std::io::Error> {
         let before = WorkspaceCleanlinessSnapshot::capture(workspace_root)?;
         let mut receipts = Vec::new();
         let mut receipt_ids = Vec::new();
@@ -469,7 +481,25 @@ impl MathDomainVerifier {
         }
 
         for claim in claims {
-            let outcome = self.backend.check_claim(claim, &self.scratch_dir).await;
+            let check = self.backend.check_claim(claim, &self.scratch_dir);
+            let outcome = if let Some((cancel, revoked)) = grant {
+                // The subprocess backend uses kill_on_drop. Preserve receipts
+                // already collected before an interrupted claim.
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        issues.push("任务已取消，已停止核验。".into());
+                        break;
+                    }
+                    () = revoked.cancelled() => {
+                        issues.push("Work 权限已变更，已停止核验。".into());
+                        break;
+                    }
+                    completed = check => completed,
+                }
+            } else {
+                check.await
+            };
             let (success, tool_name, log_text) = match &outcome {
                 MathBackendOutcome::VerifiedProof {
                     level, tool, log, ..

@@ -60,6 +60,11 @@ fn should_skip_dir(name: &str) -> bool {
     matches!(name, ".git" | "target" | "node_modules")
 }
 
+fn is_directory_link(entry: &fs::DirEntry, kind: fs::FileType) -> bool {
+    kind.is_symlink() || (cfg!(windows) && kind.is_dir()
+        && !entry.metadata().is_ok_and(|meta| !crate::project_file::linked(&meta)))
+}
+
 // Keep common names in the candidate itself. A long name retains its own
 // allocation. Only traversable directories need the original filesystem
 // path, which must not be reconstructed from the possibly lossy label.
@@ -159,7 +164,7 @@ fn count_entries(root: &Path, depth: usize) -> std::io::Result<usize> {
         count = count.saturating_add(1);
         if depth > 1
             && kind.is_dir()
-            && !kind.is_symlink()
+            && !is_directory_link(&entry, kind)
             && !should_skip_dir(&entry.file_name().to_string_lossy())
         {
             count = count.saturating_add(count_entries(&entry.path(), depth - 1)?);
@@ -207,12 +212,12 @@ fn collect_entries(
         let kind = entry.file_type()?;
         if deferred > 0 && name.as_bytes() >= children[keep - 1].entry.name() {
             deferred = deferred.saturating_add(1);
-            if depth > 1 && kind.is_dir() && !kind.is_symlink() && !should_skip_dir(&name) {
+            if depth > 1 && kind.is_dir() && !is_directory_link(&entry, kind) && !should_skip_dir(&name) {
                 deferred = deferred.saturating_add(count_entries(&entry.path(), depth - 1)?);
             }
             continue;
         }
-        let entry = if kind.is_symlink() {
+        let entry = if is_directory_link(&entry, kind) {
             Entry::leaf(name, Leaf::Link)
         } else if kind.is_dir() && depth > 1 && !should_skip_dir(&name) {
             Entry::Descend(Box::new((name, entry.path())))
@@ -359,6 +364,9 @@ impl ToolHandler for ListDirHandler {
         let args = parse_args(&invocation.payload)?;
         let raw_dir = args.dir_path.clone().unwrap_or_else(|| ".".to_string());
         let path = invocation.context.resolve_path(&raw_dir);
+        if !invocation.context.is_read_allowed(&path) {
+            return Err(ToolError::RespondToModel("目录已不在授权范围。".into()));
+        }
         let depth = args.depth.unwrap_or(DEFAULT_DEPTH).clamp(1, MAX_DEPTH);
         let offset = args.offset.unwrap_or(DEFAULT_OFFSET).max(1);
         let limit = args.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);

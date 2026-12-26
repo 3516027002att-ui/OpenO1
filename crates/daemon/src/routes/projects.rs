@@ -19,6 +19,7 @@ use crate::state::DaemonState;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListProjectsQuery {
+    pub project_kind: Option<openo1_storage::ProjectKind>,
     #[serde(default)]
     pub include_archived: bool,
 }
@@ -28,7 +29,10 @@ pub async fn list_projects(
     State(state): State<DaemonState>,
     ApiQuery(query): ApiQuery<ListProjectsQuery>,
 ) -> ApiResult<Json<Value>> {
-    let projects = state.runtime.list_projects(query.include_archived).await?;
+    let mut projects = state.runtime.list_projects(query.include_archived).await?;
+    if let Some(kind) = query.project_kind {
+        projects.retain(|p| p.project_kind == kind);
+    }
     Ok(Json(json!({ "projects": projects })))
 }
 
@@ -202,4 +206,34 @@ pub fn resolve_expected_version(query_val: Option<u64>, body: &[u8]) -> ApiResul
         "invalid_argument",
         "DELETE requires `expected_version` query parameter or JSON body `{ \"expected_version\": <u64> }`",
     ))
+}
+
+async fn ensure_chat_project(state: &DaemonState, id: &str) -> ApiResult<()> {
+    if state.runtime.get_project(id).await?.project_kind != openo1_storage::ProjectKind::Chat {
+        return Err(ApiError::not_found("chat_project", id.to_owned()));
+    }
+    Ok(())
+}
+
+pub async fn list_chat_project_memories(
+    State(state): State<DaemonState>,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<Value>> {
+    ensure_chat_project(&state, &id).await?;
+    let memories = state.runtime.storage().memory().chat_project_memories(&id)
+        .await.map_err(openo1_runtime::RuntimeError::from)?;
+    Ok(Json(json!({ "memories": memories })))
+}
+
+pub async fn delete_chat_project_memory(
+    State(state): State<DaemonState>,
+    ApiPath((id, memory_id)): ApiPath<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    ensure_chat_project(&state, &id).await?;
+    let removed = state.runtime.storage().memory().delete_chat_project_memory(&id, &memory_id)
+        .await.map_err(openo1_runtime::RuntimeError::from)?;
+    if !removed {
+        return Err(ApiError::not_found("chat_project_memory", memory_id));
+    }
+    Ok(Json(json!({ "deleted": true, "id": memory_id })))
 }

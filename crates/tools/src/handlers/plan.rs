@@ -1,8 +1,11 @@
 use async_trait::async_trait;
 use openo1_protocol::EventMsg;
+use openo1_protocol::StepStatus;
 use openo1_protocol::UpdatePlanArgs;
+use openo1_protocol::WorkIntent;
 use serde_json::json;
 
+use crate::context::ToolContext;
 use crate::context::ToolError;
 use crate::context::ToolInvocation;
 use crate::locks::MutationDomain;
@@ -60,6 +63,20 @@ impl ToolHandler for PlanHandler {
         })
     }
 
+    fn spec_for_context(&self, context: &ToolContext) -> ToolSpec {
+        let mut spec = self.spec();
+        if context.work_intent == Some(WorkIntent::Goal)
+            && let ToolSpec::Function(tool) = &mut spec
+        {
+            let plan = &mut tool.parameters["properties"]["plan"];
+            plan["minItems"] = json!(1);
+            plan["items"]["properties"]["status"]["enum"] =
+                json!(["pending", "in_progress", "completed", "blocked"]);
+            tool.description.push_str("Use blocked only when no independent work remains and an external dependency prevents progress. Include the specific reason and required action in explanation. Do not also mark any step in_progress.");
+        }
+        spec
+    }
+
     fn is_mutating(&self, _invocation: &ToolInvocation) -> bool {
         false
     }
@@ -87,6 +104,21 @@ impl ToolHandler for PlanHandler {
         })?;
         args.validate()
             .map_err(|err| ToolError::RespondToModel(format!("invalid plan update: {err}")))?;
+        if invocation.context.work_intent == Some(WorkIntent::Goal) {
+            if args.plan.is_empty() {
+                return Err(ToolError::RespondToModel(
+                    "A goal plan cannot be empty.".into(),
+                ));
+            }
+        } else if args
+            .plan
+            .iter()
+            .any(|step| step.status == StepStatus::Blocked)
+        {
+            return Err(ToolError::RespondToModel(
+                "The blocked status requires /goal.".into(),
+            ));
+        }
 
         *invocation.context.plan_state.lock().await = Some(args.clone());
         invocation

@@ -25,17 +25,53 @@ pub struct CompactionView {
     pub compacted_token_estimate: usize,
 }
 
+impl CompactionView {
+    /// Rebuild the view after filtering transient items from a checkpoint.
+    /// The caller preserves the original exchange boundary in the filtered log.
+    pub fn from_prefix(prefix: &[ResponseItem]) -> Self {
+        Self::with_estimate(prefix, ContextManager::estimate_prompt_tokens(prefix))
+    }
+
+    fn with_estimate(prefix: &[ResponseItem], tokens: usize) -> Self {
+        let summary_lines: Vec<String> = if prefix.len() <= 8 {
+            prefix.iter().filter_map(summarize_item_brief).collect()
+        } else {
+            let mut lines: Vec<_> = prefix
+                .iter()
+                .take(4)
+                .filter_map(summarize_item_brief)
+                .collect();
+            lines.push("...".to_string());
+            lines.extend(
+                prefix[prefix.len() - 4..]
+                    .iter()
+                    .filter_map(summarize_item_brief),
+            );
+            lines
+        };
+        let split = prefix.len();
+        let summary = format!(
+            "[Context Compaction Summary]\n[Compacted {split} earlier history items (~{tokens} tokens, non-destructive view through index {split}). Highlights: {}]",
+            summary_lines.join(" | ")
+        );
+        // The user role keeps Zone 0 + Zone 1 byte-identical for prefix caching.
+        Self {
+            compacted_through_idx: split,
+            summary_item: ResponseItem::message(Role::User, summary),
+            compacted_token_estimate: tokens,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ContextManager {
     /// Complete, non-destructive history log. Compaction NEVER discards items from here.
     items: Vec<ResponseItem>,
     compaction: Option<CompactionView>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum PairKey {
-    Function(String),
-    Custom(String),
+    /// Raw suffix only, excluding the summary. Initialized lazily on the first
+    /// compaction check and maintained by append operations thereafter.
+    #[serde(skip)]
+    active_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,7 +86,11 @@ impl ContextManager {
     }
 
     pub fn from_parts(items: Vec<ResponseItem>, compaction: Option<CompactionView>) -> Self {
-        Self { items, compaction }
+        Self {
+            items,
+            compaction,
+            active_tokens: None,
+        }
     }
 
     /// Returns the complete un-compacted history log.
@@ -64,6 +104,7 @@ impl ContextManager {
 
     pub fn clear_compaction(&mut self) {
         self.compaction = None;
+        self.active_tokens = None;
     }
 
     /// Creates an independent forked context up to `through_idx` (exclusive),
@@ -72,10 +113,7 @@ impl ContextManager {
         let clamped = through_idx.min(self.items.len());
         let boundaries = compute_safe_exchange_boundaries(&self.items);
         let safe_end = boundaries.into_iter().rfind(|&b| b <= clamped).unwrap_or(0);
-        Self {
-            items: self.items[..safe_end].to_vec(),
-            compaction: None,
-        }
+        Self::from_parts(self.items[..safe_end].to_vec(), None)
     }
 
     /// Returns the prompt view, applying non-destructive [`CompactionView`] if active.
@@ -92,43 +130,92 @@ impl ContextManager {
         }
     }
 
+    /// Background synthesis receives only visible exchanges, even when the
+    /// same client also owns the interactive tool loop's private history.
+    pub fn for_prompt_without_reasoning(&self) -> Vec<ResponseItem> {
+        let start = self
+            .compaction
+            .as_ref()
+            .map_or(0, |v| v.compacted_through_idx);
+        let suffix = &self.items[start.min(self.items.len())..];
+        let mut items = Vec::with_capacity(self.compaction.is_some() as usize + suffix.len());
+        items.extend(
+            self.compaction
+                .iter()
+                .map(|v| &v.summary_item)
+                .chain(suffix)
+                .filter(|item| !matches!(item, ResponseItem::Reasoning { .. }))
+                .cloned(),
+        );
+        items
+    }
+
+    /// Move the active exchange into a checkpoint when a worker has drained.
+    /// Avoid allocating and cloning a second copy of large tool results.
+    pub fn into_prompt_without_reasoning(mut self) -> Vec<ResponseItem> {
+        if let Some(view) = self.compaction {
+            let split = view.compacted_through_idx.min(self.items.len());
+            self.items.splice(..split, [view.summary_item]);
+        }
+        self.items
+            .retain(|item| !matches!(item, ResponseItem::Reasoning { .. }));
+        self.items
+    }
+
+    pub fn estimate_prompt_tokens(items: &[ResponseItem]) -> usize {
+        items
+            .iter()
+            .map(estimate_item_tokens)
+            .fold(0, usize::saturating_add)
+    }
+
     pub fn record_item(&mut self, item: ResponseItem) {
+        if let Some(tokens) = &mut self.active_tokens {
+            *tokens = tokens.saturating_add(estimate_item_tokens(&item));
+        }
         self.items.push(item);
     }
 
     pub fn record_items(&mut self, items: impl IntoIterator<Item = ResponseItem>) {
+        let start = self.items.len();
         self.items.extend(items);
-    }
-
-    pub fn estimated_tokens(&self) -> usize {
-        match &self.compaction {
-            Some(view) => {
-                let start = view.compacted_through_idx.min(self.items.len());
-                estimate_item_tokens(&view.summary_item)
-                    + self.items[start..]
-                        .iter()
-                        .map(estimate_item_tokens)
-                        .sum::<usize>()
-            }
-            None => self.items.iter().map(estimate_item_tokens).sum(),
+        if let Some(tokens) = &mut self.active_tokens {
+            *tokens = tokens.saturating_add(Self::estimate_prompt_tokens(&self.items[start..]));
         }
     }
 
+    pub fn estimated_tokens(&self) -> usize {
+        let start = self
+            .compaction
+            .as_ref()
+            .map_or(0, |v| v.compacted_through_idx);
+        let active = self.active_tokens.unwrap_or_else(|| {
+            Self::estimate_prompt_tokens(&self.items[start.min(self.items.len())..])
+        });
+        active.saturating_add(self.summary_tokens())
+    }
+
+    fn summary_tokens(&self) -> usize {
+        self.compaction
+            .as_ref()
+            .map_or(0, |v| estimate_item_tokens(&v.summary_item))
+    }
+
     pub fn full_estimated_tokens(&self) -> usize {
-        self.items.iter().map(estimate_item_tokens).sum()
+        Self::estimate_prompt_tokens(&self.items)
     }
 
     /// Ensure every FunctionCall / CustomToolCall has a matching output item.
     /// Inserts synthetic "aborted" outputs right after unpaired calls in reverse order.
     pub fn ensure_call_outputs_paired(&mut self) {
-        let mut present_outputs: HashSet<PairKey> = HashSet::new();
+        let mut present_outputs = HashSet::new();
         for item in &self.items {
             match item {
                 ResponseItem::FunctionCallOutput { call_id, .. } => {
-                    present_outputs.insert(PairKey::Function(call_id.clone()));
+                    present_outputs.insert(PairKeyRef::Function(call_id));
                 }
                 ResponseItem::CustomToolCallOutput { call_id, .. } => {
-                    present_outputs.insert(PairKey::Custom(call_id.clone()));
+                    present_outputs.insert(PairKeyRef::Custom(call_id));
                 }
                 _ => {}
             }
@@ -138,7 +225,7 @@ impl ContextManager {
         for (idx, item) in self.items.iter().enumerate() {
             match item {
                 ResponseItem::FunctionCall { call_id, .. }
-                    if !present_outputs.contains(&PairKey::Function(call_id.clone())) =>
+                    if !present_outputs.contains(&PairKeyRef::Function(call_id)) =>
                 {
                     insertions.push((
                         idx,
@@ -149,7 +236,7 @@ impl ContextManager {
                     ));
                 }
                 ResponseItem::CustomToolCall { call_id, .. }
-                    if !present_outputs.contains(&PairKey::Custom(call_id.clone())) =>
+                    if !present_outputs.contains(&PairKeyRef::Custom(call_id)) =>
                 {
                     insertions.push((
                         idx,
@@ -163,13 +250,23 @@ impl ContextManager {
             }
         }
 
+        if insertions.is_empty() {
+            return;
+        }
+        drop(present_outputs);
+        self.active_tokens = None;
+        let split = self
+            .compaction
+            .as_ref()
+            .map_or(0, |v| v.compacted_through_idx.min(self.items.len()));
+        let added_to_prefix = insertions.partition_point(|(idx, _)| *idx < split);
         for (idx, output) in insertions.into_iter().rev() {
             self.items.insert(idx + 1, output);
-            if let Some(view) = &mut self.compaction
-                && idx < view.compacted_through_idx
-            {
-                view.compacted_through_idx += 1;
-            }
+        }
+        if added_to_prefix > 0 {
+            self.compaction = Some(CompactionView::from_prefix(
+                &self.items[..split + added_to_prefix],
+            ));
         }
     }
 
@@ -205,87 +302,54 @@ impl ContextManager {
         let high_water = ((max_tokens as u128).saturating_mul(high_bps) / 10_000) as usize;
         let low_water = ((max_tokens as u128).saturating_mul(low_bps) / 10_000) as usize;
 
-        // O(N) prefix-sum of per-item token estimates.
-        let n = self.items.len();
-        let mut prefix_tokens = Vec::with_capacity(n + 1);
-        prefix_tokens.push(0usize);
-        for item in &self.items {
-            let next = prefix_tokens
-                .last()
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(estimate_item_tokens(item));
-            prefix_tokens.push(next);
-        }
-        let total_raw_tokens = prefix_tokens[n];
-
-        let min_existing = self
+        // The previous split already ends a complete exchange. Do not scan
+        // the archived prefix or allocate a prefix-sum table on every turn.
+        let start = self
             .compaction
             .as_ref()
-            .map(|c| c.compacted_through_idx.min(n))
-            .unwrap_or(0);
-        let existing_summary_tokens = self
-            .compaction
-            .as_ref()
-            .map(|c| estimate_item_tokens(&c.summary_item))
-            .unwrap_or(0);
-        let current_tokens = existing_summary_tokens
-            .saturating_add(total_raw_tokens.saturating_sub(prefix_tokens[min_existing]));
-
-        if current_tokens <= high_water {
+            .map_or(0, |v| v.compacted_through_idx.min(self.items.len()));
+        let active = &self.items[start..];
+        if active.len() <= keep_last_items {
             return false;
         }
-
-        let max_split = n.saturating_sub(keep_last_items);
-        let boundaries = compute_safe_exchange_boundaries(&self.items);
+        let active_tokens = *self
+            .active_tokens
+            .get_or_insert_with(|| Self::estimate_prompt_tokens(active));
+        if active_tokens.saturating_add(self.summary_tokens()) <= high_water {
+            return false;
+        }
 
         // Estimate small summary overhead (~128 tokens) when targeting the low watermark.
         const SUMMARY_OVERHEAD_ESTIMATE: usize = 128;
         let suffix_budget = low_water.saturating_sub(SUMMARY_OVERHEAD_ESTIMATE);
-
-        let mut earliest_under_low_water: Option<usize> = None;
-        let mut rightmost_valid: Option<usize> = None;
-
-        for b in boundaries {
-            if b <= 1 || b <= min_existing || b > max_split {
+        let max_split = active.len() - keep_last_items;
+        let mut split = 0;
+        let mut consumed = 0usize;
+        for b in compute_safe_exchange_boundaries(active) {
+            if b > max_split {
+                break;
+            }
+            if b == 0 || start + b <= 1 {
                 continue;
             }
-            rightmost_valid = Some(b);
-            let remaining_tokens = total_raw_tokens.saturating_sub(prefix_tokens[b]);
-            if earliest_under_low_water.is_none() && remaining_tokens <= suffix_budget {
-                earliest_under_low_water = Some(b);
+            consumed = consumed.saturating_add(Self::estimate_prompt_tokens(&active[split..b]));
+            split = b;
+            if active_tokens.saturating_sub(consumed) <= suffix_budget {
+                break;
             }
         }
-
-        let Some(split_idx) = earliest_under_low_water.or(rightmost_valid) else {
+        if split == 0 {
             return false;
-        };
-
-        let prefix = &self.items[..split_idx];
-        let compacted_tokens = prefix_tokens[split_idx];
-        let summary_lines: Vec<String> = if prefix.len() <= 8 {
-            prefix.iter().map(summarize_item_brief).collect()
-        } else {
-            let mut lines: Vec<String> = prefix.iter().take(4).map(summarize_item_brief).collect();
-            lines.push("...".to_string());
-            lines.extend(prefix[prefix.len() - 4..].iter().map(summarize_item_brief));
-            lines
-        };
-        let summary = format!(
-            "[Context Compaction Summary]\n[Compacted {} earlier history items (~{} tokens, non-destructive view through index {}). Highlights: {}]",
-            prefix.len(),
-            compacted_tokens,
-            split_idx,
-            summary_lines.join(" | ")
-        );
-
-        // Emit Zone 2 compaction summary as Role::User so Zone 0 + Zone 1 leading system
-        // message remains byte-identical for Prefix Cache and never produces two system messages.
-        self.compaction = Some(CompactionView {
-            compacted_through_idx: split_idx,
-            summary_item: ResponseItem::message(Role::User, summary),
-            compacted_token_estimate: compacted_tokens,
-        });
+        }
+        let archived = self
+            .compaction
+            .as_ref()
+            .map_or(0, |v| v.compacted_token_estimate);
+        self.compaction = Some(CompactionView::with_estimate(
+            &self.items[..start + split],
+            archived.saturating_add(consumed),
+        ));
+        self.active_tokens = Some(active_tokens.saturating_sub(consumed));
         true
     }
 }
@@ -425,23 +489,36 @@ fn estimate_item_tokens(item: &ResponseItem) -> usize {
     }
 }
 
-fn summarize_item_brief(item: &ResponseItem) -> String {
-    match item {
-        ResponseItem::Message { role, .. } => {
-            let text = item.message_text().unwrap_or_default();
-            let snippet: String = text.chars().take(48).collect();
-            format!("{role:?}: {snippet}")
+fn summarize_item_brief(item: &ResponseItem) -> Option<String> {
+    Some(match item {
+        ResponseItem::Message { role, content } => {
+            // A checkpoint may rebuild this view on every step. Read no more
+            // than the snippet, including separators between text parts.
+            let mut line = format!("{role:?}: ");
+            let mut remaining = 48;
+            for text in content.iter().filter_map(ContentItem::as_text) {
+                if remaining < 48 && !text.is_empty() {
+                    line.push('\n');
+                    remaining -= 1;
+                }
+                for ch in text.chars().take(remaining) {
+                    line.push(ch);
+                    remaining -= 1;
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+            line
         }
-        ResponseItem::Reasoning { content } => {
-            let snippet: String = content.chars().take(32).collect();
-            format!("reasoning: {snippet}")
-        }
+        // A summary is an ordinary user message and may cross model boundaries.
+        ResponseItem::Reasoning { .. } => return None,
         ResponseItem::FunctionCall { name, .. } | ResponseItem::CustomToolCall { name, .. } => {
             format!("call:{name}")
         }
         ResponseItem::FunctionCallOutput { call_id, .. }
         | ResponseItem::CustomToolCallOutput { call_id, .. } => format!("output:{call_id}"),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -475,6 +552,27 @@ mod tests {
             &ctx.items()[4],
             ResponseItem::CustomToolCallOutput { call_id, .. } if call_id == "c2"
         ));
+    }
+
+    #[test]
+    fn compaction_and_reports_never_expose_reasoning_text() {
+        let mut ctx = ContextManager::new();
+        ctx.record_items([
+            ResponseItem::message(Role::User, "first"),
+            ResponseItem::reasoning("private old"),
+            ResponseItem::message(Role::Assistant, "visible old"),
+            ResponseItem::message(Role::User, "second"),
+            ResponseItem::reasoning("private recent"),
+            ResponseItem::message(Role::Assistant, "visible recent"),
+        ]);
+        assert!(ctx.compact_if_needed(1, 2));
+        let interactive = ctx.for_prompt();
+        assert_eq!(interactive[1].reasoning_text(), Some("private recent"));
+        let report = ctx.for_prompt_without_reasoning();
+        assert_eq!(report.len(), 2);
+        assert!(report[0].message_text().unwrap().contains("visible old"));
+        assert!(!report[0].message_text().unwrap().contains("private"));
+        assert_eq!(report[1].message_text().as_deref(), Some("visible recent"));
     }
 
     #[test]

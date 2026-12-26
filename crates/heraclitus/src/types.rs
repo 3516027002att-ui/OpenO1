@@ -552,7 +552,7 @@ fn is_read_only_capability_tool(tool_name: &str, policy: &CapabilityPolicy) -> b
     }
 }
 
-fn is_tool_permitted_by_policy(tool_name: &str, policy: &CapabilityPolicy) -> bool {
+pub(crate) fn is_tool_permitted_by_policy(tool_name: &str, policy: &CapabilityPolicy) -> bool {
     match tool_name {
         "read_file" | "list_dir" | "grep_files" | "update_plan" => policy.allow_workspace_read,
         "apply_patch" => policy.allow_workspace_write,

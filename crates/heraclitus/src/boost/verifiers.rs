@@ -14,6 +14,7 @@ use openo1_tools::CapabilityBundleConfig;
 use openo1_tools::CapabilityRegistry;
 use openo1_tools::ExecutionTier as CapabilityExecutionTier;
 use openo1_tools::RawOutputRecorder;
+use openo1_tools::SessionApprovals;
 use openo1_tools::ToolCall;
 use openo1_tools::ToolContext;
 use openo1_tools::ToolPayload;
@@ -38,6 +39,10 @@ use crate::types::WorkerArchetype;
 use crate::types::WorkerReport;
 use crate::types::now_epoch_ms;
 
+mod evidence;
+pub(crate) use evidence::boost_evidence_brief;
+pub(super) use evidence::enforce_boost_evidence;
+
 /// Borrow current report inputs. Never copy the complete Work ledger or
 /// infer which retry emitted a receipt by looking at its worker ID alone.
 #[derive(Default)]
@@ -55,7 +60,11 @@ impl<'a> CitationInputs<'a> {
     ) -> Self {
         let mut inputs = Self::default();
         if reports.is_empty() {
-            issues.push("no current investigation report".into());
+            issues.push(if state.is_boost() {
+                "本轮缺少专员报告。".into()
+            } else {
+                "no current investigation report".into()
+            });
         }
         for report in reports {
             let Some(sources) = state
@@ -83,7 +92,27 @@ impl<'a> CitationInputs<'a> {
                     ));
                 }
             }
+            let cited = state.is_boost().then(|| {
+                report
+                    .evidence_ids
+                    .iter()
+                    .chain(
+                        report
+                            .claims
+                            .iter()
+                            .flat_map(|claim| &claim.supporting_evidence_ids),
+                    )
+                    .collect::<HashSet<_>>()
+            });
             for id in &sources.evidence_ids {
+                if let Some(cited) = &cited
+                    && (id.trim().is_empty()
+                        || !cited.contains(id)
+                        || inputs.evidence.contains_key(id.as_str()))
+                {
+                    issues.push("本轮专员须显式引用每份新增证据，编号不能为空或重复。".into());
+                    continue;
+                }
                 if let Some(item) = state.evidence.get(id)
                     && item.evidence_id == *id
                 {
@@ -117,6 +146,19 @@ impl<'a> CitationInputs<'a> {
         }
         inputs
     }
+}
+
+/// A successful deterministic check attests only to its own result. Additional
+/// acceptance criteria in an ordinary Boost task need independent review.
+fn deterministic_criteria(state: &SharedState, passed: bool) -> (Vec<String>, Vec<String>) {
+    let mut criteria = state.goal.explicit_criteria_ids();
+    if !passed {
+        return (Vec::new(), criteria);
+    }
+    if state.is_boost() {
+        criteria.retain(|id| id == "explicit_primary_goal");
+    }
+    (criteria, Vec::new())
 }
 
 pub struct InvestigationCitationVerifier {
@@ -159,11 +201,31 @@ impl InvestigationCitationVerifier {
         workspace_root: &Path,
         artifacts: Option<&ArtifactStore>,
     ) -> Result<ModuleResult, std::io::Error> {
+        self.verify_with_brief(state, route_id, workspace_root, artifacts)
+            .map(|(result, _)| result)
+    }
+
+    /// Reuse the source checks for the coverage reviewer and the progress
+    /// counter. No raw output is copied into the verdict or persisted here.
+    pub(crate) fn verify_with_brief(
+        &self,
+        state: &SharedState,
+        route_id: &str,
+        workspace_root: &Path,
+        artifacts: Option<&ArtifactStore>,
+    ) -> std::io::Result<(ModuleResult, (String, Vec<String>))> {
         let before = WorkspaceCleanlinessSnapshot::capture(workspace_root)?;
         let mut issues = Vec::new();
-        let inputs = super::engine::citation_reports(state, route_id)
+        let reports = super::engine::citation_reports(state, route_id);
+        let mut inputs = reports
             .as_deref()
             .map(|reports| CitationInputs::for_reports(state, route_id, reports, &mut issues));
+        let boost = state.is_boost();
+        if boost && inputs.is_none() {
+            issues.push("缺少本轮专员报告，无法核对调查来源。".into());
+            inputs = Some(CitationInputs::default());
+        }
+        let allowed_root = boost.then(|| resolve_target_path(workspace_root, Path::new(".")));
         let receipt = |id: &str| match &inputs {
             Some(inputs) => inputs.receipts.get(id).copied(),
             None => state.runtime_receipts.get(id),
@@ -173,7 +235,14 @@ impl InvestigationCitationVerifier {
             None => Box::new(state.evidence.values()),
         };
         let mut verified_evidence_ids = Vec::new();
-        let mut checked_receipt_ids = Vec::new();
+        let mut brief = evidence::EvidenceBrief::default();
+        let mut checked_receipt_ids = if boost
+            && let (Some(report), Some(inputs)) = (state.specialist_report(), inputs.as_ref())
+        {
+            brief.collect(report, inputs, artifacts, Some(workspace_root), &mut issues)
+        } else {
+            Vec::new()
+        };
         let mut seen_receipts = HashSet::new();
         let mut file_citation_count = 0usize;
         let mut web_citation_count = 0usize;
@@ -188,7 +257,7 @@ impl InvestigationCitationVerifier {
                     ));
                     continue;
                 }
-                if seen_receipts.insert(rid.as_str()) {
+                if !boost && seen_receipts.insert(rid.as_str()) {
                     checked_receipt_ids.push(rid.clone());
                 }
             }
@@ -202,6 +271,13 @@ impl InvestigationCitationVerifier {
                 } => {
                     file_citation_count += 1;
                     let resolved = resolve_target_path(workspace_root, path);
+                    if allowed_root
+                        .as_ref()
+                        .is_some_and(|root| !resolved.starts_with(root))
+                    {
+                        issues.push(format!("文件引用 {} 超出当前工作区。", path.display()));
+                        continue;
+                    }
                     if !resolved.is_file() {
                         issues.push(format!("cited file does not exist: {}", path.display()));
                         continue;
@@ -211,6 +287,35 @@ impl InvestigationCitationVerifier {
                             "invalid line range {start_line}..={end_line} in {}",
                             path.display()
                         ));
+                        continue;
+                    }
+                    if boost {
+                        if ev
+                            .receipt_id
+                            .as_deref()
+                            .is_some_and(|id| !brief.checked(id))
+                        {
+                            continue;
+                        }
+                        match evidence::verify_excerpt(
+                            &resolved,
+                            *start_line,
+                            *end_line,
+                            excerpt_sha256,
+                        ) {
+                            Ok(digest) => {
+                                verified_evidence_ids.push(eid.clone());
+                                let location = allowed_root
+                                    .as_ref()
+                                    .and_then(|root| resolved.strip_prefix(root).ok())
+                                    .unwrap_or(path);
+                                brief.file(location, *start_line, *end_line, digest);
+                            }
+                            Err(reason) => issues.push(format!(
+                                "文件引用 {}:L{start_line}-L{end_line} 无法复核，{reason}",
+                                path.display()
+                            )),
+                        }
                         continue;
                     }
                     let text = match fs::read_to_string(&resolved) {
@@ -281,6 +386,12 @@ impl InvestigationCitationVerifier {
                         ));
                         continue;
                     }
+                    if boost {
+                        if brief.checked(rid) {
+                            verified_evidence_ids.push(eid.clone());
+                        }
+                        continue;
+                    }
                     let effective_artifact_id = artifact_id
                         .as_deref()
                         .or(rec.raw_output_artifact_id.as_deref());
@@ -332,6 +443,14 @@ impl InvestigationCitationVerifier {
                         ));
                         continue;
                     }
+                    if boost {
+                        if ev.receipt_id.as_deref().is_some_and(|id| brief.checked(id)) {
+                            verified_evidence_ids.push(eid.clone());
+                        } else {
+                            issues.push(format!("界面引用 {eid} 缺少可复核的本轮回执。"));
+                        }
+                        continue;
+                    }
                     if let Some(ref rid) = ev.receipt_id {
                         let Some(rec) = receipt(rid) else {
                             issues.push(format!(
@@ -372,8 +491,13 @@ impl InvestigationCitationVerifier {
 
         let total_citations = file_citation_count + web_citation_count + visual_observation_count;
 
-        // Also accept authentic runtime inspection receipts when no explicit citation items were attached
-        if total_citations == 0 {
+        // An incidental read (or a successful directory listing) does not
+        // substantiate this report. Only inspect the specialist's cited sources.
+        if boost {
+            if verified_evidence_ids.is_empty() && checked_receipt_ids.is_empty() {
+                issues.push("缺少本轮实质来源。请在报告的 receipt_ids 中引用已读取的文件、网页正文或界面快照，或提供可核对的文件行引用。列目录、搜索结果和历史回执不能单独作为依据。".into());
+            }
+        } else if total_citations == 0 {
             let receipts: Box<dyn Iterator<Item = &ExecutionReceipt> + '_> = match &inputs {
                 Some(inputs) => Box::new(inputs.receipts.values().copied()),
                 None => Box::new(state.runtime_receipts.values()),
@@ -414,14 +538,16 @@ impl InvestigationCitationVerifier {
         }
 
         let passed = issues.is_empty();
-        let explicit_criteria = state.goal.explicit_criteria_ids();
-        let (checked_criteria, missing_criteria) = if passed {
-            (explicit_criteria, Vec::new())
-        } else {
-            (Vec::new(), explicit_criteria)
-        };
+        let (checked_criteria, missing_criteria) = deterministic_criteria(state, passed);
         let score_bps = if passed { 10_000 } else { 0 };
-        let summary = if passed {
+        let summary = if boost && passed {
+            format!(
+                "已核对 {file_citation_count} 处文件引用、{web_citation_count} 处网页引用、{visual_observation_count} 处界面引用和 {} 条本轮工具回执。",
+                checked_receipt_ids.len()
+            )
+        } else if boost {
+            issues.join(" ")
+        } else if passed {
             format!(
                 "Verified {file_citation_count} file citation(s), {web_citation_count} web citation(s), {visual_observation_count} visual observation(s), and {} inspection receipt(s) cleanly",
                 checked_receipt_ids.len()
@@ -453,7 +579,14 @@ impl InvestigationCitationVerifier {
                     stale_reason: None,
                 },
             });
-        Ok(result)
+        Ok((
+            result,
+            if clean {
+                brief.finish()
+            } else {
+                Default::default()
+            },
+        ))
     }
 }
 
@@ -487,6 +620,8 @@ fn artifact_matches_sha256(bytes: &[u8], expected_sha256: &str) -> bool {
     false
 }
 
+const CODE_VERIFIER_ID: &str = "verifier_code_tests";
+
 pub struct CodeTestVerifier {
     pub verifier_id: String,
     pub commands: Vec<String>,
@@ -497,7 +632,7 @@ pub struct CodeTestVerifier {
 impl CodeTestVerifier {
     pub fn new(commands: Vec<String>, scratch_dir: PathBuf) -> Self {
         Self {
-            verifier_id: "verifier_code_tests".to_string(),
+            verifier_id: CODE_VERIFIER_ID.to_string(),
             commands,
             scratch_dir,
             extra_allowed_prefixes: Vec::new(),
@@ -525,6 +660,20 @@ impl CodeTestVerifier {
         raw_recorder: Option<Arc<dyn RawOutputRecorder>>,
         cancel: CancellationToken,
     ) -> Result<(Vec<ExecutionReceipt>, ModuleResult), std::io::Error> {
+        self.verify_for_work(state, route_id, workspace_root, lock_manager, raw_recorder, cancel, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn verify_for_work(
+        &self,
+        state: &SharedState,
+        route_id: &str,
+        workspace_root: &Path,
+        lock_manager: Arc<WorkspaceLockManager>,
+        raw_recorder: Option<Arc<dyn RawOutputRecorder>>,
+        cancel: CancellationToken,
+        grant: Option<(Arc<SessionApprovals>, u64, bool)>,
+    ) -> Result<(Vec<ExecutionReceipt>, ModuleResult), std::io::Error> {
         let policy = Arc::new(
             VerificationShellPolicy::new(self.scratch_dir.clone())
                 .with_extra_prefixes(self.extra_allowed_prefixes.clone()),
@@ -551,7 +700,16 @@ impl CodeTestVerifier {
         ctx.verification_shell_policy = Some(policy);
         ctx.raw_output_recorder = raw_recorder;
         ctx.cancel_token = cancel;
-        let ctx = Arc::new(ctx);
+        if let Some((approvals, _, work_project)) = &grant {
+            ctx.approvals = Arc::clone(approvals);
+            ctx.work_project = *work_project;
+        }
+        // Pin the complete verification batch. Neither a delayed lock nor a
+        // subsequent promotion can renew a command approved in an old step.
+        let ctx = Arc::new(ctx).permission_snapshot();
+        if grant.is_some_and(|(_, epoch, _)| ctx.permission_epoch() != epoch) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Work 权限已变更，核验未启动。"));
+        }
 
         let before = WorkspaceCleanlinessSnapshot::capture(workspace_root)?;
         let mut receipts = Vec::new();
@@ -567,6 +725,10 @@ impl CodeTestVerifier {
         }
 
         for (idx, cmd) in self.commands.iter().enumerate() {
+            if ctx.cancel_token.is_cancelled() || ctx.approvals.permission_epoch() != ctx.permission_epoch() {
+                issues.push("任务已取消或授权已变更，剩余核验命令未执行。".into());
+                break;
+            }
             let call_id = format!("verify_cmd_{idx}");
             let res = router
                 .dispatch(
@@ -595,7 +757,18 @@ impl CodeTestVerifier {
                 issues.push(format!("verification command '{cmd}' dirtied workspace"));
             }
 
-            let fp_now = WorkspaceCleanlinessSnapshot::capture(workspace_root)?.fingerprint;
+            // The controlled shell has already taken a post-command snapshot.
+            // Re-scanning here would both waste I/O and risk binding a passing
+            // check to a different revision if a file changed in between.
+            let mut fp_now = res
+                .metadata
+                .get("workspace_fingerprint_after")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if fp_now.is_none() && !state.is_boost() {
+                // Preserve legacy diagnostics for denied commands outside Boost.
+                fp_now = Some(WorkspaceCleanlinessSnapshot::capture(workspace_root)?.fingerprint);
+            }
             let receipt_id = format!("rcpt_{}", Uuid::new_v4().simple());
             let receipt = ExecutionReceipt {
                 receipt_id: receipt_id.clone(),
@@ -607,7 +780,7 @@ impl CodeTestVerifier {
                 exit_code,
                 command: Some(cmd.clone()),
                 workdir: Some(workspace_root.display().to_string()),
-                workspace_fingerprint_after: Some(fp_now),
+                workspace_fingerprint_after: fp_now,
                 workspace_remained_clean: cmd_clean,
                 raw_output_artifact_id: res
                     .metadata
@@ -659,9 +832,16 @@ impl CodeTestVerifier {
                 "overall workspace cleanliness check detected file modifications".to_string(),
             );
         }
+        let missing_check = state.is_boost()
+            && !receipts
+                .iter()
+                .any(|r| evidence::successful_check(r, &after.fingerprint));
+        if missing_check {
+            issues.push(evidence::CHECK_REQUIRED.into());
+        }
 
         let passed = issues.is_empty() && all_clean && !self.commands.is_empty();
-        let score_bps = if self.commands.is_empty() {
+        let score_bps = if self.commands.is_empty() || missing_check {
             0
         } else {
             let raw = (passed_cmds.saturating_mul(10_000)) / self.commands.len();
@@ -672,14 +852,16 @@ impl CodeTestVerifier {
             }
         };
 
-        let explicit_criteria = state.goal.explicit_criteria_ids();
-        let (checked_criteria, missing_criteria) = if passed {
-            (explicit_criteria, Vec::new())
-        } else {
-            (Vec::new(), explicit_criteria)
-        };
+        let (checked_criteria, missing_criteria) = deterministic_criteria(state, passed);
 
-        let summary = if passed {
+        let summary = if state.is_boost() && passed {
+            format!(
+                "已执行 {} 条预设核验命令，全部成功且工作区未改变。",
+                self.commands.len()
+            )
+        } else if state.is_boost() {
+            issues.join(" ")
+        } else if passed {
             format!(
                 "All {} verification command(s) passed with clean workspace",
                 self.commands.len()
@@ -759,6 +941,16 @@ mod tests {
         );
 
         // Valid citation passes
+        assert!(
+            evidence::verify_excerpt(
+                &root.join("lib.rs"),
+                1,
+                2,
+                &sha256_hex(b"pub fn alpha() {}\npub fn beta() {}")
+            )
+            .is_ok()
+        );
+        assert!(evidence::verify_excerpt(&root.join("lib.rs"), 1, 3, "").is_err());
         let mut ev_ok = ModuleResult::worker(WorkerArchetype::Investigator, "inv_1");
         ev_ok.evidence.push(EvidenceItem {
             evidence_id: "ev1".into(),
@@ -842,6 +1034,11 @@ mod tests {
             .await
             .unwrap();
 
+        // A safe inspection is allowed in the verifier sandbox. Even when it
+        // succeeds it cannot stand in for a Boost build or test.
+        let fp = &state.active_route().unwrap().latest_workspace_fingerprint;
+        assert_eq!(receipts[0].workspace_fingerprint_after.as_ref(), Some(fp));
+        assert!(!evidence::successful_check(&receipts[0], fp));
         for r in receipts {
             state.record_runtime_receipt(r);
         }

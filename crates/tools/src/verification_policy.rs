@@ -452,6 +452,61 @@ impl VerificationShellPolicy {
         self
     }
 
+    /// Classify an *already executed*, policy-controlled command for acceptance.
+    /// The execution allowlist is deliberately broader: inspection, formatting,
+    /// linting, discovery and help are useful but do not establish a passing build.
+    /// This predicate never grants permission to run a command.
+    pub fn counts_as_build_or_test(raw: &str) -> bool {
+        let tokens = split_words(raw.trim());
+        let Some(program) = tokens.first() else {
+            return false;
+        };
+        let program = program.to_ascii_lowercase();
+        let program = program.strip_suffix(".exe").unwrap_or(&program);
+        let sub = tokens.get(1).map(String::as_str);
+        let recognized = match program {
+            "cargo" => matches!(sub, Some("check" | "test")),
+            "pytest" => true,
+            "python" | "python3" | "py" => {
+                sub == Some("-m")
+                    && matches!(
+                        tokens.get(2).map(String::as_str),
+                        Some("pytest" | "unittest")
+                    )
+            }
+            "npm" | "pnpm" | "yarn" | "go" => sub == Some("test"),
+            _ => false,
+        };
+        recognized
+            && !tokens[1..].iter().any(|arg| {
+                let flag = arg.split('=').next().unwrap_or(arg);
+                matches!(
+                    flag,
+                    "-h" | "--help"
+                        | "-V"
+                        | "--version"
+                        | "--list"
+                        | "-list"
+                        | "--dry-run"
+                        | "--dryrun"
+                        | "--no-exec"
+                        | "--collect-only"
+                        | "--collectonly"
+                        | "--fixtures"
+                        | "--fixtures-per-test"
+                        | "--markers"
+                        | "--setup-plan"
+                        | "--setup-only"
+                        | "--if-present"
+                        | "--ignore-scripts"
+                        | "--listTests"
+                        | "--showConfig"
+                        | "--passWithNoTests"
+                ) || (program == "go" && matches!(flag, "-n" | "-exec" | "-test.list"))
+                    || (program == "cargo" && flag == "--unit-graph")
+            })
+    }
+
     pub fn env_overrides(&self) -> Vec<(String, String)> {
         let cargo_target = self.scratch_dir.join("cargo-target");
         let tmp_dir = self.scratch_dir.join("tmp");
@@ -670,6 +725,33 @@ mod tests {
                 .is_ok()
         );
         assert!(policy.is_allowed_verification_command("git status").is_ok());
+
+        for command in [
+            "cargo check --workspace",
+            "cargo test",
+            "python -m pytest",
+            "go test ./...",
+            "npm test",
+        ] {
+            assert!(
+                VerificationShellPolicy::counts_as_build_or_test(command),
+                "{command}"
+            );
+        }
+        for command in [
+            "echo cargo test",
+            "cargo metadata",
+            "cargo test --help",
+            "cargo fmt --check",
+            "pytest --collect-only",
+            "go vet ./...",
+            "npm test --if-present",
+        ] {
+            assert!(
+                !VerificationShellPolicy::counts_as_build_or_test(command),
+                "{command}"
+            );
+        }
 
         // Forbidden commands
         assert!(policy.is_allowed_verification_command("cargo fmt").is_err());

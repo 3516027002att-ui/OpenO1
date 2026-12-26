@@ -1,16 +1,28 @@
+mod annotation;
 pub mod event;
 pub mod items;
 pub mod op;
 pub mod plan;
 pub mod policy;
+pub mod reasoning;
 pub mod truncation;
+mod work_intent;
 
+pub use annotation::{InlineAnnotation, annotated_text, work_quotes};
 pub use event::DaemonEventEnvelope;
 pub use event::Event;
 pub use event::EventMsg;
 pub use event::EventScope;
+pub use event::PanelContent;
 pub use event::PendingApprovalView;
 pub use event::TurnAbortReason;
+pub use event::WorkCommandEvent;
+pub use event::WorkCommandPage;
+pub use event::WorkCommandResult;
+pub use event::WorkHistoryEvent;
+pub use event::WorkHistoryKind;
+pub use event::WorkHistoryPage;
+pub use event::is_shell_command;
 pub use items::ContentItem;
 pub use items::ImageDetail;
 pub use items::ResponseItem;
@@ -35,7 +47,9 @@ pub use policy::ProviderDialect;
 pub use policy::ReasoningEffort;
 pub use policy::ReviewDecision;
 pub use policy::SandboxPolicy;
+pub use policy::WorkModelSelection;
 pub use policy::WorkerControlAction;
+pub use reasoning::ModelCapabilities;
 pub use truncation::TextTruncation;
 pub use truncation::TruncationPolicy;
 pub use truncation::approx_bytes_for_tokens;
@@ -46,6 +60,7 @@ pub use truncation::plan_token_truncation;
 pub use truncation::take_bytes_at_char_boundary;
 pub use truncation::truncate_middle_chars;
 pub use truncation::truncate_text;
+pub use work_intent::WorkIntent;
 
 #[cfg(test)]
 mod tests {

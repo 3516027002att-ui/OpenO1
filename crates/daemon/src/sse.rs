@@ -42,6 +42,9 @@ pub struct EventsQuery {
     /// Older clients strictly decode event variants and require contiguous sequence numbers.
     #[serde(default)]
     pub work_state_events: bool,
+    /// Progress is negotiated independently of the older Work state flag.
+    #[serde(default)]
+    pub work_progress_events: bool,
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -95,6 +98,8 @@ pub const fn event_msg_type_name(msg: &EventMsg) -> &'static str {
         EventMsg::AgentMessage { .. } => "agent_message",
         EventMsg::ToolCallBegin { .. } => "tool_call_begin",
         EventMsg::ToolCallEnd { .. } => "tool_call_end",
+        EventMsg::QuestionsChanged { .. } => "questions_changed",
+        EventMsg::PanelRequested { .. } => "panel_requested",
         EventMsg::ApprovalRequested { .. } => "approval_requested",
         EventMsg::ApprovalResolved { .. } => "approval_resolved",
         EventMsg::DesktopLeaseChanged { .. } => "desktop_lease_changed",
@@ -105,6 +110,8 @@ pub const fn event_msg_type_name(msg: &EventMsg) -> &'static str {
         EventMsg::WorkStateChanged { .. } => "work_state_changed",
         EventMsg::ChatNodeUpdated { .. } => "chat_node_updated",
         EventMsg::OrchestrationPhaseChanged { .. } => "orchestration_phase_changed",
+        EventMsg::BoostProgress { .. } => "boost_progress",
+        EventMsg::WorkSteering { .. } => "work_steering",
         EventMsg::WorkerLifecycle { .. } => "worker_lifecycle",
         EventMsg::GateEvaluated { .. } => "gate_evaluated",
         EventMsg::VerificationRecorded { .. } => "verification_recorded",
@@ -118,7 +125,11 @@ pub const fn event_msg_type_name(msg: &EventMsg) -> &'static str {
     }
 }
 
-fn encode_frame(env: &DaemonEventEnvelope, work_state_events: bool) -> std::io::Result<Bytes> {
+fn encode_frame(
+    env: &DaemonEventEnvelope,
+    work_state_events: bool,
+    work_progress_events: bool,
+) -> std::io::Result<Bytes> {
     // Project only on the wire. Replay and live streams share the same persisted event and cursor.
     let legacy;
     let env = match &env.event {
@@ -132,6 +143,21 @@ fn encode_frame(env: &DaemonEventEnvelope, work_state_events: bool) -> std::io::
                     from_phase: String::new(),
                     to_phase: status.clone(),
                     reason: "work_state_changed".into(),
+                },
+            };
+            &legacy
+        }
+        EventMsg::BoostProgress { .. } | EventMsg::WorkSteering { .. }
+            if !work_progress_events =>
+        {
+            // Older Work views ignore text deltas. An empty delta preserves
+            // the cursor without inventing a phase or triggering a REST read.
+            legacy = DaemonEventEnvelope {
+                seq: env.seq,
+                ts_ms: env.ts_ms,
+                scope: env.scope.clone(),
+                event: EventMsg::AgentMessageDelta {
+                    delta: String::new(),
                 },
             };
             &legacy
@@ -175,6 +201,7 @@ pub async fn events_sse_handler(
     };
     let cursor_epoch = parse_event_epoch(&headers)?;
     let work_state_events = query.work_state_events;
+    let work_progress_events = query.work_progress_events;
 
     let filter = EventFilter {
         project_id: query.project_id.filter(|s| !s.is_empty()),
@@ -249,7 +276,7 @@ pub async fn events_sse_handler(
     let stream = futures::stream::poll_fn(move |cx| {
         let frame = match events.poll_next_unpin(cx) {
             Poll::Ready(None) => return Poll::Ready(None),
-            Poll::Ready(Some(env)) => encode_frame(&env, work_state_events),
+            Poll::Ready(Some(env)) => encode_frame(&env, work_state_events, work_progress_events),
             Poll::Pending => {
                 std::task::ready!(idle.as_mut().poll(cx));
                 Ok(Bytes::from_static(b": keep-alive\n\n"))
@@ -337,7 +364,7 @@ mod tests {
             let expected = first_frame(sse.into_response()).await;
             for work_state_events in [false, true] {
                 assert_eq!(
-                    &encode_frame(&env, work_state_events).unwrap()[..],
+                    &encode_frame(&env, work_state_events, false).unwrap()[..],
                     expected.as_bytes()
                 );
             }

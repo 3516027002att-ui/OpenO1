@@ -3,6 +3,7 @@ pub mod mock;
 pub mod responses;
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::sync::Arc;
@@ -17,9 +18,12 @@ use openo1_protocol::ReasoningEffort;
 use openo1_protocol::ResponseItem;
 use openo1_protocol::Role;
 use openo1_protocol::TokenUsage;
+use openo1_protocol::reasoning::SamplingDefaults;
+use openo1_protocol::reasoning::SamplingParams;
 use openo1_tools::ApplyPatchMode;
 use openo1_tools::ToolSpec;
 use reqwest::Certificate;
+use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -59,6 +63,7 @@ pub struct ProviderConfig {
     pub wire_api: WireApi,
     pub dialect: ProviderDialect,
     pub supports_vision: bool,
+    pub supports_reasoning: bool,
     /// Whether the upstream endpoint natively accepts multimodal image arrays directly inside
     /// `role: "tool"` messages. Defaults to `false` (paired `role: "user"` observation frame).
     pub supports_tool_role_images: bool,
@@ -76,6 +81,7 @@ impl fmt::Debug for ProviderConfig {
             .field("wire_api", &self.wire_api)
             .field("dialect", &self.dialect)
             .field("supports_vision", &self.supports_vision)
+            .field("supports_reasoning", &self.supports_reasoning)
             .field("supports_tool_role_images", &self.supports_tool_role_images)
             .field("artifact_loader", &self.artifact_loader.is_some())
             .field("extra_headers_count", &self.extra_headers.len())
@@ -101,6 +107,7 @@ impl ProviderConfig {
             wire_api,
             dialect,
             supports_vision: false,
+            supports_reasoning: true,
             supports_tool_role_images: false,
             artifact_loader: None,
             extra_headers: BTreeMap::new(),
@@ -124,6 +131,75 @@ impl ProviderConfig {
         self
     }
 
+    fn capabilities(&self, model: &str) -> openo1_protocol::ModelCapabilities {
+        openo1_protocol::ModelCapabilities::for_model(
+            self.dialect,
+            &self.base_url,
+            model,
+            self.supports_reasoning,
+        )
+    }
+
+    fn post_model(
+        &self,
+        client: &reqwest::Client,
+        endpoint: String,
+        session_scope: Option<&str>,
+        body: &Value,
+    ) -> reqwest::RequestBuilder {
+        let mut builder = client.post(endpoint).bearer_auth(&self.api_key).json(body);
+        for (key, value) in &self.extra_headers {
+            builder = builder.header(key, value);
+        }
+        if is_opencode_go(&self.base_url) {
+            let custom = |name: &str| {
+                self.extra_headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(name))
+            };
+            if !custom("user-agent") {
+                builder = builder.header(
+                    reqwest::header::USER_AGENT,
+                    concat!("OpenO1/", env!("CARGO_PKG_VERSION")),
+                );
+            }
+            if !custom("x-opencode-session") {
+                // Only a digest of the opaque local scope leaves the process.
+                // Standalone requests (e.g. a connection check) get fresh IDs.
+                let id = match session_scope.filter(|scope| !scope.is_empty()) {
+                    Some(scope) => openo1_tools::sha256_hex(scope.as_bytes()),
+                    None => uuid::Uuid::new_v4().simple().to_string(),
+                };
+                builder = builder.header("x-opencode-session", format!("ses_{}", &id[..32]));
+            }
+        }
+        builder
+    }
+
+    fn apply_generation_params(&self, req: &ModelRequest, body: &mut serde_json::Value) {
+        let caps = self.capabilities(&req.model);
+        if let Some(effort) = caps.normalize(req.reasoning_effort) {
+            if self.dialect == ProviderDialect::OpenAiResponses {
+                body["reasoning"] = serde_json::json!({ "effort": effort.as_str() });
+            } else {
+                body["reasoning_effort"] = effort.as_str().into();
+            }
+        }
+        if let Some(limit) = req.max_output_tokens {
+            body[caps.output_field] = limit.into();
+        }
+        match caps.sampling_params(req.reasoning_effort, req.temperature, req.sampling_defaults) {
+            Some(SamplingParams::Temperature { value, top_k }) => {
+                body["temperature"] = value.into();
+                if let Some(k) = top_k {
+                    body["top_k"] = k.into();
+                }
+            }
+            Some(SamplingParams::TopP(p)) => body["top_p"] = p.into(),
+            None => {}
+        }
+    }
+
     pub fn with_tool_role_images(mut self, supports_tool_role_images: bool) -> Self {
         self.supports_tool_role_images = supports_tool_role_images;
         self
@@ -135,21 +211,17 @@ impl ProviderConfig {
     }
 }
 
-pub fn infer_provider_dialect(wire_api: WireApi, base_url: &str, model: &str) -> ProviderDialect {
+pub fn infer_provider_dialect(wire_api: WireApi, base_url: &str, _model: &str) -> ProviderDialect {
     if wire_api == WireApi::Responses {
         return ProviderDialect::OpenAiResponses;
     }
-    let url_lower = base_url.to_ascii_lowercase();
-    let model_lower = model.to_ascii_lowercase();
-    if url_lower.contains("deepseek") || model_lower.starts_with("deepseek") {
-        ProviderDialect::DeepSeek
-    } else {
-        ProviderDialect::OpenAiCompatible
-    }
+    ProviderDialect::OpenAiCompatible.for_endpoint(base_url)
 }
 
 #[derive(Debug, Clone)]
 pub struct ModelRequest {
+    /// Opaque local conversation scope, never added to the JSON payload.
+    pub session_scope: Option<Arc<str>>,
     pub model: String,
     pub instructions: String,
     pub input: Vec<ResponseItem>,
@@ -158,6 +230,7 @@ pub struct ModelRequest {
     pub max_output_tokens: Option<u32>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub temperature: Option<f32>,
+    pub sampling_defaults: Option<SamplingDefaults>,
 }
 
 impl ModelRequest {
@@ -168,6 +241,7 @@ impl ModelRequest {
         tools: Vec<ToolSpec>,
     ) -> Self {
         Self {
+            session_scope: None,
             model: model.into(),
             instructions: instructions.into(),
             input,
@@ -176,6 +250,7 @@ impl ModelRequest {
             max_output_tokens: None,
             reasoning_effort: None,
             temperature: None,
+            sampling_defaults: None,
         }
     }
 }
@@ -186,10 +261,76 @@ pub struct ModelResponse {
     pub usage: TokenUsage,
 }
 
+impl ModelResponse {
+    /// Reject the whole batch before any item reaches the tool router. A
+    /// truncated second call must invalidate even a well-formed first call.
+    pub(crate) fn validate_output(&self) -> Result<(), ModelError> {
+        let mut has_text = false;
+        let mut calls = HashSet::new();
+        for item in &self.items {
+            let (call_id, name) = match item {
+                ResponseItem::Message {
+                    role: Role::Assistant,
+                    content,
+                } => {
+                    has_text |= content
+                        .iter()
+                        .any(|part| part.as_text().is_some_and(|text| !text.trim().is_empty()));
+                    continue;
+                }
+                ResponseItem::FunctionCall {
+                    call_id,
+                    name,
+                    arguments,
+                } => {
+                    if !matches!(
+                        serde_json::from_str::<Value>(arguments),
+                        Ok(Value::Object(_))
+                    ) {
+                        return Err(ModelError::invalid_tool());
+                    }
+                    (call_id, name)
+                }
+                ResponseItem::CustomToolCall {
+                    call_id,
+                    name,
+                    input,
+                } => {
+                    if input.trim().is_empty() {
+                        return Err(ModelError::invalid_tool());
+                    }
+                    (call_id, name)
+                }
+                ResponseItem::Reasoning { .. } => continue,
+                _ => return Err(ModelError::Parse("模型返回了意外的消息类型".into())),
+            };
+            if call_id.trim().is_empty() || name.trim().is_empty() || !calls.insert(call_id) {
+                return Err(ModelError::invalid_tool());
+            }
+        }
+        if !has_text && calls.is_empty() {
+            return Err(ModelError::Parse(ModelError::EMPTY.into()));
+        }
+        Ok(())
+    }
+
+    fn emit_json_deltas(&self, on_delta: Option<&DeltaCallback>) {
+        for item in &self.items {
+            if let Some(cb) = on_delta
+                && let Some(text) = item.message_text()
+            {
+                cb(text);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ModelError {
+    #[error("{0}")]
+    Configuration(&'static str),
     #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     #[error("api error ({status}): {message}")]
     Api { status: u16, message: String },
     #[error("stream parse error: {0}")]
@@ -198,7 +339,139 @@ pub enum ModelError {
     Cancelled,
 }
 
+impl From<reqwest::Error> for ModelError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
+}
+
+impl ModelError {
+    const EMPTY: &str = "模型没有返回有效正文或工具调用";
+    const BAD_TOOL: &str = "模型返回的工具调用不完整、格式错误或标识重复，整批未执行";
+    const INCOMPLETE: &str = "模型响应未正常结束，已停止处理本次输出";
+    const TRUNCATED: &str = "模型输出达到服务端长度限制，响应已截断";
+    const FILTERED: &str = "模型输出被服务端过滤";
+
+    /// The event log and Work summaries are durable. Never copy arbitrary
+    /// provider text, URLs, or custom client errors into those surfaces.
+    pub fn user_message(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "模型请求已取消",
+            Self::Configuration(_) => "模型配置与当前请求不兼容，请检查模型及工具设置",
+            Self::Http(error) if error.is_timeout() => "模型请求超时，请稍后重试",
+            Self::Http(error) if error.is_connect() => "无法连接模型服务，请检查服务地址和网络",
+            Self::Http(_) => "与模型服务的通信中断，请稍后重试",
+            Self::Api { message, .. } if Self::context_full(message) => {
+                "输入超出模型上下文容量，请缩短输入或换用更长上下文的模型"
+            }
+            Self::Api {
+                status: 401 | 403, ..
+            } => "模型服务拒绝访问，请检查密钥及模型权限",
+            Self::Api {
+                status: 402 | 429, ..
+            } => "模型服务限流或额度不足，请稍后重试或检查额度",
+            Self::Api {
+                status: 400 | 404 | 413 | 422,
+                ..
+            } => "模型服务未接受请求，请检查接口、模型名称和请求参数",
+            Self::Api { .. } => "模型服务返回错误，请稍后重试",
+            Self::Parse(message) => match message.as_str() {
+                Self::EMPTY => Self::EMPTY,
+                Self::BAD_TOOL => Self::BAD_TOOL,
+                Self::INCOMPLETE => Self::INCOMPLETE,
+                Self::TRUNCATED => Self::TRUNCATED,
+                Self::FILTERED => Self::FILTERED,
+                _ => "模型响应格式异常，请检查接口格式或重试",
+            },
+        }
+    }
+
+    fn invalid_tool() -> Self {
+        Self::Parse(Self::BAD_TOOL.into())
+    }
+
+    fn incomplete() -> Self {
+        Self::Parse(Self::INCOMPLETE.into())
+    }
+
+    fn incomplete_response(response: &Value) -> Self {
+        match response
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+        {
+            Some("max_output_tokens") => Self::Parse(Self::TRUNCATED.into()),
+            Some("content_filter") => Self::Parse(Self::FILTERED.into()),
+            _ => Self::incomplete(),
+        }
+    }
+
+    /// Keep the error class used by the worker's context recovery policy.
+    /// Provider messages may echo the prompt, private reasoning or credentials.
+    fn context_full(detail: &str) -> bool {
+        let lower = detail.to_ascii_lowercase();
+        [
+            "context_length_exceeded",
+            "maximum context length",
+            "context window exceeded",
+            "input is too long",
+            "上下文长度超限",
+            "超过最大上下文长度",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    }
+
+    fn provider(status: Option<u16>, detail: &str) -> Self {
+        if Self::context_full(detail) {
+            return Self::Api {
+                status: status.unwrap_or(400),
+                message: "上下文长度超限".into(),
+            };
+        }
+        Self::Api {
+            status: status.unwrap_or(500),
+            message: "模型服务返回错误".into(),
+        }
+    }
+}
+
+fn check_provider_error(val: &Value) -> Result<(), ModelError> {
+    if let Some(error) = val.get("error").filter(|error| !error.is_null()) {
+        return Err(ModelError::provider(None, &error.to_string()));
+    }
+    if val.get("type").and_then(Value::as_str) == Some("error") {
+        return Err(ModelError::provider(None, &val.to_string()));
+    }
+    Ok(())
+}
+
+async fn check_http_response(
+    resp: reqwest::Response,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, ModelError> {
+    let status = resp.status();
+    if !status.is_success() {
+        let text = model_io(cancel, resp.text()).await?.unwrap_or_default();
+        return Err(ModelError::provider(Some(status.as_u16()), &text));
+    }
+    Ok(resp)
+}
+
 pub type DeltaCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+/// A compatible gateway may add a visibility constraint to an otherwise
+/// displayable field. Only apply this guard after selecting a known wire field.
+fn allows_display(value: &Value) -> bool {
+    !["hidden", "private", "internal", "encrypted", "redacted"]
+        .iter()
+        .any(|key| value.get(key).is_some_and(|v| !v.is_null() && v != false))
+        && !["public", "visible", "display"]
+            .iter()
+            .any(|key| value.get(key).is_some_and(|v| v == false))
+        && value.get("visibility").is_none_or(|v| {
+            v.is_null() || matches!(v.as_str(), Some("public" | "visible" | "user"))
+        })
+}
 
 /// Receiving headers does not guarantee that a provider will finish the body.
 /// Keep the same cancellation priority for JSON, error text and SSE chunks.
@@ -215,6 +488,11 @@ async fn model_io<T>(
 
 #[async_trait]
 pub trait ModelClient: Send + Sync {
+    /// Custom clients need not expose their transport or configuration.
+    fn model_capabilities(&self, _model: &str) -> Option<openo1_protocol::ModelCapabilities> {
+        None
+    }
+
     async fn generate(
         &self,
         req: ModelRequest,
@@ -260,7 +538,7 @@ impl SseByteLineDecoder {
         }
     }
 
-    pub(crate) fn next_line(&mut self) -> Option<String> {
+    fn next_line(&mut self) -> Option<Result<String, ModelError>> {
         let slice = &self.buf[self.read_pos..];
         let rel_nl = slice.iter().position(|&b| b == b'\n')?;
         let line_end = self.read_pos + rel_nl;
@@ -280,7 +558,7 @@ impl SseByteLineDecoder {
         Some(decoded)
     }
 
-    pub(crate) fn finish(&mut self) -> Option<String> {
+    fn finish(&mut self) -> Option<Result<String, ModelError>> {
         if self.read_pos >= self.buf.len() {
             self.buf.clear();
             self.read_pos = 0;
@@ -295,11 +573,83 @@ impl SseByteLineDecoder {
     }
 }
 
-fn decode_utf8_line(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_owned(),
-        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+fn decode_utf8_line(bytes: &[u8]) -> Result<String, ModelError> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| ModelError::Parse("模型响应含无效 UTF-8 数据".into()))
+}
+
+#[derive(PartialEq, Eq)]
+enum SseEnd {
+    Done,
+    Completed,
+    Eof,
+}
+
+/// The two wires share transport framing, but only Chat accepts [DONE] alone.
+/// Stop reading at an explicit terminal event even if the connection stays open.
+async fn read_model_stream(
+    mut response: reqwest::Response,
+    cancel: &CancellationToken,
+    mut on_json: impl FnMut(Value) -> Result<bool, ModelError>,
+) -> Result<SseEnd, ModelError> {
+    let mut decoder = SseByteLineDecoder::new();
+    let mut error_event = false;
+    let mut process_line = |line: String| -> Result<Option<SseEnd>, ModelError> {
+        if let Some(event) = line.strip_prefix("event:")
+            && matches!(
+                event.trim(),
+                "error"
+                    | "response.error"
+                    | "response.failed"
+                    | "response.incomplete"
+                    | "response.cancelled"
+                    | "response.canceled"
+            )
+        {
+            // The next data line may carry a safe classification such as
+            // context_length_exceeded. Never replay the provider's text.
+            error_event = true;
+            return Ok(None);
+        }
+        if error_event && line.is_empty() {
+            return Err(ModelError::incomplete());
+        }
+        let Some(data) = line
+            .strip_prefix("data:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        if error_event {
+            return Err(ModelError::provider(None, data));
+        }
+        if data == "[DONE]" {
+            return Ok(Some(SseEnd::Done));
+        }
+        let val: Value = serde_json::from_str(data)
+            .map_err(|_| ModelError::Parse("模型返回了无效的流式数据".into()))?;
+        check_provider_error(&val)?;
+        Ok(on_json(val)?.then_some(SseEnd::Completed))
+    };
+    while let Some(chunk) = model_io(cancel, response.chunk()).await?? {
+        decoder.push(&chunk);
+        while let Some(line) = decoder.next_line() {
+            if let Some(end) = process_line(line?)? {
+                return Ok(end);
+            }
+        }
     }
+    if let Some(line) = decoder.finish()
+        && let Some(end) = process_line(line?)?
+    {
+        return Ok(end);
+    }
+    if error_event {
+        return Err(ModelError::incomplete());
+    }
+    Ok(SseEnd::Eof)
 }
 
 /// Assigns a monotonic exchange-turn index to every item in `items` in O(N) time.
@@ -406,8 +756,28 @@ pub(crate) fn format_image_placeholder(
     }
 }
 
+fn is_opencode_go(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("opencode.ai")
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && matches!(
+                url.path().trim_end_matches('/'),
+                "/inference/go/openai/v1" | "/zen/go/v1"
+            )
+    })
+}
+
 pub fn build_http_client(base_url: &str, timeout: Duration) -> Result<reqwest::Client, ModelError> {
     let mut builder = reqwest::Client::builder().timeout(timeout);
+    // reqwest does not strip arbitrary custom headers on cross-origin redirects.
+    if is_opencode_go(base_url) {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
     if is_loopback_url(base_url) {
         builder = builder.no_proxy();
     }
@@ -480,6 +850,125 @@ pub fn create_client(config: ProviderConfig) -> Result<Arc<dyn ModelClient>, Mod
 #[cfg(test)]
 mod io_tests {
     use super::*;
+
+    #[test]
+    fn tools_survive_every_allowed_effort_on_both_wires() {
+        use ReasoningEffort::{High, Low, Max, Medium, Minimal, Off, XHigh};
+        let mut req = ModelRequest::new(
+            "deepseek-flash",
+            "",
+            vec![],
+            vec![ToolSpec::Function(openo1_tools::FunctionToolSpec {
+                name: "lookup".into(),
+                description: "lookup".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                strict: false,
+            })],
+        );
+        let mut cfg = ProviderConfig::new(
+            "https://example.org/v1",
+            "",
+            "alias",
+            WireApi::ChatCompletions,
+        );
+        let chat = ChatCompletionsClient::new(cfg.clone()).unwrap();
+        let responses =
+            ResponsesApiClient::new(cfg.clone().with_dialect(ProviderDialect::OpenAiResponses))
+                .unwrap();
+        for level in [
+            None,
+            Some(Off),
+            Some(Minimal),
+            Some(Low),
+            Some(Medium),
+            Some(High),
+            Some(XHigh),
+            Some(Max),
+        ] {
+            req.reasoning_effort = level;
+            let chat_body = chat.build_request_body(&req);
+            let responses_body = responses.build_request_body(&req);
+            assert_eq!(
+                chat_body["reasoning_effort"].as_str(),
+                level.map(ReasoningEffort::as_str)
+            );
+            assert_eq!(
+                responses_body["reasoning"]["effort"].as_str(),
+                level.map(ReasoningEffort::as_str)
+            );
+            assert!(responses_body.get("instructions").is_none());
+            assert!(chat_body["messages"].as_array().unwrap().is_empty());
+            assert_eq!(chat_body["tools"][0]["function"]["name"], "lookup");
+            assert_eq!(responses_body["tools"][0]["name"], "lookup");
+        }
+        cfg.supports_reasoning = false;
+        let limited = ChatCompletionsClient::new(cfg.clone()).unwrap();
+        assert_eq!(
+            limited.build_request_body(&req)["tools"][0]["function"]["name"],
+            "lookup"
+        );
+        req.model = "gpt-6.3-astra".into();
+        assert_eq!(
+            limited.build_request_body(&req)["tools"][0]["function"]["name"],
+            "lookup"
+        );
+    }
+
+    #[test]
+    fn reasoning_wire_fields_preserve_provider_values_and_temperature_rules() {
+        use ReasoningEffort::{High, Max, Medium, Off, XHigh};
+        let config = |wire| ProviderConfig::new("https://example.org/v1", "", "alias", wire);
+        let client = ChatCompletionsClient::new(config(WireApi::ChatCompletions)).unwrap();
+        let mut req = ModelRequest::new("gpt-5.4", "", vec![], vec![]);
+        req.temperature = Some(0.5);
+        req.max_output_tokens = Some(512);
+        let body = client.build_request_body(&req);
+        assert_eq!(body["max_completion_tokens"], 512);
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["temperature"], 0.5);
+        req.reasoning_effort = Some(XHigh);
+        let body = client.build_request_body(&req);
+        assert_eq!(body["reasoning_effort"], "xhigh");
+        assert!(body.get("temperature").is_none());
+
+        let responses = ResponsesApiClient::new(config(WireApi::Responses)).unwrap();
+        req.model = "gpt-6.3-astra".into();
+        req.reasoning_effort = Some(Max);
+        let body = responses.build_request_body(&req);
+        assert_eq!(body["max_output_tokens"], 512);
+        assert_eq!(body["reasoning"]["effort"], "max");
+        assert!(body.get("temperature").is_none() && body.get("tools").is_none());
+        req.model = "gpt-4.1".into();
+        assert_eq!(
+            responses.build_request_body(&req)["reasoning"]["effort"],
+            "max"
+        );
+
+        let mut cfg = config(WireApi::ChatCompletions).with_dialect(ProviderDialect::DeepSeek);
+        let deepseek = ChatCompletionsClient::new(cfg.clone()).unwrap();
+        req.model = "deepseek-flash".into();
+        for (effort, expected) in [
+            (Off, "none"),
+            (High, "high"),
+            (Medium, "medium"),
+            (XHigh, "xhigh"),
+            (Max, "max"),
+        ] {
+            req.reasoning_effort = Some(effort);
+            let body = deepseek.build_request_body(&req);
+            assert_eq!(body["max_tokens"], 512);
+            assert_eq!(body["reasoning_effort"], expected);
+            assert_eq!(body.get("temperature").is_some(), effort == Off);
+        }
+        cfg.supports_reasoning = false;
+        let limited = ChatCompletionsClient::new(cfg).unwrap();
+        assert!(
+            limited
+                .build_request_body(&req)
+                .get("reasoning_effort")
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn cancellation_in_flight_interrupts_body_reads() {

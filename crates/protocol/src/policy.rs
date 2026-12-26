@@ -62,20 +62,53 @@ pub enum OrchestrationProfileKind {
     Pro,
 }
 
+/// A Work-local override. Only stable identifiers cross the API and checkpoint
+/// boundaries. Credentials and endpoint details remain in provider settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkModelSelection {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
+    /// An explicit request to disable reasoning, distinct from an omitted field.
+    #[serde(rename = "none")]
+    Off,
+    Minimal,
     Low,
     Medium,
     High,
+    #[serde(rename = "xhigh")]
+    XHigh,
+    Max,
 }
 
 impl ReasoningEffort {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Off => "none",
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::Off),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            _ => None,
         }
     }
 }
@@ -107,6 +140,18 @@ pub enum PermissionTier {
     #[default]
     Restricted,
     FullAccess,
+}
+
+impl PermissionTier {
+    /// The common grant, independent of the enum discriminant or wire order.
+    pub const fn intersect(self, other: Self) -> Self {
+        use PermissionTier::*;
+        match (self, other) {
+            (ReadOnly, _) | (_, ReadOnly) => ReadOnly,
+            (Restricted, _) | (_, Restricted) => Restricted,
+            _ => FullAccess,
+        }
+    }
 }
 
 /// First-class capability domains mounted via DSH `CapabilityPackage`s.
@@ -188,6 +233,59 @@ impl Default for CapabilityPolicy {
 }
 
 impl CapabilityPolicy {
+    /// Preserve explicit per-capability denials and both network boundaries.
+    /// Used by project admission, checkpoint resume and live Work permissions.
+    pub fn intersect(&mut self, saved: Self) {
+        if *self == saved {
+            return;
+        }
+        self.permission_tier = self.permission_tier.intersect(saved.permission_tier);
+        self.allow_workspace_read &= saved.allow_workspace_read;
+        self.allow_workspace_write &= saved.allow_workspace_write;
+        self.allow_shell &= saved.allow_shell;
+        self.allow_web_read &= saved.allow_web_read;
+        self.allow_web_write &= saved.allow_web_write;
+        self.allow_browser_read &= saved.allow_browser_read;
+        self.allow_browser_interact &= saved.allow_browser_interact;
+        self.allow_desktop_screen_read &= saved.allow_desktop_screen_read;
+        self.allow_computer_use &= saved.allow_computer_use;
+        self.allow_math &= saved.allow_math;
+        self.enforce_ssrf_guard |= saved.enforce_ssrf_guard;
+        self.block_daemon_loopback |= saved.block_daemon_loopback;
+
+        // Each domain includes subdomains. The narrower of two overlapping
+        // rules is the one admitted by both policies. An empty allowlist means
+        // all hosts, so a disjoint intersection must explicitly deny its hosts.
+        if self.allowed_domains.is_empty() {
+            self.allowed_domains = saved.allowed_domains;
+        } else if !saved.allowed_domains.is_empty() {
+            let mut common: Vec<_> = self
+                .allowed_domains
+                .iter()
+                .filter(|domain| saved.is_domain_allowed(domain))
+                .chain(
+                    saved
+                        .allowed_domains
+                        .iter()
+                        .filter(|domain| self.is_domain_allowed(domain)),
+                )
+                .cloned()
+                .collect();
+            if common.is_empty() {
+                self
+                    .denied_domains
+                    .extend(self.allowed_domains.iter().cloned());
+            } else {
+                common.sort_unstable();
+                common.dedup();
+                self.allowed_domains = common;
+            }
+        }
+        self.denied_domains.extend(saved.denied_domains);
+        self.denied_domains.sort_unstable();
+        self.denied_domains.dedup();
+    }
+
     pub fn from_tier(tier: PermissionTier) -> Self {
         match tier {
             PermissionTier::ReadOnly => Self::for_read_only(),
@@ -319,18 +417,13 @@ impl CapabilityPolicy {
 }
 
 /// Three-mode token budget contract for Work & Boost runs (PRD §5.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "mode", content = "limit", rename_all = "snake_case")]
 pub enum BudgetMode {
     OutputTokens(u64),
     TotalTokens(u64),
+    #[default]
     Unlimited,
-}
-
-impl Default for BudgetMode {
-    fn default() -> Self {
-        Self::TotalTokens(200_000)
-    }
 }
 
 impl BudgetMode {

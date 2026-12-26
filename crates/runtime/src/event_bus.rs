@@ -167,6 +167,9 @@ impl EventSubscription {
 
 struct RingState {
     ring: VecDeque<Arc<DaemonEventEnvelope>>,
+    // Use the storage namespace directly. No registration gap on create
+    // and no window for late events to enter SQLite after deletion.
+    chats: openo1_storage::ChatsRepo,
     capacity: usize,
     latest_seq: u64,
     /// SQLite `MAX(seq)` observed at daemon startup (boundary between historical DB events and live ring).
@@ -180,10 +183,16 @@ struct RingState {
 }
 
 impl RingState {
-    fn new(capacity: usize, initial_seq: u64, has_previous_epoch: bool) -> Self {
+    fn new(
+        capacity: usize,
+        initial_seq: u64,
+        has_previous_epoch: bool,
+        chats: openo1_storage::ChatsRepo,
+    ) -> Self {
         let cap = capacity.max(64);
         Self {
             ring: VecDeque::with_capacity(cap.min(16_384)),
+            chats,
             capacity: cap,
             latest_seq: initial_seq,
             boot_db_latest_seq: initial_seq,
@@ -210,22 +219,32 @@ impl RingState {
             self.ring.pop_front();
             self.evicted_any = true;
         }
-        // Only the live broadcast receives reasoning. Keep a scope + sequence marker
-        // so filtered replay can detect the exact gap without retaining the text.
-        let replay = if matches!(env.event, EventMsg::AgentReasoningDelta { .. }) {
-            Arc::new(DaemonEventEnvelope {
-                seq: env.seq,
-                ts_ms,
-                scope: env.scope.clone(),
-                event: EventMsg::AgentReasoningDelta {
-                    delta: String::new(),
-                },
-            })
+        let replay = if self.temporary(env.scope.chat_id.as_deref())
+            || matches!(env.event, EventMsg::AgentReasoningDelta { .. })
+        {
+            Self::live_only_marker(&env)
         } else {
             Arc::clone(&env)
         };
         self.ring.push_back(replay);
         env
+    }
+
+    fn temporary(&self, chat_id: Option<&str>) -> bool {
+        chat_id.is_some_and(|id| self.chats.is_temporary_id(id))
+    }
+
+    // An empty reasoning delta is the existing internal gap marker. It never
+    // goes on the wire. Preserve the scope so unrelated replays can continue.
+    fn live_only_marker(env: &DaemonEventEnvelope) -> Arc<DaemonEventEnvelope> {
+        Arc::new(DaemonEventEnvelope {
+            seq: env.seq,
+            ts_ms: env.ts_ms,
+            scope: env.scope.clone(),
+            event: EventMsg::AgentReasoningDelta {
+                delta: String::new(),
+            },
+        })
     }
 
     fn earliest_ring_seq(&self) -> Option<u64> {
@@ -251,8 +270,8 @@ impl RingState {
 ///
 /// - Durable state events persist to SQLite `event_log(seq)` via `Storage::works().append_event_then(...)`
 ///   and enter the in-memory ring buffer with strictly monotonic `DaemonEventEnvelope.seq`.
-/// - Streaming deltas bypass SQLite. Message text can replay from the bounded ring.
-///   Reasoning text goes only to live subscribers, leaving a gap marker for replay.
+/// - Streaming deltas bypass SQLite. Normal message text can replay from the bounded ring.
+///   Reasoning and temporary chat events go only to live subscribers.
 pub struct EventBus {
     storage: Storage,
     /// Public identity of this in-memory sequence space, independent of auth.
@@ -270,6 +289,7 @@ impl EventBus {
     pub async fn new(storage: Storage, ring_capacity: usize) -> RuntimeResult<Arc<Self>> {
         let (latest_db_seq, has_previous_epoch) = storage.works().begin_event_epoch().await?;
         let (tx, _) = broadcast::channel(BROADCAST_CHANNEL_CAPACITY);
+        let chats = storage.chats().clone();
         Ok(Arc::new(Self {
             storage,
             epoch: uuid::Uuid::new_v4().simple().to_string(),
@@ -279,12 +299,13 @@ impl EventBus {
                 ring_capacity,
                 latest_db_seq,
                 has_previous_epoch,
+                chats,
             ))),
             tx,
         }))
     }
 
-    /// Ephemeral deltas never enter SQLite. Only message text can be replayed.
+    /// Ephemeral deltas never enter SQLite. Only normal message text can be replayed.
     pub const fn is_ephemeral_delta(event: &EventMsg) -> bool {
         matches!(
             event,
@@ -321,6 +342,15 @@ impl EventBus {
     pub async fn publish(&self, scope: EventScope, event: EventMsg) -> DaemonEventEnvelope {
         if Self::is_ephemeral_delta(&event) {
             return self.publish_ephemeral(scope, event);
+        }
+        if scope.chat_id.is_some() {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.temporary(scope.chat_id.as_deref()) {
+                return self.broadcast_live(state, scope, event);
+            }
         }
 
         let gate = Arc::clone(&self.durable_publish_gate).lock_owned().await;
@@ -427,12 +457,20 @@ impl EventBus {
 
     /// Synchronously publishes a non-durable (or callback-originated) event into the ring and broadcast.
     pub fn publish_ephemeral(&self, scope: EventScope, event: EventMsg) -> DaemonEventEnvelope {
-        let ts_ms = now_epoch_ms();
-        let mut guard = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let env = guard.push_event(ts_ms, scope, event);
+        self.broadcast_live(state, scope, event)
+    }
+
+    fn broadcast_live(
+        &self,
+        mut guard: std::sync::MutexGuard<'_, RingState>,
+        scope: EventScope,
+        event: EventMsg,
+    ) -> DaemonEventEnvelope {
+        let env = guard.push_event(now_epoch_ms(), scope, event);
         let _ = self.tx.send(Arc::clone(&env));
         drop(guard);
         env.as_ref().clone()
@@ -561,7 +599,7 @@ impl EventBus {
                         event: EventMsg::ResyncRequired {
                             earliest_available_seq,
                             latest_seq,
-                            reason: "live-only reasoning gap; refresh snapshots".into(),
+                            reason: "live-only event gap; refresh snapshots".into(),
                         },
                     }),
                     earliest_available_seq,
@@ -943,6 +981,18 @@ impl EventBus {
                         let mut scope = base_scope.clone();
                         if let EventMsg::WorkerLifecycle { worker_id, .. } = &ev.msg {
                             scope.worker_id = Some(worker_id.clone());
+                        } else if scope.worker_id.is_none()
+                            && matches!(ev.msg, EventMsg::ToolCallBegin { .. }
+                                | EventMsg::ToolCallEnd { .. } | EventMsg::PlanUpdate(_))
+                            && let Some(work) = scope.work_id.as_deref()
+                            && let Some(worker) = ev.id.strip_prefix(work)
+                                .and_then(|suffix| suffix.strip_prefix(':'))
+                                .filter(|worker| !worker.trim().is_empty())
+                        {
+                            // WorkerSupervisor sends tool/plan events through
+                            // ChannelEventEmitter with submission_id=run:worker.
+                            // A bare run ID belongs to the solo Work agent.
+                            scope.worker_id = Some(worker.to_owned());
                         }
                         bus.publish(scope, ev.msg).await;
                     }
@@ -1204,6 +1254,41 @@ impl ApprovalPublisher {
             drop(self.guard.take());
         }
         let bus = &self.bus;
+        // The live broker already owns pending requests and arbitrates their
+        // terminal decisions. Keep per-request ordering but bypass both the
+        // event log and the durable approval audit for temporary chats.
+        if view.chat_id.is_some() {
+            let state = bus
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.temporary(view.chat_id.as_deref()) {
+                let scope = EventScope {
+                    project_id,
+                    chat_id: view.chat_id,
+                    work_id: view.work_id,
+                    worker_id: None,
+                };
+                let event = match answer {
+                    None => EventMsg::ApprovalRequested {
+                        approval_id: view.approval_id,
+                        scope_id: view.scope_id,
+                        call_id: view.call_id,
+                        tool_name: view.tool_name,
+                        reason: view.reason,
+                        summary: view.summary,
+                    },
+                    Some((decision, _)) => EventMsg::ApprovalResolved {
+                        approval_id: view.approval_id,
+                        scope_id: view.scope_id,
+                        call_id: view.call_id,
+                        decision,
+                    },
+                };
+                bus.broadcast_live(state, scope, event);
+                return;
+            }
+        }
         let gate = Arc::clone(&bus.durable_publish_gate).lock_owned().await;
         let state = Arc::clone(&bus.state);
         let tx = bus.tx.clone();
@@ -1266,6 +1351,47 @@ mod tests {
             project_id: Some(project_id.to_owned()),
             ..EventScope::default()
         }
+    }
+
+    #[tokio::test]
+    async fn work_history_keeps_worker_identity_and_public_messages_only() {
+        use openo1_protocol::WorkHistoryKind;
+
+        let dir = tempdir().unwrap();
+        let storage = Storage::open_in_dir(dir.path()).unwrap();
+        let work = storage.works()
+            .create_work(serde_json::from_str(r#"{"prompt":"test"}"#).unwrap()).await.unwrap();
+        let scope = EventScope { work_id: Some(work.id.clone()), ..Default::default() };
+        let bus = EventBus::new(storage.clone(), 64).await.unwrap();
+        let (tx, drain) = bus.spawn_event_bridge(scope, Arc::new(ApprovalBroker::new()), None);
+        let tool = || EventMsg::ToolCallEnd {
+            call_id: "same-id".into(),
+            tool_name: "read_file".into(),
+            success: true,
+            duration_ms: 20,
+            output_preview: "private output".into(),
+        };
+        for (id, msg) in [
+            (work.id.clone(), EventMsg::AgentReasoningDelta { delta: "private".into() }),
+            (work.id.clone(), EventMsg::AgentMessageDelta { delta: "partial".into() }),
+            (format!("{}:reader", work.id), tool()),
+            (work.id.clone(), tool()),
+            (work.id.clone(), EventMsg::AgentMessage { message: "public".into() }),
+        ] {
+            tx.send(Event { id, msg }).unwrap();
+        }
+        drop(tx);
+        drain.await.unwrap();
+        let page = storage.works().work_history(&work.id, None, 2).await.unwrap();
+        assert_eq!(page.events.len(), 2);
+        assert!(page.events[0].worker_id.is_none());
+        assert!(matches!(&page.events[1].kind, WorkHistoryKind::AgentMessage { message } if message == "public"));
+        let prior = storage.works().work_history(&work.id, page.next_before, 2).await.unwrap();
+        assert_eq!(prior.events.len(), 1);
+        assert_eq!(prior.events[0].worker_id.as_deref(), Some("reader"));
+        assert_eq!(prior.events[0].kind, page.events[0].kind);
+        assert!(prior.next_before.is_none());
+        assert!(!serde_json::to_string(&(prior, page)).unwrap().contains("private"));
     }
 
     #[tokio::test]

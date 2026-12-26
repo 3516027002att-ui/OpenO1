@@ -1,3 +1,7 @@
+mod evidence;
+mod standard;
+pub use evidence::{WorkEvidence, WorkToolReceipt};
+pub(crate) use standard::{StandardAppend, StandardDelta};
 use std::fs;
 use std::io::BufWriter;
 use std::io::Read;
@@ -8,8 +12,12 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use openo1_core::CompactionView;
 use openo1_core::ContextManager;
+use openo1_protocol::ApprovalPolicy;
+use openo1_protocol::BudgetMode;
+use openo1_protocol::CapabilityPolicy;
 use openo1_protocol::OrchestrationProfileKind;
 use openo1_protocol::ResponseItem;
+use openo1_protocol::SandboxPolicy;
 use openo1_protocol::TokenUsage;
 use openo1_protocol::TurnAbortReason;
 use openo1_tools::BinaryArtifactWriter;
@@ -217,14 +225,10 @@ impl RawOutputRecorder for ArtifactStore {
         raw_content: &str,
         metadata: &serde_json::Value,
     ) -> Option<String> {
-        let envelope = serde_json::json!({
-            "call_id": call_id,
-            "tool_name": tool_name,
-            "metadata": metadata,
-            "raw_content": raw_content,
-        });
+        let bytes = openo1_tools::ArchivedToolOutput::encode(
+            call_id, tool_name, raw_content, metadata,
+        )?;
         let store = self.clone();
-        let bytes = envelope.to_string().into_bytes();
         tokio::task::spawn_blocking(move || store.put_bytes("raw_tool_output", &bytes))
             .await
             .ok()
@@ -295,35 +299,126 @@ pub struct CompactionViewSnapshot {
     pub compacted_token_estimate: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "StoredContext")]
 pub struct ContextSnapshot {
     pub items: Vec<ResponseItem>,
-    #[serde(default)]
     pub compaction: Option<CompactionViewSnapshot>,
+}
+
+// CheckpointStore verifies the exact raw payload before deserializing it. Old
+// summaries could contain private reasoning excerpts, so only read the split.
+#[derive(Deserialize)]
+struct StoredContext {
+    items: Vec<ResponseItem>,
+    compaction: Option<StoredBoundary>,
+}
+
+#[derive(Deserialize)]
+struct StoredBoundary {
+    compacted_through_idx: usize,
+}
+
+impl From<StoredContext> for ContextSnapshot {
+    fn from(stored: StoredContext) -> Self {
+        Self::from_owned(
+            stored.items,
+            stored.compaction.map(|v| v.compacted_through_idx),
+        )
+    }
+}
+
+fn is_visible(item: &ResponseItem) -> bool {
+    !matches!(item, ResponseItem::Reasoning { .. })
+}
+
+fn visible_compaction(items: &[ResponseItem], split: Option<usize>) -> Option<CompactionView> {
+    let prefix = items.get(..split?)?;
+    (!prefix.is_empty()).then(|| CompactionView::from_prefix(prefix))
+}
+
+impl Serialize for ContextSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct SnapshotRef<'a> {
+            items: &'a [ResponseItem],
+            compaction: Option<CompactionView>,
+        }
+        // Public fields also allow callers to construct a snapshot directly.
+        // Never serialize an unchecked summary or copy a normal item log twice.
+        let split = self.compaction.as_ref().map(|v| v.compacted_through_idx);
+        let filtered;
+        let (items, boundary) = if self.items.iter().all(is_visible) {
+            (self.items.as_slice(), split)
+        } else {
+            let (visible, end) = Self::copy_visible(&self.items, split);
+            filtered = visible;
+            (filtered.as_slice(), end)
+        };
+        SnapshotRef {
+            items,
+            compaction: visible_compaction(items, boundary),
+        }
+        .serialize(serializer)
+    }
 }
 
 impl ContextSnapshot {
     pub fn from_manager(manager: &ContextManager) -> Self {
-        let compaction = manager.compaction_view().map(|v| CompactionViewSnapshot {
+        let (items, boundary) = Self::copy_visible(
+            manager.items(),
+            manager.compaction_view().map(|v| v.compacted_through_idx),
+        );
+        Self::from_visible(items, boundary)
+    }
+
+    fn copy_visible(
+        items: &[ResponseItem],
+        split: Option<usize>,
+    ) -> (Vec<ResponseItem>, Option<usize>) {
+        let mut visible = Vec::with_capacity(items.len());
+        let split = split.filter(|&end| end <= items.len());
+        let (prefix, suffix) = items.split_at(split.unwrap_or(0));
+        visible.extend(prefix.iter().filter(|item| is_visible(item)).cloned());
+        let boundary = split.map(|_| visible.len());
+        visible.extend(suffix.iter().filter(|item| is_visible(item)).cloned());
+        (visible, boundary)
+    }
+
+    fn from_owned(mut items: Vec<ResponseItem>, split: Option<usize>) -> Self {
+        let boundary = split
+            .and_then(|end| items.get(..end))
+            .map(|prefix| prefix.iter().filter(|item| is_visible(item)).count());
+        items.retain(is_visible);
+        Self::from_visible(items, boundary)
+    }
+
+    fn from_visible(items: Vec<ResponseItem>, boundary: Option<usize>) -> Self {
+        let compaction = visible_compaction(&items, boundary).map(|v| CompactionViewSnapshot {
             compacted_through_idx: v.compacted_through_idx,
-            summary_item: v.summary_item.clone(),
+            summary_item: v.summary_item,
             compacted_token_estimate: v.compacted_token_estimate,
         });
-        Self {
-            items: manager.items().to_vec(),
-            compaction,
-        }
+        Self { items, compaction }
     }
 
     pub fn into_manager(self) -> ContextManager {
+        let visible =
+            Self::from_owned(self.items, self.compaction.map(|v| v.compacted_through_idx));
+        let mut manager = visible.into_verified_turn_history();
+        manager.ensure_call_outputs_paired();
+        manager
+    }
+
+    /// Only for snapshots just sanitized by the checkpoint reader. The turn
+    /// loop repairs any interrupted call batch once before its first request.
+    pub(crate) fn into_verified_turn_history(self) -> ContextManager {
         let compaction = self.compaction.map(|v| CompactionView {
             compacted_through_idx: v.compacted_through_idx,
             summary_item: v.summary_item,
             compacted_token_estimate: v.compacted_token_estimate,
         });
-        let mut manager = ContextManager::from_parts(self.items, compaction);
-        manager.ensure_call_outputs_paired();
-        manager
+        ContextManager::from_parts(self.items, compaction)
     }
 }
 
@@ -331,14 +426,33 @@ fn default_standard_checkpoint_kind() -> String {
     "standard".to_string()
 }
 
+/// A single-agent Work keeps its original ceiling across restarts. The
+/// checkpoint step is cumulative, so a resume never grants a fresh allowance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandardConstraints {
+    pub max_turns: Option<usize>,
+    pub budget_mode: BudgetMode,
+    pub capabilities: CapabilityPolicy,
+    pub sandbox: SandboxPolicy,
+    pub approval: ApprovalPolicy,
+    /// Retain the audit trail, but do not expose previously unseen raw bytes
+    /// from a prior, more permissive execution environment on later resumes.
+    #[serde(default)]
+    pub output_access_start: usize,
+}
+
 /// Full atomic step checkpoint persisted for `Standard` (`FastPathSingleAgent`) single-loop Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StandardRunCheckpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_plan: Option<openo1_protocol::UpdatePlanArgs>,
     #[serde(default = "default_standard_checkpoint_kind")]
     pub checkpoint_kind: String,
     pub run_id: String,
     pub prompt: String,
     pub profile_kind: OrchestrationProfileKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraints: Option<StandardConstraints>,
     pub step: usize,
     pub seq: u64,
     pub workspace_fingerprint: String,
@@ -374,9 +488,11 @@ impl StandardRunCheckpoint {
     ) -> Self {
         Self {
             checkpoint_kind: default_standard_checkpoint_kind(),
+            goal_plan: None,
             run_id: run_id.into(),
             prompt: prompt.into(),
             profile_kind,
+            constraints: None,
             step,
             seq,
             workspace_fingerprint: workspace_fingerprint.into(),
@@ -455,6 +571,11 @@ pub struct CheckpointStore {
 }
 
 impl CheckpointStore {
+    /// Read-only probes for historical Works must not create missing folders.
+    pub(crate) fn for_read(root_dir: PathBuf) -> Self {
+        Self { root_dir }
+    }
+
     pub fn new(root_dir: PathBuf) -> Result<Self, StoreError> {
         fs::create_dir_all(&root_dir)?;
         Ok(Self { root_dir })
@@ -505,7 +626,10 @@ impl CheckpointStore {
         let meta = self.latest_meta(run_id)?;
         let bytes = fs::read(&meta.path)?;
         let envelope = verified_envelope(&bytes, Some(&meta))?;
-        Ok((envelope.seq, serde_json::from_str(envelope.payload.get())?))
+        Ok((
+            envelope.seq,
+            standard::decode(&meta, envelope.payload.get())?,
+        ))
     }
 
     pub fn latest_meta(&self, run_id: &str) -> Result<CheckpointMeta, StoreError> {
@@ -555,7 +679,29 @@ impl CheckpointStore {
         let meta = self.latest_meta(run_id)?;
         let bytes = fs::read(&meta.path)?;
         let envelope = verified_envelope(&bytes, Some(&meta))?;
-        let projected: Projection = serde_json::from_str(envelope.payload.get())?;
+        let mut projected: Projection = serde_json::from_str(envelope.payload.get())?;
+        if projected.checkpoint_kind.as_deref() == Some("standard_delta") {
+            let mut deltas = Vec::new();
+            let (base, projection) = StandardDelta::<serde::de::IgnoredAny>::read_chain(
+                &meta,
+                envelope.payload.get(),
+                |delta| deltas.push(delta),
+                |raw| serde_json::from_str::<Projection>(raw),
+            )?;
+            projected = projection;
+            check_work_identity(
+                &base,
+                &projected.run_id,
+                projected
+                    .seq
+                    .ok_or_else(|| StoreError::WrongWork(run_id.to_owned()))?,
+                &projected.file_change_ledger,
+            )?;
+            for delta in deltas.into_iter().rev() {
+                projected.seq = Some(delta.seq);
+                delta.apply_ledger(&mut projected.file_change_ledger);
+            }
+        }
         let seq = match (
             projected.checkpoint_kind.as_deref(),
             projected.seq,
@@ -567,8 +713,14 @@ impl CheckpointStore {
         let ledger = projected.file_change_ledger;
         check_work_identity(&meta, &projected.run_id, seq, &ledger)?;
         let workspace_review_required = projected.workspace_review_required
-            || projected.workflow_checkpoint.is_some_and(|wf| wf.review_root.is_some());
-        Ok(WorkLedgerSnapshot { meta, ledger, workspace_review_required })
+            || projected
+                .workflow_checkpoint
+                .is_some_and(|wf| wf.review_root.is_some());
+        Ok(WorkLedgerSnapshot {
+            meta,
+            ledger,
+            workspace_review_required,
+        })
     }
 
     /// Load all execution state only for callers that need to resume a Work.
@@ -576,7 +728,8 @@ impl CheckpointStore {
         &self,
         run_id: &str,
     ) -> Result<(u64, WorkCheckpoint), StoreError> {
-        self.load_verified_work_checkpoint(run_id).map(|(meta, state)| (meta.seq, state))
+        self.load_verified_work_checkpoint(run_id)
+            .map(|(meta, state)| (meta.seq, state))
     }
 
     /// Return the exact metadata verified against the same payload. Reading
@@ -589,14 +742,14 @@ impl CheckpointStore {
         let bytes = fs::read(&meta.path)?;
         let envelope = verified_envelope(&bytes, Some(&meta))?;
         let payload = envelope.payload.get();
-        #[derive(Deserialize)]
-        struct Kind {
-            checkpoint_kind: Option<String>,
-        }
         // Ignore the rest of the payload during dispatch. Do not materialize
         // a second tree containing the full history and every artifact.
-        let kind: Kind = serde_json::from_str(payload)?;
-        let (seq, checkpoint) = match kind.checkpoint_kind.as_deref() {
+        let kind: standard::Kind<'_> = serde_json::from_str(payload)?;
+        let (seq, checkpoint) = match kind.checkpoint_kind {
+            Some("standard_delta") => {
+                let ckpt = standard::restore(&meta, payload)?;
+                (ckpt.seq, WorkCheckpoint::Standard(ckpt))
+            }
             Some("standard") => {
                 let ckpt: Box<StandardRunCheckpoint> = serde_json::from_str(payload)?;
                 (ckpt.seq, WorkCheckpoint::Standard(ckpt))
@@ -622,7 +775,17 @@ impl CheckpointStore {
             return Ok(false);
         }
         let bytes = fs::read(&expected.path)?;
-        verified_envelope(&bytes, Some(expected))?;
+        let envelope = verified_envelope(&bytes, Some(expected))?;
+        if serde_json::from_str::<standard::Kind<'_>>(envelope.payload.get())?.checkpoint_kind
+            == Some("standard_delta")
+        {
+            StandardDelta::<serde::de::IgnoredAny>::read_chain(
+                expected,
+                envelope.payload.get(),
+                |_| {},
+                |_| Ok(()),
+            )?;
+        }
         Ok(self.latest_meta(&expected.run_id)? == *expected)
     }
 
@@ -653,7 +816,13 @@ impl CheckpointStore {
     pub fn load_path<T: DeserializeOwned>(&self, path: &Path) -> Result<(u64, T), StoreError> {
         let bytes = fs::read(path)?;
         let envelope = verified_envelope(&bytes, None)?;
-        Ok((envelope.seq, serde_json::from_str(envelope.payload.get())?))
+        let meta = CheckpointMeta {
+            run_id: envelope.run_id,
+            seq: envelope.seq,
+            path: path.to_owned(),
+            payload_sha256: envelope.payload_sha256,
+        };
+        Ok((meta.seq, standard::decode(&meta, envelope.payload.get())?))
     }
 }
 
@@ -781,6 +950,85 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn standard_checkpoints_verify_before_filtering_and_remap_the_visible_tool_exchange() {
+        use openo1_protocol::{Role, ToolOutputPayload};
+        let items = vec![
+            ResponseItem::message(Role::User, "question"),
+            ResponseItem::reasoning("private prefix"),
+            ResponseItem::message(Role::Assistant, "answer"),
+            ResponseItem::reasoning("private tool step"),
+            ResponseItem::FunctionCall {
+                call_id: "done".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+            ResponseItem::FunctionCallOutput {
+                call_id: "done".into(),
+                output: ToolOutputPayload::with_success("result", true),
+            },
+            ResponseItem::CustomToolCall {
+                call_id: "pending".into(),
+                name: "apply_patch".into(),
+                input: "patch".into(),
+            },
+        ];
+        let legacy = CompactionView {
+            compacted_through_idx: 3,
+            summary_item: ResponseItem::message(Role::User, "reasoning: private prefix"),
+            compacted_token_estimate: 100,
+        };
+        let manager = ContextManager::from_parts(items.clone(), Some(legacy.clone()));
+        let clean = ContextSnapshot::from_manager(&manager);
+        assert_eq!(clean.items.len(), 5);
+        assert_eq!(clean.compaction.as_ref().unwrap().compacted_through_idx, 2);
+        assert_eq!(manager.items(), items);
+        let dir = tempdir().unwrap();
+        let store = CheckpointStore::new(dir.path().to_owned()).unwrap();
+        let checkpoint = StandardRunCheckpoint::new(
+            "run",
+            "question",
+            OrchestrationProfileKind::Standard,
+            1,
+            1,
+            "fp",
+            clean.clone(),
+            TokenUsage::default(),
+            2,
+            vec![],
+            WorkFileChangeLedger::new("run"),
+        );
+        let fresh = store.save_standard(&checkpoint).unwrap();
+        assert!(!fs::read_to_string(fresh.path).unwrap().contains("private"));
+
+        // Reproduce a legacy payload without passing through today's serializer.
+        let mut raw = serde_json::to_value(checkpoint).unwrap();
+        raw["seq"] = 2.into();
+        raw["context"] = serde_json::json!({ "items": items, "compaction": legacy });
+        let meta = store.save("run", 2, &raw).unwrap();
+        let original = fs::read_to_string(&meta.path).unwrap();
+        let (verified, WorkCheckpoint::Standard(restored)) =
+            store.load_verified_work_checkpoint("run").unwrap()
+        else {
+            panic!("expected a Standard checkpoint");
+        };
+        assert_eq!(verified, meta);
+        assert_eq!(fs::read_to_string(&meta.path).unwrap(), original);
+        assert_eq!(restored.context, clean);
+        let prompt = restored.context.into_manager().for_prompt();
+        assert_eq!(prompt.len(), 5);
+        assert_eq!(prompt[1..4], items[4..7]);
+        assert!(
+            matches!(&prompt[4], ResponseItem::CustomToolCallOutput { call_id, .. }
+            if call_id == "pending")
+        );
+        fs::write(&meta.path, original.replace("private tool step", "changed")).unwrap();
+        assert!(matches!(
+            store.load_verified_work_checkpoint("run"),
+            Err(StoreError::IntegrityMismatch { .. })
+        ));
+    }
 
     #[test]
     fn legacy_checkpoints_verify_original_payload_before_tier_mapping() {

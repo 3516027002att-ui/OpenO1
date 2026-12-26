@@ -4,6 +4,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use openo1_heraclitus::WorkInjection;
 use openo1_protocol::ReviewDecision;
+use openo1_protocol::WorkCommandPage;
+use openo1_protocol::WorkHistoryPage;
 use openo1_protocol::WorkerControlAction;
 use openo1_runtime::ResumeWorkRequest;
 use openo1_runtime::RollbackWorkRequest;
@@ -23,6 +25,10 @@ use crate::state::DaemonState;
 #[derive(Debug, Default, Deserialize)]
 pub struct ListWorksQuery {
     #[serde(default)]
+    pub after_id: Option<String>,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(default)]
     pub project_id: Option<String>,
     #[serde(default)]
     pub parent_chat_id: Option<String>,
@@ -41,16 +47,28 @@ pub async fn list_works(
     State(state): State<DaemonState>,
     ApiQuery(query): ApiQuery<ListWorksQuery>,
 ) -> ApiResult<Json<Value>> {
-    let works = state
+    let limit = query.limit.max(1);
+    let mut works = state
         .runtime
-        .list_works(
+        .storage()
+        .works()
+        .list_works_page(
             query.project_id.as_deref(),
             query.parent_chat_id.as_deref(),
             query.status,
-            query.limit,
+            query.after_id.as_deref(),
+            limit.saturating_add(1),
+            query.compact,
         )
-        .await?;
-    Ok(Json(json!({ "works": works })))
+        .await
+        .map_err(openo1_runtime::RuntimeError::from)?;
+    let next = if works.len() > limit {
+        works.pop();
+        works.last().map(|work| &work.id)
+    } else {
+        None
+    };
+    Ok(Json(json!({ "works": works, "next_after_id": next, "compact": query.compact })))
 }
 
 /// `POST /v1/works`
@@ -73,10 +91,94 @@ pub async fn get_work(
         .list_pending_approvals(Some(&id), None)
         .await
         .unwrap_or_default();
-    Ok(Json(json!({
+    let mut response = json!({
         "work": work,
         "pending_approvals": pending_approvals,
-    })))
+    });
+    if state.runtime.work_manager().is_independent_workflow(&work).await {
+        response["independent_workflow"] = Value::Bool(true);
+    }
+    Ok(Json(response))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkPermissionChange {
+    permission_tier: openo1_protocol::PermissionTier,
+    expected_permission_revision: u64,
+    parent_chat_id: Option<String>,
+    branch_id: Option<String>,
+}
+
+pub async fn set_work_permission(
+    State(state): State<DaemonState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(req): ApiJson<WorkPermissionChange>,
+) -> ApiResult<Json<Value>> {
+    let parent = match (req.parent_chat_id, req.branch_id) {
+        (None, None) => None,
+        (Some(chat_id), Some(branch_id)) if !chat_id.trim().is_empty() && !branch_id.trim().is_empty() =>
+            Some(openo1_storage::repo::works::workspace::PermissionParent {
+                chat_id, branch_id, user_node_id: None,
+            }),
+        _ => return Err(ApiError::bad_request("invalid_argument", "请同时指定会话和分支。")),
+    };
+    let work = state.runtime.work_manager().set_work_permission(
+        &id, req.permission_tier, req.expected_permission_revision, parent,
+    ).await?;
+    Ok(Json(json!({ "work": work })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkPin {
+    pinned: bool,
+}
+
+/// `PATCH /v1/works/{id}` changes sidebar placement only.
+pub async fn pin_work(
+    State(state): State<DaemonState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(WorkPin { pinned }): ApiJson<WorkPin>,
+) -> ApiResult<Json<Value>> {
+    state.runtime.storage().works().set_work_pinned(&id, pinned).await?;
+    Ok(Json(json!({ "id": id, "pinned": pinned })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkEventsQuery {
+    pub before: Option<u64>,
+    pub limit: Option<usize>,
+}
+
+/// `GET /v1/works/{id}/commands` uses a durable cursor independent of SSE.
+pub async fn get_work_commands(
+    State(state): State<DaemonState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<WorkEventsQuery>,
+) -> ApiResult<Json<WorkCommandPage>> {
+    let page = state
+        .runtime
+        .storage()
+        .works()
+        .work_commands(&id, query.before, query.limit.unwrap_or(64))
+        .await?;
+    Ok(Json(page))
+}
+
+/// `GET /v1/works/{id}/history` uses the durable Work log, never the SSE ring.
+pub async fn get_work_history(
+    State(state): State<DaemonState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<WorkEventsQuery>,
+) -> ApiResult<Json<WorkHistoryPage>> {
+    let page = state
+        .runtime
+        .storage()
+        .works()
+        .work_history(&id, query.before, query.limit.unwrap_or(64))
+        .await?;
+    Ok(Json(page))
 }
 
 /// `POST /v1/works/{id}/cancel`
@@ -168,6 +270,19 @@ pub struct ListApprovalsQuery {
     pub work_id: Option<String>,
     #[serde(default)]
     pub chat_id: Option<String>,
+}
+
+pub async fn list_questions(State(state): State<DaemonState>) -> Json<Value> {
+    Json(json!({"questions":state.runtime.work_manager().questions.list()}))
+}
+
+pub async fn answer_question(
+    State(state): State<DaemonState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(answer): ApiJson<openo1_runtime::interactions::Answer>,
+) -> ApiResult<Json<Value>> {
+    state.runtime.work_manager().questions.answer(&id, answer)?;
+    Ok(Json(json!({"ok":true})))
 }
 
 /// `GET /v1/approvals?status=pending&work_id=&chat_id=`
@@ -272,6 +387,86 @@ mod tests {
     use openo1_runtime::OpenO1Runtime;
     use openo1_storage::UpdateWorkState;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn locked_tier_rejects_new_work_and_rechecks_legacy_workflow_on_resume() -> anyhow::Result<()> {
+        use openo1_heraclitus::{
+            CheckpointStore, ImmutableGoal, OrchestrationProfile, RoleDefinition, SharedState,
+            TaskKind, VerificationMode, WorkerArchetype,
+        };
+        use openo1_protocol::{OrchestrationProfileKind, SandboxPolicy};
+
+        let home = tempfile::tempdir()?;
+        let state = DaemonState::new(
+            OpenO1Runtime::open_in_dir(home.path()).await?,
+            crate::SecurityConfig::new("test", 3000, vec![]),
+            0,
+            CancellationToken::new(),
+        );
+        let locked = |err: ApiError| {
+            assert_eq!(err.status, StatusCode::LOCKED);
+            assert_eq!(err.code, "work_tier_locked");
+            assert_eq!(err.details, Some(json!({"execution_tier":"pro"})));
+        };
+        for tier in ["pro", "deep_research", "deep-research"] {
+            for prompt in ["inspect", "/plan inspect"] {
+                let req = serde_json::from_value(json!({
+                    "execution_tier":tier, "prompt":prompt, "workflow_json":{},
+                    "dispatch_spec":{"artifact_ids":["missing"]}
+                }))?;
+                locked(create_work(State(state.clone()), ApiJson(req)).await.unwrap_err());
+            }
+        }
+        let repo = state.runtime.storage().works();
+        assert!(repo.list_works(None, None, None, 1).await?.is_empty());
+        let work = repo.create_work(serde_json::from_value(json!({
+            "prompt":"inspect", "execution_tier":"pro"
+        }))?).await?;
+        let before = repo.update_work_state(&work.id, UpdateWorkState {
+            status: Some(WorkStatus::Paused),
+            phase: Some("workspace_review_required".into()),
+            ..Default::default()
+        }).await?;
+        let id = || ApiPath(work.id.clone());
+        let dir = state.runtime.work_manager().work_runtime_dir(&work.id);
+        let detail = || get_work(State(state.clone()), id());
+        let resume = || resume_work(State(state.clone()), id(), Bytes::new());
+        assert!(detail().await.unwrap().0.get("independent_workflow").is_none());
+        locked(resume().await.unwrap_err());
+        assert!(!dir.join("checkpoints").exists());
+        let store = CheckpointStore::new(dir.join("checkpoints"))?;
+        let mut saved = SharedState::new(
+            &work.id,
+            ImmutableGoal::new("goal", "inspect", TaskKind::Investigation,
+                VerificationMode::CitationAndEvidence, vec![]),
+            OrchestrationProfile::for_kind(OrchestrationProfileKind::Pro),
+            Default::default(), "baseline",
+        );
+        saved.checkpoint_seq = 1;
+        store.save(&work.id, 1, &saved)?;
+        locked(resume().await.unwrap_err());
+        let mut payload = serde_json::to_value(&saved)?;
+        payload["workflow_checkpoint"] = json!({
+            "bundle": {
+                "entry":{"id":"inspect","version":1},
+                "roles":[RoleDefinition::new("Observer", WorkerArchetype::Investigator)],
+                "workflows":[{"id":"inspect","version":1,
+                    "stages":[{"id":"read","role":"Observer"}], "outputs":["read"]}]
+            },
+            "sandbox":SandboxPolicy::ReadOnly
+        });
+        store.save(&work.id, 1, &payload)?;
+        assert_eq!(detail().await.unwrap().0["independent_workflow"], true);
+        assert_eq!(resume().await.unwrap_err().code, "work_workspace_review_required");
+        // Replacing the formerly verified workflow with a plain Pro checkpoint
+        // cannot grant the old hint any authority over a future resume.
+        store.save(&work.id, 1, &saved)?;
+        locked(resume().await.unwrap_err());
+        assert_eq!(state.runtime.get_work(&work.id).await?, before);
+        assert_eq!(state.runtime.work_manager().active_work_count(), 0);
+        state.runtime.shutdown().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn review_errors_survive_empty_and_legacy_http_requests() -> anyhow::Result<()> {

@@ -15,6 +15,8 @@ use openo1_protocol::TruncationPolicy;
 use openo1_protocol::TurnAbortReason;
 use openo1_protocol::UpdatePlanArgs;
 use openo1_protocol::UserInputItem;
+use openo1_protocol::WorkIntent;
+use openo1_protocol::reasoning::SamplingDefaults;
 use openo1_tools::RawOutputRecorder;
 use openo1_tools::SessionApprovals;
 use openo1_tools::ToolAccessPolicy;
@@ -37,8 +39,27 @@ use crate::model::ModelError;
 use crate::model::ModelRequest;
 use crate::model::ModelResponse;
 
+mod goal;
+
+#[cfg(test)]
+mod tests;
+
 #[async_trait]
 pub trait TurnHook: Send + Sync {
+    /// Only an explicit host selection on the current turn enables a command.
+    fn work_intent(&self) -> Option<WorkIntent> {
+        None
+    }
+
+    /// Uses the same pinned generation as the request and its tool batch.
+    fn on_permission_epoch(&self, _epoch: u64) {}
+
+    /// Interactive sessions need the current question even when a very long
+    /// tool exchange pushes it behind the active history boundary.
+    fn retain_current_question(&self) -> bool {
+        false
+    }
+
     /// Optional synchronous hook called once before the turn loop starts to enrich `ToolContext`
     /// (e.g., `capability_policy`, `resource_priority`, `work_id`/`chat_id`, `binary_artifact_writer`,
     /// `daemon_loopback_port`) without changing `TurnParams` struct shape.
@@ -47,6 +68,21 @@ pub trait TurnHook: Send + Sync {
     async fn before_model_step(&self, _step: usize, _req: &mut ModelRequest) {}
 
     async fn on_model_response(&self, _step: usize, _resp: &ModelResponse) {}
+
+    /// An orchestration host can hold the final response's display delta
+    /// until it accepts the answer. Ordinary workers have no such receiver.
+    fn deferred_reasoning(&self) -> Option<DeltaCallback> {
+        None
+    }
+
+    /// Classify provider failures without retaining the provider response body.
+    fn on_model_error(&self, _error: &ModelError) {}
+
+    /// A host may have received a new user instruction while the model was
+    /// preparing its final answer. Any continuation uses the same turn budget.
+    async fn continue_after_answer(&self, _step: usize) -> bool {
+        false
+    }
 
     /// Called for every tool call + result. If this returns `Some(footer)`, the runtime
     /// appends `\n{footer}` to the model-visible tool output (e.g. `[runtime_receipt_id: rcpt_...]`).
@@ -90,11 +126,13 @@ pub struct TurnParams {
     pub approval_policy: ApprovalPolicy,
     pub sandbox_policy: SandboxPolicy,
     pub truncation_policy: TruncationPolicy,
-    pub max_turns: usize,
+    /// Only an explicitly requested step budget stops the loop by count.
+    pub max_turns: Option<usize>,
     pub max_history_tokens: usize,
     pub max_output_tokens: Option<u32>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub temperature: Option<f32>,
+    pub sampling_defaults: Option<SamplingDefaults>,
     pub model_client: Arc<dyn ModelClient>,
     pub runtime: ToolCallRuntime,
     pub history: Arc<Mutex<ContextManager>>,
@@ -167,16 +205,54 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
     for hook in &hooks {
         hook.configure_tool_context(&mut tool_ctx);
     }
+    tool_ctx.work_intent = hooks.iter().find_map(|hook| hook.work_intent());
+    let mut goal = (tool_ctx.work_intent == Some(WorkIntent::Goal)).then(goal::Goal::default);
+    if let Some(goal) = &mut goal
+        && let Some(plan) = tool_ctx.plan_state.lock().await.as_ref()
+    {
+        // A resumed goal can be steered out of a previous blocker. It still
+        // needs an updated plan before declaring the remaining work finished.
+        let _ = goal.observe(&[], Some(plan));
+    }
+    let session_scope = Arc::<str>::from(tool_ctx.scope_id.as_str());
     let tool_ctx = Arc::new(tool_ctx);
 
     let mut total_usage = TokenUsage::default();
     let mut tool_calls_count = 0usize;
     let mut last_seen_assistant_text: Option<String> = None;
-    let max_turns = params.max_turns.max(1);
+    let stop_goal = async |(reason, message): goal::Stop, usage, tool_calls_count| {
+        // Keep a warm Chat context or a resumed checkpoint aligned with the
+        // visible stop summary, never a premature model answer.
+        params.history.lock().await.record_item(ResponseItem::message(Role::Assistant, message.clone()));
+        emit(EventMsg::Error { message: message.clone() });
+        if params.emit_turn_lifecycle {
+            emit(EventMsg::TurnAborted { turn_id: turn_id.clone(), reason });
+        }
+        TurnOutcome {
+            completed: false,
+            last_agent_message: Some(message),
+            usage,
+            tool_calls_count,
+            abort_reason: Some(reason),
+        }
+    };
+    let retain_question = hooks.iter().any(|h| h.retain_current_question());
+    // Imported / recovered histories can be incomplete. Locally dispatched
+    // batches always produce one result per slot, including cancelled jobs.
+    let question_idx = {
+        let mut history = params.history.lock().await;
+        history.ensure_call_outputs_paired();
+        if retain_question {
+            history.items().iter().rposition(|item| {
+                matches!(item, ResponseItem::Message { role: Role::User, .. })
+            })
+        } else {
+            None
+        }
+    };
 
-    for step in 0..max_turns {
+    'steps: for step in 0usize.. {
         if params.cancel.is_cancelled() {
-            params.history.lock().await.ensure_call_outputs_paired();
             if params.emit_turn_lifecycle {
                 emit(EventMsg::TurnAborted {
                     turn_id: turn_id.clone(),
@@ -192,30 +268,55 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
             };
         }
 
+        if params.max_turns.is_some_and(|limit| step >= limit) {
+            break;
+        }
         let input_snapshot = {
             let mut h = params.history.lock().await;
-            h.ensure_call_outputs_paired();
             h.compact_if_needed(params.max_history_tokens, 12);
-            h.for_prompt()
+            let mut input = h.for_prompt();
+            if let (Some(idx), Some(view)) = (question_idx, h.compaction_view())
+                && idx < view.compacted_through_idx
+            {
+                input.insert(1, h.items()[idx].clone());
+            }
+            input
         };
 
+        // Bind the tools shown to this model step and every call it produces
+        // to one permission generation, even across a long streaming response.
+        let step_ctx = tool_ctx.permission_snapshot();
+        for hook in &hooks {
+            hook.on_permission_epoch(step_ctx.permission_epoch());
+        }
         let mut req = ModelRequest {
+            session_scope: Some(Arc::clone(&session_scope)),
             model: params.model.clone(),
             instructions: params.instructions.clone(),
             input: input_snapshot,
-            tools: params.runtime.router().specs(),
+            tools: params.runtime.router().specs_for_context(&step_ctx),
             parallel_tool_calls: true,
             max_output_tokens: params.max_output_tokens,
             reasoning_effort: params.reasoning_effort,
             temperature: params.temperature,
+            sampling_defaults: params.sampling_defaults,
         };
 
         for hook in &hooks {
             hook.before_model_step(step, &mut req).await;
         }
+        step_ctx.append_permission_guidance(&mut req.instructions);
+        if step_ctx.work_intent == Some(WorkIntent::Plan) {
+            // A host may have extended the catalog in before_model_step.
+            req.tools.retain(|spec| step_ctx.permits_intent_tool(spec.name()));
+            req.instructions.push_str("\n\n## /plan\nInvestigate using read-only tools. Ask the user only for missing decisions that change the plan. Deliver a concrete plan with assumptions, ordered steps and verification. Do not execute the plan, change files, run commands, delegate work or modify memory.");
+        }
+        if let Some(goal) = &goal {
+            goal.append_guidance(&mut req.instructions);
+        }
+        let unfinished = goal.as_ref().is_some_and(goal::Goal::pending);
 
         if params.cancel.is_cancelled() {
-            params.history.lock().await.ensure_call_outputs_paired();
             if params.emit_turn_lifecycle {
                 emit(EventMsg::TurnAborted {
                     turn_id: turn_id.clone(),
@@ -249,19 +350,25 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
                         msg: EventMsg::AgentReasoningDelta { delta },
                     });
                 });
-                (Some(content_cb), Some(reasoning_cb))
+                // Don't stream a premature final answer into the Chat before
+                // the current plan permits delivery. Tool-step messages still
+                // arrive as AgentMessage once the complete batch is known.
+                ((!unfinished).then_some(content_cb), Some(reasoning_cb))
             } else {
-                (None, None)
+                (None, hooks.iter().find_map(|hook| hook.deferred_reasoning()))
             };
 
         let response = match params
             .model_client
             .generate_with_reasoning(req, on_delta, on_reasoning_delta, params.cancel.clone())
             .await
+            .and_then(|response| {
+                response.validate_output()?;
+                Ok(response)
+            })
         {
             Ok(resp) => resp,
             Err(ModelError::Cancelled) => {
-                params.history.lock().await.ensure_call_outputs_paired();
                 if params.emit_turn_lifecycle {
                     emit(EventMsg::TurnAborted {
                         turn_id: turn_id.clone(),
@@ -277,8 +384,11 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
                 };
             }
             Err(err) => {
+                for hook in &hooks {
+                    hook.on_model_error(&err);
+                }
                 emit(EventMsg::Error {
-                    message: err.to_string(),
+                    message: err.user_message().to_owned(),
                 });
                 if params.emit_turn_lifecycle {
                     emit(EventMsg::TurnAborted {
@@ -316,15 +426,12 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
                 tool_calls.push(call);
             }
         }
-        if last_assistant_text.is_some() {
-            last_seen_assistant_text = last_assistant_text.clone();
+        if !unfinished || !tool_calls.is_empty() {
+            if last_assistant_text.is_some() {
+                last_seen_assistant_text = last_assistant_text.clone();
+            }
+            params.history.lock().await.record_items(response.items);
         }
-
-        params
-            .history
-            .lock()
-            .await
-            .record_items(response.items.clone());
 
         if hooks.iter().any(|hook| {
             !hook.permits_batch(
@@ -349,6 +456,28 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
         }
 
         if tool_calls.is_empty() {
+            if params.cancel.is_cancelled() {
+                continue 'steps;
+            }
+            let stop = if let Some(goal) = goal.as_mut().filter(|g| g.pending()) {
+                let Some(stop) = goal.no_progress() else {
+                    continue 'steps;
+                };
+                Some(stop)
+            } else {
+                None
+            };
+            for hook in &hooks {
+                if hook.continue_after_answer(step).await {
+                    if let Some(goal) = &mut goal {
+                        goal.reset_observation();
+                    }
+                    continue 'steps;
+                }
+            }
+            if let Some(stop) = stop {
+                return stop_goal(stop, total_usage, tool_calls_count).await;
+            }
             if params.emit_agent_messages
                 && let Some(ref msg) = last_assistant_text
             {
@@ -381,27 +510,44 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
             });
         }
 
-        tool_calls_count += tool_calls.len();
+        tool_calls_count = tool_calls_count.saturating_add(tool_calls.len());
         let batch_results = params
             .runtime
-            .execute_batch(tool_calls, Arc::clone(&tool_ctx))
+            .execute_batch(tool_calls, step_ctx)
             .await;
 
+        // Observe authoritative state before receipt hooks add unique IDs,
+        // then pair every call and persist the step before any goal stop.
+        let goal_stop = if let Some(goal) = &mut goal {
+            let plan = if batch_results.iter().any(|(call, result)| {
+                call.name == "update_plan" && result.success
+            }) {
+                Some(tool_ctx.plan_state.lock().await)
+            } else {
+                None
+            };
+            goal.observe(&batch_results, plan.as_deref().and_then(Option::as_ref))
+        } else {
+            None
+        };
+
         let mut output_items = Vec::with_capacity(batch_results.len());
-        for (call, result) in batch_results {
-            let mut visible_content = result.content.clone();
+        for (call, mut result) in batch_results {
+            let mut footers = String::new();
             for hook in &hooks {
                 if let Some(footer) = hook.on_tool_result(step, &call, &result).await
                     && !footer.trim().is_empty()
                 {
-                    if !visible_content.is_empty() && !visible_content.ends_with('\n') {
-                        visible_content.push('\n');
+                    let previous = if footers.is_empty() { &result.content } else { &footers };
+                    if !previous.is_empty() && !previous.ends_with('\n') {
+                        footers.push('\n');
                     }
-                    visible_content.push_str(&footer);
+                    footers.push_str(&footer);
                 }
             }
+            result.content.push_str(&footers);
             let payload = ToolOutputPayload::with_attachments(
-                visible_content,
+                result.content,
                 Some(result.success),
                 result.attachments,
             );
@@ -418,11 +564,7 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
             output_items.push(item);
         }
 
-        {
-            let mut h = params.history.lock().await;
-            h.record_items(output_items);
-            h.ensure_call_outputs_paired();
-        }
+        params.history.lock().await.record_items(output_items);
 
         if params.cancel.is_cancelled() {
             if params.emit_turn_lifecycle {
@@ -446,7 +588,18 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
                 early_stop = true;
             }
         }
-        if early_stop {
+        if let Some(stop) = goal_stop {
+            for hook in &hooks {
+                if hook.continue_after_answer(step).await {
+                    if let Some(goal) = &mut goal {
+                        goal.reset_observation();
+                    }
+                    continue 'steps;
+                }
+            }
+            return stop_goal(stop, total_usage, tool_calls_count).await;
+        }
+        if early_stop && !goal.as_ref().is_some_and(goal::Goal::pending) {
             if params.emit_turn_lifecycle {
                 emit(EventMsg::TurnComplete {
                     turn_id: turn_id.clone(),

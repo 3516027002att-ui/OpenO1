@@ -237,6 +237,33 @@ impl ApprovalBroker {
         self.list_pending_filtered(None, None)
     }
 
+    /// One live snapshot for a page of already authorized Works. Borrow
+    /// only caller-provided IDs and never expose approval payloads to Chat.
+    pub fn pending_work_counts<'a>(
+        &self,
+        chat_id: &str,
+        work_ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<&'a str, usize> {
+        let mut counts: HashMap<_, _> = work_ids.into_iter().map(|id| (id, 0)).collect();
+        if counts.is_empty() {
+            return counts;
+        }
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in guard.pending.values() {
+            if entry.view.chat_id.as_deref() == Some(chat_id)
+                && let Some(work) = entry.view.work_id.as_deref()
+                && let Some(count) = counts.get_mut(work)
+                && !entry.tx.is_closed()
+            {
+                *count += 1;
+            }
+        }
+        counts
+    }
+
     pub fn list_pending_filtered(
         &self,
         work_id: Option<&str>,

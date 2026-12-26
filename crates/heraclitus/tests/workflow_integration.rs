@@ -8,8 +8,8 @@ use openo1_heraclitus::{
     ReviewedCheckpoint, WorkCheckpoint, WorkerArchetype, WorkflowRuntime, WorkflowStatus,
 };
 use openo1_protocol::{
-    ApprovalPolicy, Event, EventMsg, OrchestrationProfileKind, ResponseItem, Role, SandboxPolicy,
-    TokenUsage, TurnAbortReason,
+    ApprovalPolicy, BudgetMode, Event, EventMsg, OrchestrationProfileKind, ResponseItem, Role,
+    SandboxPolicy, TokenUsage, TurnAbortReason,
 };
 use openo1_tools::{SessionApprovals, WorkspaceLockManager};
 use serde_json::{Value, json};
@@ -445,10 +445,7 @@ async fn missing_report_cannot_complete_workflow() {
 #[tokio::test]
 async fn planner_can_exhaust_non_verifier_budget_before_first_stage() {
     let f = Fixture::new(false, 6000, Duration::ZERO).await;
-    let budget = EffectiveBudget {
-        total_token_limit: 8000,
-        ..EffectiveBudget::default()
-    };
+    let budget = EffectiveBudget::with_mode(BudgetMode::TotalTokens(8000));
     let (task, _, _) = f.start(
         definition(
             json!([
@@ -877,7 +874,7 @@ async fn rejects_oversized_tool_batch_before_any_calls_and_preserves_reserve() {
     let def = definition(json!([{"id":"a","role":"Investigator"}]), json!(["a"]));
     let budget = EffectiveBudget {
         total_tool_call_limit: 2,
-        ..Default::default()
+        ..EffectiveBudget::with_mode(BudgetMode::TotalTokens(200_000))
     };
     let (task, _, _) = f.start(def, budget);
     let outcome = finish(task).await;
@@ -994,7 +991,7 @@ async fn workflow_deadline_reclaims_the_child_without_waiting_for_the_model() {
     let f = Fixture::new(false, 0, Duration::from_secs(30)).await;
     let budget = EffectiveBudget {
         total_wall_ms_limit: 750,
-        ..Default::default()
+        ..EffectiveBudget::with_mode(BudgetMode::TotalTokens(200_000))
     };
     let (task, _, _) = f.start(nested_definition(), budget);
     let out = tokio::time::timeout(Duration::from_secs(8), finish(task))
@@ -1098,7 +1095,7 @@ async fn workflow_clock_also_bounds_the_initial_planner() {
         nested_definition(),
         EffectiveBudget {
             total_wall_ms_limit: 350,
-            ..Default::default()
+            ..EffectiveBudget::with_mode(BudgetMode::TotalTokens(200_000))
         },
     );
     let outcome = tokio::time::timeout(Duration::from_secs(5), finish(task))

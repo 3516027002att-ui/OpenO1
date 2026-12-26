@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +15,7 @@ use openo1_protocol::ReviewDecision;
 use openo1_protocol::SandboxPolicy;
 use openo1_protocol::TruncationPolicy;
 use openo1_protocol::UpdatePlanArgs;
+use openo1_protocol::WorkIntent;
 use serde::Deserialize;
 use serde::Serialize;
 use thiserror::Error;
@@ -31,6 +31,11 @@ use crate::locks::WorkspaceLockManager;
 use crate::spec::ToolPayload;
 use crate::verification_policy::VerificationShellPolicy;
 use crate::verification_policy::sha256_hex;
+
+mod permissions;
+pub(crate) use permissions::changed as permissions_changed;
+use permissions::Grant;
+pub use permissions::SessionApprovals;
 
 static FALLBACK_APPROVAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -126,6 +131,71 @@ pub trait RawOutputRecorder: Send + Sync {
         raw_content: &str,
         metadata: &serde_json::Value,
     ) -> Option<String>;
+}
+
+/// The common text portion of both Chat and Work archives. Each store
+/// authenticates its own blob and receipt before exposing a page.
+#[derive(Deserialize)]
+pub struct ArchivedToolOutput {
+    pub call_id: String,
+    pub tool_name: String,
+    pub raw_content: String,
+}
+
+impl ArchivedToolOutput {
+    /// Encode straight from borrowed text. Building a JSON value first would
+    /// retain another complete string while serializing a large file page.
+    pub fn encode(
+        call_id: &str,
+        tool_name: &str,
+        raw_content: &str,
+        metadata: &serde_json::Value,
+    ) -> Option<Vec<u8>> {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            call_id: &'a str,
+            metadata: &'a serde_json::Value,
+            raw_content: &'a str,
+            tool_name: &'a str,
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve(raw_content.len().saturating_add(128)).ok()?;
+        serde_json::to_writer(
+            &mut bytes,
+            &Envelope { call_id, metadata, raw_content, tool_name },
+        ).ok()?;
+        Some(bytes)
+    }
+
+    pub fn page(
+        &self,
+        start_byte: usize,
+        policy: TruncationPolicy,
+    ) -> Result<(String, bool), ToolError> {
+        let rest = self.raw_content.get(start_byte..).ok_or_else(|| {
+            ToolError::RespondToModel(
+                "Invalid UTF-8 start_byte. Use the previous next_byte.".into(),
+            )
+        })?;
+        if rest.len() <= policy.byte_budget() {
+            return Ok((rest.to_owned(), false));
+        }
+        // Reserve room for the largest possible decimal cursor so the
+        // orchestrator's single truncation pass never cuts off a page.
+        let part = openo1_protocol::take_bytes_at_char_boundary(
+            rest,
+            policy.byte_budget().saturating_sub(48),
+        );
+        if part.is_empty() {
+            return Err(ToolError::RespondToModel(
+                "Output window too small for a continuation.".into(),
+            ));
+        }
+        Ok((
+            format!("{part}\n[partial, next_byte={}]", start_byte + part.len()),
+            true,
+        ))
+    }
 }
 
 /// Metadata returned when a binary artifact (such as a screenshot PNG or fetched HTML blob)
@@ -237,32 +307,6 @@ impl EventEmitter for NoopEventEmitter {
     async fn emit(&self, _msg: EventMsg) {}
 }
 
-/// Session-scoped approval cache isolated by `(role_tag, approval_key)`.
-#[derive(Default)]
-pub struct SessionApprovals {
-    approved_keys: Mutex<HashSet<(String, String)>>,
-}
-
-impl SessionApprovals {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub async fn is_approved(&self, role_tag: &str, key: &str) -> bool {
-        self.approved_keys
-            .lock()
-            .await
-            .contains(&(role_tag.to_string(), key.to_string()))
-    }
-
-    pub async fn approve_for_session(&self, role_tag: impl Into<String>, key: impl Into<String>) {
-        self.approved_keys
-            .lock()
-            .await
-            .insert((role_tag.into(), key.into()));
-    }
-}
-
 #[derive(Clone)]
 pub struct ToolContext {
     pub cwd: PathBuf,
@@ -270,6 +314,10 @@ pub struct ToolContext {
     pub role_tag: String,
     pub scope_id: String,
     pub work_id: Option<String>,
+    /// Set only by the host after admission against a concrete Work project.
+    pub work_project: bool,
+    /// Set by the host for this turn only. Never inferred from model text.
+    pub work_intent: Option<WorkIntent>,
     pub chat_id: Option<String>,
     pub approval_policy: ApprovalPolicy,
     pub sandbox_policy: SandboxPolicy,
@@ -277,7 +325,12 @@ pub struct ToolContext {
     pub truncation_policy: TruncationPolicy,
     pub resource_priority: ResourcePriority,
     pub approvals: Arc<SessionApprovals>,
+    // Pinned for a single model response and its full tool batch.
+    grant: Option<Arc<Grant>>,
     pub approval_requester: Arc<dyn ApprovalRequester>,
+    /// Per worker, not per Work. Each start has a matching end even if the
+    /// tool future is dropped while several calls await the user.
+    pub user_wait_observer: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     pub event_emitter: Arc<dyn EventEmitter>,
     pub plan_state: Arc<Mutex<Option<UpdatePlanArgs>>>,
     pub workspace_locks: Arc<WorkspaceLockManager>,
@@ -299,6 +352,8 @@ impl ToolContext {
             role_tag: "default".to_string(),
             scope_id: "root".to_string(),
             work_id: None,
+            work_project: false,
+            work_intent: None,
             chat_id: None,
             approval_policy: ApprovalPolicy::default(),
             sandbox_policy: SandboxPolicy::default(),
@@ -306,7 +361,9 @@ impl ToolContext {
             truncation_policy: TruncationPolicy::default(),
             resource_priority: ResourcePriority::Background,
             approvals: Arc::new(SessionApprovals::new()),
+            grant: None,
             approval_requester: Arc::new(NoopApprovalRequester::default()),
+            user_wait_observer: None,
             event_emitter: Arc::new(NoopEventEmitter),
             plan_state: Arc::new(Mutex::new(None)),
             workspace_locks: Arc::new(WorkspaceLockManager::new()),
@@ -323,6 +380,21 @@ impl ToolContext {
     pub fn with_coordinator(mut self, coordinator: Arc<ResourceCoordinator>) -> Self {
         self.workspace_locks = Arc::new(WorkspaceLockManager::from_coordinator(coordinator));
         self
+    }
+
+    pub fn begin_user_wait(&self) -> impl Drop + '_ {
+        struct Wait<'a>(&'a ToolContext);
+        impl Drop for Wait<'_> {
+            fn drop(&mut self) {
+                if let Some(observer) = &self.0.user_wait_observer {
+                    observer(false);
+                }
+            }
+        }
+        if let Some(observer) = &self.user_wait_observer {
+            observer(true);
+        }
+        Wait(self)
     }
 
     pub fn with_capability_policy(mut self, policy: CapabilityPolicy) -> Self {
@@ -374,12 +446,20 @@ impl ToolContext {
     }
 
     pub fn is_read_allowed(&self, path: &Path) -> bool {
+        if self.work_project && !self.capability_policy.allow_workspace_read {
+            return false;
+        }
         match &self.sandbox_policy {
             SandboxPolicy::DangerFullAccess => true,
             SandboxPolicy::ReadOnly | SandboxPolicy::WorkspaceWrite { .. } => {
                 is_within_allowed_roots(path, &self.allowed_read_roots())
             }
         }
+    }
+
+    pub(crate) fn restricted_project_root(&self) -> Option<&Path> {
+        (self.work_project && !matches!(self.sandbox_policy, SandboxPolicy::DangerFullAccess))
+            .then_some(&self.workspace_root)
     }
 
     pub fn is_write_allowed(&self, path: &Path) -> bool {

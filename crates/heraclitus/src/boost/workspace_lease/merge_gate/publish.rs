@@ -6,7 +6,7 @@ type Evidence = (String, String);
 /// Publication holds the primary lock. Reuse one buffer and check cancellation
 /// between chunks even when one individual file is very large.
 struct Transfer<'a> {
-    cancel: &'a CancellationToken,
+    guard: PublicationGuard<'a>,
     buffer: Vec<u8>,
 }
 
@@ -15,7 +15,7 @@ impl Transfer<'_> {
         let mut input = fs::File::open(source)?;
         let mut hash = Sha256Hasher::new();
         loop {
-            check_cancel(self.cancel)?;
+            self.guard.check()?;
             let n = match input.read(&mut self.buffer) {
                 Ok(0) => break,
                 Ok(n) => n,
@@ -310,12 +310,12 @@ impl Prepared {
         self,
         root: &Path,
         mut ledger: Option<&mut WorkFileChangeLedger>,
-        cancel: &CancellationToken,
+        guard: PublicationGuard<'_>,
     ) -> Result<MergeOutcome, LeaseError> {
-        check_cancel(cancel)?;
+        guard.check()?;
         check_root(root)?;
         let mut transfer = Transfer {
-            cancel,
+            guard,
             buffer: vec![0_u8; 64 * 1024],
         };
         // Preparation can finish long before lock admission. Never publish
@@ -329,7 +329,7 @@ impl Prepared {
                 .chain(self.diff.iter());
             let mut verified = BTreeSet::new();
             for (id, expected) in evidence {
-                check_cancel(cancel)?;
+                guard.check()?;
                 if verified.insert(expected) && transfer.hash(&store.blob_path(id)?)? != *expected {
                     return Err(conflict(format!("invalid merge artifact {id}")));
                 }
@@ -348,7 +348,7 @@ impl Prepared {
         if let Some(mirror) = &self.mirror {
             let right = mirror.path().join("b");
             for edit in &mut edits {
-                check_cancel(cancel)?;
+                guard.check()?;
                 if let Some((id, expected)) = &edit.after {
                     check_plain_path(root, &edit.rel)?;
                     let parent = root.join(&edit.rel);
@@ -377,17 +377,17 @@ impl Prepared {
                 }
             }
             for edit in &edits {
-                check_cancel(cancel)?;
+                guard.check()?;
                 verify_primary(edit, &mut transfer)?;
             }
         }
         let mut applied = Vec::new();
         let result = (|| -> Result<String, LeaseError> {
             for edit in edits {
-                check_cancel(cancel)?;
+                guard.check()?;
                 edit.check_replacement(&mut transfer)?;
                 verify_primary(&edit, &mut transfer)?;
-                check_cancel(cancel)?;
+                guard.check()?;
                 let target = root.join(&edit.rel);
                 match edit.replacement {
                     Some(path) if edit.before.is_none() => {
@@ -412,9 +412,9 @@ impl Prepared {
                     )));
                 }
             }
-            check_cancel(cancel)?;
+            guard.check()?;
             let fingerprint = WorkspaceCleanlinessSnapshot::capture_verified(root)?.fingerprint;
-            check_cancel(cancel)?;
+            guard.check()?;
             Ok(fingerprint)
         })();
         match result {

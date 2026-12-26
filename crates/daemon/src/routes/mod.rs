@@ -48,6 +48,7 @@ pub fn build_router(state: DaemonState) -> Router {
     let v1_routes = Router::new()
         // Health, Capabilities, Settings & Model Pool
         .route("/v1/health", get(system::get_health))
+        .route("/v1/system/shutdown", post(system::shutdown))
         .route("/v1/capabilities", get(system::get_capabilities))
         .route(
             "/v1/settings",
@@ -85,6 +86,14 @@ pub fn build_router(state: DaemonState) -> Router {
                 .delete(projects::delete_project),
         )
         .route(
+            "/v1/projects/{id}/chat-memories",
+            get(projects::list_chat_project_memories),
+        )
+        .route(
+            "/v1/projects/{id}/chat-memories/{memory_id}",
+            delete(projects::delete_chat_project_memory),
+        )
+        .route(
             "/v1/projects/{id}/memories",
             get(projects::list_project_memories).post(projects::create_project_memory),
         )
@@ -93,7 +102,7 @@ pub fn build_router(state: DaemonState) -> Router {
             patch(projects::update_project_memory).delete(projects::delete_project_memory),
         )
         // L2 Chats & Non-Destructive Session Tree
-        .route("/v1/chats", get(chats::list_chats).post(chats::create_chat))
+        .route("/v1/chats", get(chats::list_chats).post(chats::create_chat_with_receipt))
         .route(
             "/v1/chats/{id}",
             get(chats::get_chat)
@@ -125,6 +134,7 @@ pub fn build_router(state: DaemonState) -> Router {
             post(chats::activate_chat_branch),
         )
         .route("/v1/chats/{id}/interrupt", post(chats::interrupt_chat))
+        .route("/v1/chats/{id}/turns/{turn_id}/interrupt", post(chats::interrupt_chat_turn))
         .route(
             "/v1/chats/{id}/memory-snapshot/refresh",
             post(chats::refresh_chat_memory_snapshot),
@@ -175,7 +185,10 @@ pub fn build_router(state: DaemonState) -> Router {
         .route("/v1/dream/runs", get(memory::list_dream_runs))
         // Works, Diff, Rollback, Approvals & Desktop Emergency Stop
         .route("/v1/works", get(works::list_works).post(works::create_work))
-        .route("/v1/works/{id}", get(works::get_work))
+        .route("/v1/works/{id}", get(works::get_work).patch(works::pin_work))
+        .route("/v1/works/{id}/permissions", patch(works::set_work_permission))
+        .route("/v1/works/{id}/commands", get(works::get_work_commands))
+        .route("/v1/works/{id}/history", get(works::get_work_history))
         .route("/v1/works/{id}/cancel", post(works::cancel_work))
         .route("/v1/works/{id}/resume", post(works::resume_work))
         .route("/v1/works/{id}/inject", post(works::inject_work))
@@ -185,6 +198,8 @@ pub fn build_router(state: DaemonState) -> Router {
         )
         .route("/v1/works/{id}/diff", get(works::get_work_diff))
         .route(ROLLBACK_PATH, post(works::rollback_work))
+        .route("/v1/questions", get(works::list_questions))
+        .route("/v1/questions/{id}/answer", post(works::answer_question))
         .route("/v1/approvals", get(works::list_approvals))
         .route(
             "/v1/approvals/{approval_id}/resolve",

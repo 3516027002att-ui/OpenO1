@@ -16,9 +16,11 @@ use clap::ValueEnum;
 use openo1_core::ProviderConfig;
 use openo1_core::SessionConfig;
 use openo1_core::WireApi;
+use openo1_heraclitus::BoostRoute;
 use openo1_heraclitus::HeraclitusEngineConfig;
 use openo1_heraclitus::HeraclitusSession;
 use openo1_heraclitus::ModelRouter;
+use openo1_heraclitus::WorkExecutionTier;
 use openo1_heraclitus::WorkflowRuntime;
 use openo1_protocol::ApprovalPolicy;
 use openo1_protocol::EventMsg;
@@ -90,7 +92,7 @@ impl From<CliSandbox> for SandboxPolicy {
 enum CliProfile {
     Standard,
     Boost,
-    #[value(alias = "deep-research", alias = "deep_research")]
+    #[value(hide = true, alias = "deep-research", alias = "deep_research")]
     Pro,
 }
 
@@ -100,6 +102,27 @@ impl From<CliProfile> for OrchestrationProfileKind {
             CliProfile::Standard => OrchestrationProfileKind::Standard,
             CliProfile::Boost => OrchestrationProfileKind::Boost,
             CliProfile::Pro => OrchestrationProfileKind::Pro,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum CliBoostRoute {
+    Solo,
+    Implementer,
+    Investigator,
+    #[value(alias = "math-prover")]
+    MathProver,
+}
+
+impl From<CliBoostRoute> for BoostRoute {
+    fn from(value: CliBoostRoute) -> Self {
+        match value {
+            CliBoostRoute::Solo => Self::Solo,
+            CliBoostRoute::Implementer => Self::Implementer,
+            CliBoostRoute::Investigator => Self::Investigator,
+            CliBoostRoute::MathProver => Self::MathProver,
         }
     }
 }
@@ -129,9 +152,13 @@ struct Cli {
     #[arg(long)]
     cwd: Option<PathBuf>,
 
-    /// Orchestration profile (`standard`, `boost`, `deep-research`).
+    /// Orchestration profile (`standard`, `boost`).
     #[arg(long, value_enum, default_value_t = CliProfile::Standard)]
     profile: CliProfile,
+
+    /// Override automatic routing for /boost or --profile boost.
+    #[arg(long, value_enum, conflicts_with = "workflow")]
+    boost_route: Option<CliBoostRoute>,
 
     /// Load and validate a workflow definition package from a UTF-8 JSON file.
     #[arg(long, value_name = "JSON_FILE")]
@@ -501,7 +528,15 @@ fn spawn_approval_prompt(item: QueuedApproval) -> oneshot::Receiver<ApprovalAnsw
 }
 
 async fn run_prompt(cli: Cli, raw_prompt: String) -> anyhow::Result<bool> {
+    // Fail even if a /boost prefix or --workflow would otherwise mask the
+    // explicit profile. No provider, workspace or session has been opened.
+    if matches!(cli.profile, CliProfile::Pro) {
+        anyhow::bail!("work_tier_locked: Pro 已锁定。请选择 --profile standard 或 --profile boost。");
+    }
     let (profile, prompt_text) = parse_prompt_and_profile(raw_prompt, cli.profile);
+    if cli.boost_route.is_some() && profile != OrchestrationProfileKind::Boost {
+        anyhow::bail!("--boost-route requires --profile boost or a /boost prompt");
+    }
 
     // Validate a requested workflow before requiring provider credentials or starting a session.
     let workflow = cli.workflow.as_deref().map(load_workflow).transpose()?;
@@ -536,13 +571,17 @@ async fn run_prompt(cli: Cli, raw_prompt: String) -> anyhow::Result<bool> {
     config.approval_policy = cli.approval.into();
     config.sandbox_policy = cli.sandbox.into();
 
-    let engine_overrides = workflow.map(|workflow| {
-        let mut engine =
-            HeraclitusEngineConfig::new(config.cwd.clone(), config.workspace_root.clone());
-        engine.workflow = Some(Arc::new(workflow));
-        engine
-    });
-    let mut handle = HeraclitusSession::spawn_with_router(config, router, engine_overrides);
+    let mut engine = HeraclitusEngineConfig::new(config.cwd.clone(), config.workspace_root.clone());
+    engine.workflow = workflow.map(Arc::new);
+    if engine.workflow.is_none() {
+        engine.execution_tier = match profile {
+            OrchestrationProfileKind::Standard => WorkExecutionTier::Standard,
+            OrchestrationProfileKind::Boost => WorkExecutionTier::Boost,
+            OrchestrationProfileKind::Pro => WorkExecutionTier::Pro,
+        };
+        engine.boost_input.route = cli.boost_route.map(Into::into);
+    }
+    let mut handle = HeraclitusSession::spawn_with_router(config, router, Some(engine));
     let initial_op = match profile {
         OrchestrationProfileKind::Standard => Op::UserTurn {
             items: vec![UserInputItem::text(prompt_text)],
@@ -663,6 +702,17 @@ async fn run_prompt(cli: Cli, raw_prompt: String) -> anyhow::Result<bool> {
                         ..
                     } => {
                         eprintln!("[phase] {from_phase} -> {to_phase}: {reason}");
+                    }
+                    EventMsg::BoostProgress {
+                        route, reason, round, repair_reason, gaps, stagnant_rounds, ..
+                    } => {
+                        eprintln!("[boost:{route}] round={round} stagnant={stagnant_rounds} {reason}");
+                        if let Some(why) = repair_reason {
+                            eprintln!("[boost:review] {why}");
+                        }
+                        for gap in gaps {
+                            eprintln!("[boost:gap] {gap}");
+                        }
                     }
                     EventMsg::WorkerLifecycle {
                         worker_id,

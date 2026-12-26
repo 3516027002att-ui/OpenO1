@@ -20,6 +20,112 @@ fn call(id: &str, name: &str, args: serde_json::Value) -> ModelResponse {
 }
 
 #[tokio::test]
+async fn blocked_goal_preserves_worker_reason_and_checkpoint_before_verification() {
+    use openo1_protocol::{PermissionTier, WorkIntent};
+    for mode in [
+        OrchestrationProfileKind::Pro,
+        OrchestrationProfileKind::Boost,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let mut config = HeraclitusEngineConfig::new(root.path().into(), root.path().into());
+        config.work_intent = Some(WorkIntent::Goal);
+        config.runtime_dir = Some(runtime.path().into());
+        config.budget = EffectiveBudget::with_mode(BudgetMode::Unlimited);
+        let model = Arc::new(ScriptedMockModelClient::new());
+        if mode == OrchestrationProfileKind::Pro {
+            model
+                .push_response(call(
+                    "plan",
+                    "submit_problem_map",
+                    json!(pro(&[("inspect", &[])]).problem_map.unwrap()),
+                ))
+                .await;
+        }
+        let reason = "缺少基准输入。请提供对应版本的测试数据。";
+        let blocked = || {
+            call(
+                "blocked",
+                "update_plan",
+                json!({
+                    "explanation": reason, "plan": [{"step":"核验输入","status":"blocked"}]
+                }),
+            )
+        };
+        model.push_response(blocked()).await;
+        let engine = HeraclitusEngine::new(
+            config,
+            Arc::new(ModelRouter::single_default(model.clone(), "blocked-goal")),
+            Arc::new(WorkspaceLockManager::new()),
+            Arc::new(SessionApprovals::for_work(PermissionTier::FullAccess)),
+            Arc::new(ApprovalBroker::new()),
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_controls, rx) = mpsc::unbounded_channel();
+        let result = engine
+            .run(
+                "blocked-goal".into(),
+                "Refactor lock manager across crates/tools and crates/core and add parallel tests"
+                    .into(),
+                mode,
+                tx,
+                rx,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!result.fast_path && !result.completed, "{mode:?}");
+        assert_eq!(
+            result.abort_reason,
+            Some(TurnAbortReason::GoalBlocked),
+            "{mode:?}"
+        );
+        assert!(result.final_message.as_deref().unwrap().contains(reason));
+        assert!(!result.workspace_review_required && result.final_checkpoint.is_some());
+        let state = result.shared_state.unwrap();
+        assert!(state.verdicts.is_empty() && state.budget.active_reservations.is_empty());
+        let requests = model.recorded_requests().await;
+        assert!(
+            requests
+                .last()
+                .unwrap()
+                .tools
+                .iter()
+                .any(|t| t.name() == "update_plan")
+        );
+
+        if mode == OrchestrationProfileKind::Boost {
+            let plan = state.boost.as_ref().unwrap().goal_plan.as_ref().unwrap();
+            assert_eq!(plan.explanation.as_deref(), Some(reason));
+            // A resumed specialist cannot finalize without updating the
+            // authoritative plan, even if its latest answer claims success.
+            model.push_response(ModelResponse {
+                items: vec![ResponseItem::message(openo1_protocol::Role::Assistant, "done")],
+                usage: TokenUsage::default(),
+            }).await;
+        }
+        model.push_response(blocked()).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_controls, rx) = mpsc::unbounded_channel();
+        let resumed = engine
+            .resume_from_checkpoint(
+                state.run_id,
+                ResumeOptions::default(),
+                tx,
+                rx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resumed.abort_reason,
+            Some(TurnAbortReason::GoalBlocked),
+            "{mode:?}"
+        );
+        assert!(resumed.final_message.unwrap().contains(reason));
+    }
+}
+
+#[tokio::test]
 async fn reversed_deep_pro_chain_finishes_before_one_verification_in_one_round() {
     let root = tempfile::tempdir().unwrap();
     let runtime = tempfile::tempdir().unwrap();
@@ -114,7 +220,7 @@ async fn reversed_deep_pro_chain_finishes_before_one_verification_in_one_round()
     interrupted.reports.pop();
     assert!(!can_resume_synthesis(&interrupted));
     let mut replay = state.clone();
-    begin_pro_round(&mut replay);
+    begin_execution_round(&mut replay);
     assert!(
         replay
             .latest_valid_verdict_for(&replay.active_route_id)
@@ -243,7 +349,7 @@ fn serial_pro_uses_ready_branch_role_scope_and_report_even_when_declared_last() 
     let patch = &mut state.problem_map.as_mut().unwrap().independent_branches[0];
     patch.archetype = WorkerArchetype::Implementer;
     patch.target_paths = vec!["result.txt".into()];
-    state.budget.budget.total_token_limit = 3_000;
+    state.budget.budget = EffectiveBudget::with_mode(BudgetMode::TotalTokens(3_000));
     let plan = DelegationGate::evaluate(&state).1;
     assert!(matches!(plan, DelegationPlan::SingleWorker { .. }));
     let mut work = queue(&state);
@@ -459,7 +565,7 @@ async fn resumed_single_pro_reuses_only_the_verified_round_and_consumes_repair_g
 #[test]
 fn partial_reservation_retries_after_commit_and_preserves_verifier_floor() {
     let mut state = pro(&[("a", &[]), ("b", &[])]);
-    state.budget.budget.total_token_limit = 8_000;
+    state.budget.budget = EffectiveBudget::with_mode(BudgetMode::TotalTokens(8_000));
     let plan = DelegationGate::evaluate(&state).1;
     let work = queue(&state);
     let registry = CapabilityRegistry::default();
@@ -640,6 +746,7 @@ async fn persisted_pro_resume_rechecks_drift_and_never_verifies_a_partial_budget
         complete(&mut state, 1);
         state.budget.elapsed_wall_ms = 500;
         if exhausted {
+            state.budget.budget = EffectiveBudget::with_mode(BudgetMode::TotalTokens(200_000));
             state.budget.spent_tool_calls = state.budget.budget.total_tool_call_limit
                 - state.budget.budget.verifier_tool_call_floor();
         }

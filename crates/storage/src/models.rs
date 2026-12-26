@@ -9,6 +9,7 @@ use openo1_protocol::PermissionTier;
 use openo1_protocol::ProviderDialect;
 use openo1_protocol::ReasoningEffort;
 use openo1_protocol::TokenUsage;
+use openo1_protocol::WorkModelSelection;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -138,6 +139,7 @@ pub struct ModelProviderView {
     pub models: Vec<String>,
     pub supports_vision: bool,
     pub supports_reasoning: bool,
+    /// Compatibility field. LLMs always expose the authorized tool catalogue.
     pub supports_tools: bool,
     pub has_api_key: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,6 +169,7 @@ pub struct UpsertModelProvider {
     pub supports_vision: bool,
     #[serde(default)]
     pub supports_reasoning: bool,
+    /// Ignored for LLMs. Older clients can still send this field.
     #[serde(default = "default_true")]
     pub supports_tools: bool,
     /// `None` preserves existing key on update; `Some("")` clears key; `Some(k)` encrypts via DPAPI.
@@ -284,8 +287,29 @@ impl WorkspaceMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectKind {
+    #[default]
+    Chat,
+    Work,
+}
+
+impl ProjectKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Work => "work",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
+    #[serde(default)]
+    pub project_kind: ProjectKind,
+    #[serde(default)]
+    pub instructions: String,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -303,6 +327,10 @@ pub struct Project {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateProject {
     #[serde(default)]
+    pub project_kind: Option<ProjectKind>,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
     pub id: Option<String>,
     pub name: String,
     #[serde(default)]
@@ -311,16 +339,52 @@ pub struct CreateProject {
     pub workspace_mode: WorkspaceMode,
     #[serde(default)]
     pub workspace_path: Option<String>,
-    #[serde(default)]
-    pub permission_tier: PermissionTier,
-    #[serde(default)]
+    // Infer a default only after resolving the project kind. Null, unlike
+    // omission, is still an invalid tier and must not grant full access.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_project_tier",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub permission_tier: Option<PermissionTier>,
+    #[serde(default, deserialize_with = "deserialize_project_policy")]
     pub capability_policy: Option<CapabilityPolicy>,
     #[serde(default)]
     pub pinned: bool,
 }
 
+fn deserialize_project_tier<'de, D>(d: D) -> Result<Option<PermissionTier>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    PermissionTier::deserialize(d).map(Some)
+}
+
+/// A project policy may further limit the selected tier. An omitted nested
+/// tier adds no limit. Preserve the protocol defaults for all other fields.
+fn deserialize_project_policy<'de, D>(d: D) -> Result<Option<CapabilityPolicy>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct ProjectPolicy {
+        #[serde(default, deserialize_with = "deserialize_project_tier")]
+        permission_tier: Option<PermissionTier>,
+        #[serde(flatten)]
+        policy: CapabilityPolicy,
+    }
+    Ok(
+        Option::<ProjectPolicy>::deserialize(d)?.map(|p| CapabilityPolicy {
+            permission_tier: p.permission_tier.unwrap_or(PermissionTier::FullAccess),
+            ..p.policy
+        }),
+    )
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateProject {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -336,7 +400,11 @@ pub struct UpdateProject {
     pub workspace_path: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_tier: Option<PermissionTier>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_project_policy",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub capability_policy: Option<CapabilityPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
@@ -499,22 +567,7 @@ impl ChatRole {
     }
 }
 
-/// Inline multi-annotation reply item attached to a user message (PRD §3.3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InlineAnnotation {
-    pub id: String,
-    pub target_node_id: String,
-    pub quote: String,
-    pub note: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_offset: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_offset: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_line: Option<u32>,
-}
+pub use openo1_protocol::InlineAnnotation;
 
 /// Emoji reaction attached to a chat node (PRD §3.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,6 +579,10 @@ pub struct NodeReaction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chat {
+    #[serde(default)]
+    pub temporary: bool,
+    #[serde(default = "default_true")]
+    pub reference_memory: bool,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
@@ -559,6 +616,10 @@ pub struct Chat {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateChat {
+    #[serde(default)]
+    pub temporary: bool,
+    #[serde(default)]
+    pub reference_memory: Option<bool>,
     pub id: Option<String>,
     pub project_id: Option<String>,
     pub title: Option<String>,
@@ -569,6 +630,8 @@ pub struct CreateChat {
     #[serde(default)]
     pub do_not_remember: bool,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Compatibility with legacy records and clients. Never used to dispatch Work.
+    #[serde(default)]
     pub execution_tier: OrchestrationProfileKind,
     #[serde(default)]
     pub external_source: Option<String>,
@@ -580,6 +643,8 @@ pub struct CreateChat {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateChat {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_memory: Option<bool>,
     #[serde(
         default,
         deserialize_with = "deserialize_nullable_patch",
@@ -604,8 +669,6 @@ pub struct UpdateChat {
         skip_serializing_if = "Option::is_none"
     )]
     pub reasoning_effort: Option<Option<ReasoningEffort>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub execution_tier: Option<OrchestrationProfileKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
 }
@@ -1354,6 +1417,16 @@ pub struct WorkRecord {
     pub title: String,
     pub prompt: String,
     pub execution_tier: OrchestrationProfileKind,
+    /// Current Work-local selection. Older tasks keep their original constraints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_tier: Option<PermissionTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_permission_tier: Option<PermissionTier>,
+    /// Changes on every live permission change and execution restart.
+    #[serde(default)]
+    pub permission_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<WorkModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     pub budget_mode: BudgetMode,
@@ -1417,6 +1490,8 @@ pub struct CreateWork {
     pub prompt: String,
     #[serde(default)]
     pub execution_tier: Option<OrchestrationProfileKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<WorkModelSelection>,
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
@@ -1724,12 +1799,7 @@ pub(crate) fn parse_permission_tier(s: &str) -> PermissionTier {
 }
 
 pub(crate) fn parse_reasoning_effort(s: Option<String>) -> Option<ReasoningEffort> {
-    match s.as_deref() {
-        Some("low") => Some(ReasoningEffort::Low),
-        Some("medium") => Some(ReasoningEffort::Medium),
-        Some("high") => Some(ReasoningEffort::High),
-        _ => None,
-    }
+    s.as_deref().and_then(ReasoningEffort::parse)
 }
 
 /// Computes a concise preview snippet (up to 24 Unicode scalar values, single-line) for the

@@ -2,11 +2,67 @@
 //! A failed proposal must never become a completed branch on the next round.
 use super::*;
 use crate::boost::supervisor::WorkerStatus;
+use openo1_protocol::PermissionTier;
 use std::collections::BTreeSet;
 
-#[derive(Default)]
+/// Lease admission and later publication must refer to the same Work grant.
+/// Raising the tier again cannot revive a proposal from a revoked lease.
+#[derive(Clone)]
+pub(super) struct LeaseGrant {
+    pub(super) writable: bool,
+    pub(super) allow_git: bool,
+    revoked: CancellationToken,
+}
+
+impl LeaseGrant {
+    pub(super) fn capture(config: &HeraclitusEngineConfig, permissions: &SessionApprovals) -> Self {
+        let (tier, _, revoked) = permissions.permission_fence();
+        let writable = tier != Some(PermissionTier::ReadOnly)
+            && config.capability_policy.permission_tier != PermissionTier::ReadOnly
+            && can_publish(config, &config.workspace_root);
+        let allow_git = writable
+            && config
+                .permits_verification(tier.unwrap_or(config.capability_policy.permission_tier));
+        Self {
+            writable,
+            allow_git,
+            revoked,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn live_lease_grant_cannot_revive_or_raise_the_project_ceiling() {
+    use PermissionTier::*;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let mut config = HeraclitusEngineConfig::new(root.clone(), root);
+    config.work_project = true;
+    config.capability_policy = CapabilityPolicy::for_full_access();
+    config.sandbox_policy = SandboxPolicy::DangerFullAccess;
+    let permissions = SessionApprovals::for_work(FullAccess);
+    let initial = LeaseGrant::capture(&config, &permissions);
+    assert!(initial.writable && initial.allow_git);
+    assert!(permissions.set_permission_tier(Restricted));
+    let restricted = LeaseGrant::capture(&config, &permissions);
+    assert!(restricted.writable && !restricted.allow_git);
+    assert!(permissions.set_permission_tier(ReadOnly));
+    assert!(!LeaseGrant::capture(&config, &permissions).writable);
+    assert!(permissions.set_permission_tier(FullAccess));
+    assert!(initial.revoked.is_cancelled() && restricted.revoked.is_cancelled());
+    config.sandbox_policy = SandboxPolicy::default();
+    assert!(!LeaseGrant::capture(&config, &permissions).allow_git);
+    assert!(!config.observer_policy(true).allow_shell);
+    config.sandbox_policy = SandboxPolicy::DangerFullAccess;
+    config.capability_policy = CapabilityPolicy::for_read_only();
+    assert!(!LeaseGrant::capture(&config, &permissions).writable);
+    assert!(!config.permits_verification(FullAccess));
+}
+
 pub(super) struct MergeProgress {
     pub(super) published: bool,
+    grant: LeaseGrant,
 }
 
 fn can_publish(config: &HeraclitusEngineConfig, root: &Path) -> bool {
@@ -46,6 +102,13 @@ pub(super) fn isolated_sandbox(config: &HeraclitusEngineConfig) -> SandboxPolicy
 }
 
 impl MergeProgress {
+    pub(super) fn new(grant: &LeaseGrant) -> Self {
+        Self {
+            published: false,
+            grant: grant.clone(),
+        }
+    }
+
     pub(super) async fn publish(
         &mut self,
         config: &HeraclitusEngineConfig,
@@ -64,22 +127,31 @@ impl MergeProgress {
         ) {
             return Ok(());
         }
-        if lease.route_id != state.active_route_id || !can_publish(config, manager.workspace_root())
+        if self.grant.revoked.is_cancelled() {
+            return Err("Work 权限已变更，已撤销旧工作树的合并。".into());
+        }
+        if !self.grant.allow_git
+            || lease.route_id != state.active_route_id
+            || !can_publish(config, manager.workspace_root())
         {
             return Err("工作树所属路线、工作区或写入权限不匹配。".into());
         }
         let merged = match manager
-            .merge_worktree_via_gate_cancellable(
+            .merge_worktree_with_permission(
                 lease,
                 artifacts,
                 Some(&mut state.file_change_ledger),
                 cancel,
+                &self.grant.revoked,
             )
             .await
         {
             Ok(outcome) => outcome,
             Err(err) => {
                 self.published |= matches!(err, LeaseError::MergePartial { .. });
+                if self.grant.revoked.is_cancelled() && matches!(err, LeaseError::MergeCancelled) {
+                    return Err("Work 权限已变更，已撤销正在等待的合并。".into());
+                }
                 let message = format!("工作树 {} 合并失败。{err}", lease.worker_id);
                 if !matches!(err, LeaseError::MergeCancelled) {
                     let mut failure = ModuleResult::runtime("merge_gate");
@@ -136,7 +208,7 @@ pub(super) struct RoundReports {
     timed_out: BTreeSet<String>,
     observed_writes: BTreeSet<String>,
     failed: BTreeMap<String, TurnAbortReason>,
-    // Only ordinary Pro citation verification needs a persistent distinction
+    // Boost and ordinary Pro citation verification need a persistent distinction
     // between runtime-observed receipts and references submitted by a model.
     observed_receipts: Option<BTreeMap<String, Vec<String>>>,
 }
@@ -226,7 +298,8 @@ impl RoundReports {
             .remove(id)
             .flatten()
             .ok_or_else(|| format!("执行者 {id} 未提交唯一的结构化报告。"))?;
-        let [StatePatch::RecordWorkerReport { report }] = result.state_patches.as_slice() else {
+        let [StatePatch::RecordWorkerReport { report }] = result.state_patches.as_mut_slice()
+        else {
             return Err("报告格式错误。".into());
         };
         if &report.worker_id != id
@@ -236,6 +309,34 @@ impl RoundReports {
             || report.summary.trim().is_empty()
         {
             return Err(format!("执行者 {id} 的报告与派发身份不符或摘要为空。"));
+        }
+        if state.is_boost() {
+            let mut blockers = BTreeSet::new();
+            for blocker in &mut report.blockers {
+                let key = blocker.blocker_id.as_str();
+                if key.trim().is_empty()
+                    || !blockers.insert(key)
+                    || state
+                        .blockers
+                        .get(key)
+                        .is_some_and(|old| old.route_id != report.route_id)
+                {
+                    return Err("专员提交了空白、重复或其他路线的阻塞编号。".into());
+                }
+                // Only a later independent verdict can resolve a blocker.
+                blocker.route_id.clone_from(&report.route_id);
+                blocker.resolved = false;
+                blocker.resolution_note = None;
+            }
+            let mut new_ids = BTreeSet::new();
+            if result.evidence.iter().any(|ev| {
+                let id = ev.evidence_id.as_str();
+                id.trim().is_empty() || state.evidence.contains_key(id) || !new_ids.insert(id)
+            }) {
+                return Err(
+                    "专员提供的新证据必须使用本轮唯一的非空编号，不能覆盖历史记录。".into(),
+                );
+            }
         }
         result.goal_hash_assertion = Some(state.goal.immutable_hash.clone());
         Ok(result)
@@ -276,21 +377,33 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
         packets: Vec<(String, WorkPacket)>,
         branches: Option<&branches::BranchQueue>,
     ) -> Result<(), RunStop> {
-        let (ids, packets): (Vec<_>, Vec<_>) = packets.into_iter().unzip();
+        let (ids, mut packets): (Vec<_>, Vec<_>) = packets.into_iter().unzip();
+        if self.state.is_boost()
+            && let [packet] = packets.as_mut_slice()
+        {
+            specialist::prepare_dispatch(self.state, packet, self.emit);
+        }
+        let grant = LeaseGrant::capture(self.config, self.supervisor.work_permissions());
         let requests: Vec<_> = packets
             .iter()
             .map(|pkt| LeaseRequest {
-                worker_id: format!("w_{}_{}", pkt.archetype.as_str(), pkt.node_id),
+                worker_id: self.state.boost.as_ref().map_or_else(
+                    || format!("w_{}_{}", pkt.archetype.as_str(), pkt.node_id),
+                    |session| session.worker_id.clone(),
+                ),
                 route_id: pkt.route_id.clone(),
                 writable_paths: pkt.tool_scope.writable_paths.clone(),
-                read_only: pkt.tool_scope.read_only_only,
+                read_only: pkt.tool_scope.read_only_only || !grant.writable,
             })
             .collect();
-        let mut progress = MergeProgress::default();
+        let mut progress = MergeProgress::new(&grant);
         let result = if self.cancel.is_cancelled() {
             Err(interrupted())
         } else {
-            match self.leases.acquire_batch_leases(&requests) {
+            match self
+                .leases
+                .acquire_scoped_leases(&requests, grant.allow_git)
+            {
                 Ok(leases) => {
                     let result = self
                         .execute_leased(packets, &ids, &leases, &mut progress, branches)
@@ -333,6 +446,12 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
                 format!("执行未完成（{message}）。"),
                 self.emit,
             ));
+        }
+        if matches!(
+            reason,
+            TurnAbortReason::GoalBlocked | TurnAbortReason::GoalStalled
+        ) {
+            return Err(RunStop::goal(reason, message));
         }
         if reason != TurnAbortReason::Interrupted {
             (self.emit)(EventMsg::Error { message });
@@ -378,7 +497,15 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
             .map(|pkt| PlanNode {
                 node_id: pkt.node_id.clone(),
                 title: pkt.node_id.clone(),
-                description: pkt.objective.clone(),
+                description: if self.state.is_boost() {
+                    format!(
+                        "{} · 第 {} 轮",
+                        pkt.archetype.as_str(),
+                        self.state.current_round + 1
+                    )
+                } else {
+                    pkt.objective.clone()
+                },
                 depends_on: branches
                     .map(|queue| queue.depends_on(self.state, &pkt.node_id))
                     .unwrap_or_default(),
@@ -407,29 +534,33 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
             if result.is_err() {
                 break;
             }
-            let specs = packets
+            for (pkt, lease) in packets
                 .by_ref()
                 .take(group.len())
                 .zip(group)
-                .map(|(pkt, lease)| {
-                    build_dispatch_spec(
-                        Some(lease.worker_id.clone()),
-                        pkt,
-                        lease,
-                        self.state,
-                        self.config,
-                        self.recorder.cloned(),
-                        self.artifacts.cloned(),
-                    )
-                })
-                .collect();
-            self.supervisor.dispatch_batch(specs);
+            {
+                let mut spec = build_dispatch_spec(
+                    Some(lease.worker_id.clone()),
+                    pkt,
+                    lease,
+                    self.state,
+                    self.config,
+                    self.recorder.cloned(),
+                    self.artifacts.cloned(),
+                );
+                if let Some(session) = &mut self.state.boost {
+                    spec.initial_history = Some(std::mem::take(&mut session.history).into_manager());
+                    self.supervisor.dispatch_specialist(spec, session.goal_plan.take());
+                } else {
+                    self.supervisor.dispatch_one(spec);
+                }
+            }
             let mut reports = RoundReports {
                 observed_receipts: branches::requires_citation_sources(self.state)
                     .then(BTreeMap::new),
                 ..Default::default()
             };
-            drain_supervisor_until_idle(
+            let goal_stop = drain_supervisor_until_idle(
                 self.supervisor,
                 self.state,
                 &self.config.workspace_root,
@@ -451,6 +582,25 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
                     self.started,
                 );
                 self.supervisor.reclaim_resources(&lease.worker_id).await;
+                if let Some(session) = &mut self.state.boost {
+                    if let Some((snapshot, plan)) = self
+                        .supervisor
+                        .take_specialist_snapshot(&lease.worker_id)
+                        .await
+                    {
+                        session.history = snapshot;
+                        session.goal_plan = plan;
+                    }
+                    if let Some(worker) = self.supervisor.inspect(&lease.worker_id) {
+                        session.delivered = session
+                            .delivered
+                            .saturating_add(worker.work_steering_delivered)
+                            .min(session.steering.len());
+                        if !self.cancel.is_cancelled() {
+                            specialist::model_failure(self.state, &worker, self.emit);
+                        }
+                    }
+                }
             }
             // Reconcile direct writers once, before any isolated writes. On a
             // serialized run only direct leases exist and we scan after the loop.
@@ -460,9 +610,17 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
                     break;
                 }
             }
-            result = self
-                .publish_group(group, group_nodes, reports, progress)
-                .await;
+            result = if let Some(stop) = goal_stop {
+                Err(stop)
+            } else {
+                self.publish_group(group, group_nodes, reports, progress)
+                    .await
+            };
+            if self.state.is_boost() {
+                for lease in group {
+                    self.supervisor.forget_reclaimed(&lease.worker_id);
+                }
+            }
             if result.is_err() {
                 break;
             }

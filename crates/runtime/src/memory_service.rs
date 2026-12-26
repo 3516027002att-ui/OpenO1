@@ -355,7 +355,13 @@ impl MemoryService {
 
     /// Strict Chat-side `memory_recall` enforcing PRD §4.1 isolation:
     /// NEVER queries or resolves Work-only `ProjectMemory` entries!
-    pub async fn recall_for_chat(&self, mut req: RecallRequest) -> RuntimeResult<Vec<RecallHit>> {
+    pub async fn recall_for_chat(&self, req: RecallRequest) -> RuntimeResult<Vec<RecallHit>> {
+        self.recall_chat_page(req, 0).await
+    }
+
+    pub(crate) async fn recall_chat_page(
+        &self, mut req: RecallRequest, offset: usize,
+    ) -> RuntimeResult<Vec<RecallHit>> {
         req.entity_kinds
             .retain(|k| *k != RecallEntityKind::ProjectMemory);
         if req.entity_kinds.is_empty() {
@@ -370,7 +376,7 @@ impl MemoryService {
             let cleaned = r.trim().trim_matches(|c| c == '[' || c == ']');
             !cleaned.starts_with("pmem_")
         });
-        Ok(self.storage.memory().recall(req).await?)
+        Ok(self.storage.memory().recall_chat_page(req, offset).await?)
     }
 
     // -----------------------------------------------------------------------

@@ -2,9 +2,9 @@
 //! also an identity token: invalidation detaches it, so a late completion can
 //! never repopulate an edited or deleted branch. No lock spans an await.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-use openo1_core::{ContextManager, DEFAULT_COMPACTION_HIGH_WATER_BPS};
+use openo1_core::{ContextManager, DEFAULT_COMPACTION_HIGH_WATER_BPS, ModelClient};
 use openo1_protocol::ResponseItem;
 use openo1_storage::ChatNode;
 
@@ -15,6 +15,10 @@ pub(super) const KEEP_LAST_ITEMS: usize = 12;
 
 struct Entry {
     last_touched_ms: u64,
+    // The pool creates a new client per provider, model and configuration
+    // snapshot. A weak identity keeps neither credentials nor connections alive.
+    client: Weak<dyn ModelClient>,
+    model: String,
     slot: Arc<BranchSlot>,
 }
 
@@ -22,18 +26,34 @@ struct Entry {
 pub(super) struct BranchContextCache(Mutex<HashMap<(String, String), Entry>>);
 
 impl BranchContextCache {
-    pub(super) fn slot(&self, chat_id: &str, branch_id: &str) -> Arc<BranchSlot> {
+    pub(super) fn slot(
+        &self,
+        chat_id: &str,
+        branch_id: &str,
+        client: &Arc<dyn ModelClient>,
+        model: &str,
+        tool_scope: &str,
+    ) -> Arc<BranchSlot> {
         let key = (chat_id.to_owned(), branch_id.to_owned());
+        let client = Arc::downgrade(client);
         let now = now_epoch_ms();
         let mut index = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = index.get_mut(&key) {
+        if let Some(entry) = index.get_mut(&key)
+            && entry.client.ptr_eq(&client)
+            && entry.model == model
+            && entry.slot.tool_scope == tool_scope
+        {
             entry.last_touched_ms = now;
             return Arc::clone(&entry.slot);
         }
-        let evicted = if index.len() >= MAX_CACHED_BRANCH_CONTEXTS {
+        // A client or grant change detaches the whole slot, including full
+        // tool output. A late writer can only fill its own detached slot.
+        let evicted = if let Some(old) = index.remove(&key) {
+            Some(old)
+        } else if index.len() >= MAX_CACHED_BRANCH_CONTEXTS {
             let oldest = index
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_touched_ms)
@@ -42,11 +62,16 @@ impl BranchContextCache {
         } else {
             None
         };
-        let slot = Arc::new(BranchSlot::default());
+        let slot = Arc::new(BranchSlot {
+            tool_scope: tool_scope.to_owned(),
+            ..BranchSlot::default()
+        });
         index.insert(
             key,
             Entry {
                 last_touched_ms: now,
+                client,
+                model: model.to_owned(),
                 slot: Arc::clone(&slot),
             },
         );
@@ -74,7 +99,10 @@ struct History {
 }
 
 #[derive(Default)]
-pub(super) struct BranchSlot(Mutex<Option<History>>);
+pub(super) struct BranchSlot {
+    history: Mutex<Option<History>>,
+    pub(super) tool_scope: String,
+}
 
 impl BranchSlot {
     /// A failed, cancelled or unpersisted generation leaves the slot cold.
@@ -82,7 +110,7 @@ impl BranchSlot {
     pub(super) fn take_for_turn(&self, user: &ChatNode) -> Option<ContextManager> {
         let history = {
             let mut slot = self
-                .0
+                .history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let leaf = &slot.as_ref()?.leaf;
@@ -102,7 +130,7 @@ impl BranchSlot {
 
     pub(super) fn store(&self, leaf: String, context: ContextManager) {
         let previous = self
-            .0
+            .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace(History { leaf, context });
@@ -114,7 +142,7 @@ impl BranchSlot {
     pub(super) fn report_prompt(&self, expected_leaf: Option<&str>) -> Option<Vec<ResponseItem>> {
         let leaf = expected_leaf?;
         let slot = self
-            .0
+            .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let history = slot.as_ref().filter(|history| history.leaf == leaf)?;
@@ -127,9 +155,9 @@ impl BranchSlot {
             let mut preview = context.clone();
             drop(slot);
             preview.compact_if_needed(MAX_CHAT_HISTORY_TOKENS, KEEP_LAST_ITEMS);
-            return Some(preview.for_prompt());
+            return Some(preview.for_prompt_without_reasoning());
         }
-        Some(context.for_prompt())
+        Some(context.for_prompt_without_reasoning())
     }
 
     pub(super) fn advance_report(&self, expected_parent: Option<&str>, node: &ChatNode) {
@@ -137,7 +165,7 @@ impl BranchSlot {
             return;
         };
         let mut slot = self
-            .0
+            .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(history) = slot.as_mut().filter(|history| history.leaf == parent) {

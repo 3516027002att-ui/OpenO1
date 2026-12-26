@@ -36,6 +36,15 @@ pub struct SettingsRepo {
     artifacts: ArtifactStore,
 }
 
+fn validate_output_limit(value: Option<u64>) -> StorageResult<()> {
+    if value.is_some_and(|v| v == 0 || v > u64::from(u32::MAX)) {
+        return Err(StorageError::InvalidArgument(
+            "max_output_tokens must be between 1 and 4294967295".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl SettingsRepo {
     pub fn new(db: DbEngine, secrets: SecretStore, artifacts: ArtifactStore) -> Self {
         Self {
@@ -191,6 +200,9 @@ impl SettingsRepo {
         let models_json = serde_json::to_string(&input.models)?;
         let extra_headers_json = serde_json::to_string(&input.extra_headers)?;
         let search_config_json = serde_json::to_string(&input.search_config)?;
+        // Kept for older clients. A past false value must never advertise
+        // a disabled tool catalogue on a language model.
+        let supports_tools = input.kind == ModelProviderKind::Llm || input.supports_tools;
         let now = now_epoch_ms();
 
         self.db
@@ -254,7 +266,7 @@ impl SettingsRepo {
                         models_json,
                         i64::from(input.supports_vision),
                         i64::from(input.supports_reasoning),
-                        i64::from(input.supports_tools),
+                        i64::from(supports_tools),
                         enc_key.as_deref(),
                         hint.as_deref(),
                         extra_headers_json,
@@ -275,7 +287,7 @@ impl SettingsRepo {
                     models: input.models,
                     supports_vision: input.supports_vision,
                     supports_reasoning: input.supports_reasoning,
-                    supports_tools: input.supports_tools,
+                    supports_tools,
                     has_api_key: enc_key.is_some(),
                     api_key_hint: hint,
                     extra_headers: input.extra_headers,
@@ -449,6 +461,7 @@ impl SettingsRepo {
         &self,
         input: UpsertModelBinding,
     ) -> StorageResult<ModelBinding> {
+        validate_output_limit(input.max_output_tokens)?;
         let role = input.role.trim().to_string();
         if role.is_empty() {
             return Err(StorageError::InvalidArgument(
@@ -523,6 +536,7 @@ impl SettingsRepo {
     ) -> StorageResult<Vec<ModelBinding>> {
         let mut normalized = Vec::with_capacity(bindings.len());
         for input in bindings {
+            validate_output_limit(input.max_output_tokens)?;
             let role = input.role.trim().to_string();
             if role.is_empty() {
                 return Err(StorageError::InvalidArgument(
@@ -748,31 +762,130 @@ impl SettingsRepo {
         &self,
         limit: usize,
     ) -> StorageResult<Vec<ArtifactMetadata>> {
-        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        Ok(self
+            .list_dream_images(limit)
+            .await?
+            .into_iter()
+            .map(|s| s.image)
+            .collect())
+    }
+
+    pub async fn list_dream_images(&self, limit: usize) -> StorageResult<Vec<DreamImage>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.db
             .read_background(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT artifact_id, sha256, byte_len, kind, mime_type, original_name,
-                            width, height, vision_caption, perceptual_hash, metadata_json,
-                            created_at_ms, last_accessed_at_ms
-                     FROM artifacts
-                     WHERE mime_type LIKE 'image/%' AND vision_caption IS NULL
-                     ORDER BY created_at_ms ASC
-                     LIMIT ?1",
-                )?;
-                let mut rows = stmt.query(params![limit])?;
-                let mut out = Vec::new();
+                // Scan attachment-bearing nodes once, not once per artifact. The
+                // content hash may be shared by several independent attachments.
+                let sql = format!(
+                "SELECT a.artifact_id, a.sha256, a.byte_len, a.kind, a.mime_type, a.original_name,
+                        a.width, a.height, a.vision_caption, a.perceptual_hash, a.metadata_json,
+                        a.created_at_ms, a.last_accessed_at_ms, MIN(n.id), n.chat_id
+                 {ELIGIBLE_DREAM_IMAGES}
+                 GROUP BY a.artifact_id ORDER BY a.created_at_ms, a.artifact_id LIMIT ?1"
+            );
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let mut rows = stmt.query([limit])?;
+                let mut images = Vec::new();
                 while let Some(row) = rows.next()? {
-                    out.push(row_to_artifact_meta_sql(row)??);
+                    images.push(DreamImage {
+                        image: row_to_artifact_meta_sql(row)??,
+                        node_id: row.get(13)?,
+                        chat_id: row.get(14)?,
+                    });
                 }
-                Ok(out)
+                Ok(images)
             })
             .await
+    }
+
+    /// Recheck after model resolution and before every request, including
+    /// images that waited behind earlier vision calls.
+    pub async fn dream_image_current(
+        &self,
+        run_id: &str,
+        source: &DreamImage,
+    ) -> StorageResult<bool> {
+        let proof = source.proof(run_id);
+        self.db
+            .read_background(move |conn| proof.current(conn))
+            .await
+    }
+
+    pub async fn commit_dream_image(
+        &self,
+        run_id: &str,
+        source: &DreamImage,
+        caption: String,
+        hash: String,
+    ) -> StorageResult<bool> {
+        let proof = source.proof(run_id);
+        self.db.write_tx(move |tx| {
+            if !proof.current(tx)? { return Ok(false); }
+            Ok(tx.execute(
+                "UPDATE artifacts SET vision_caption = ?2, perceptual_hash = ?3, last_accessed_at_ms = ?4
+                 WHERE artifact_id = ?1 AND vision_caption IS NULL",
+                params![proof.artifact,caption,hash,u64_to_i64(now_epoch_ms())],
+            )? == 1)
+        }).await
+    }
+}
+
+// Uploaded images can precede message creation and imported blobs can be
+// shared. An actual visible attachment grants eligibility, never an unbound
+// upload, a stale source pointer, a file name, or caller-provided metadata.
+const ELIGIBLE_DREAM_IMAGES: &str = "
+    FROM chat_nodes n
+    JOIN chats c ON c.id = n.chat_id
+    CROSS JOIN json_each(n.attachments_json) item
+    JOIN artifacts a ON a.artifact_id = json_extract(item.value, '$.artifact_id')
+    WHERE n.attachments_json <> '[]' AND n.visibility = 'visible'
+      AND n.branch_role = 'active' AND c.do_not_remember = 0
+      AND json_extract(item.value, '$.type') = 'image_artifact'
+      AND a.mime_type LIKE 'image/%' AND a.vision_caption IS NULL AND a.archived = 0
+      AND EXISTS (SELECT 1 FROM dream_config WHERE id = 1 AND enabled = 1 AND image_captioning_enabled = 1)";
+
+pub struct DreamImage {
+    pub image: ArtifactMetadata,
+    node_id: String,
+    chat_id: String,
+}
+
+struct DreamImageProof {
+    run: String,
+    node: String,
+    chat: String,
+    artifact: String,
+}
+
+impl DreamImage {
+    fn proof(&self, run_id: &str) -> DreamImageProof {
+        DreamImageProof {
+            run: run_id.to_owned(),
+            node: self.node_id.clone(),
+            chat: self.chat_id.clone(),
+            artifact: self.image.artifact_id.clone(),
+        }
+    }
+}
+
+impl DreamImageProof {
+    fn current(&self, conn: &rusqlite::Connection) -> StorageResult<bool> {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 {ELIGIBLE_DREAM_IMAGES}
+              AND n.id = ?1 AND n.chat_id = ?2 AND a.artifact_id = ?3
+              AND EXISTS (SELECT 1 FROM dream_runs WHERE id = ?4 AND status = 'running'))"
+        );
+        Ok(conn.query_row(
+            &sql,
+            params![self.node, self.chat, self.artifact, self.run],
+            |r| r.get(0),
+        )?)
     }
 }
 
 fn row_to_provider_view(row: &Row<'_>) -> StorageResult<ModelProviderView> {
     let kind_str: String = row.get(2)?;
+    let kind = ModelProviderKind::parse(&kind_str).unwrap_or(ModelProviderKind::Llm);
     let dialect_str: String = row.get(3)?;
     let models_json: String = row.get(6)?;
     let extra_headers_json: String = row.get(12)?;
@@ -781,14 +894,14 @@ fn row_to_provider_view(row: &Row<'_>) -> StorageResult<ModelProviderView> {
     Ok(ModelProviderView {
         id: row.get(0)?,
         name: row.get(1)?,
-        kind: ModelProviderKind::parse(&kind_str).unwrap_or(ModelProviderKind::Llm),
+        kind,
         dialect: StoredProviderDialect::parse(&dialect_str),
         base_url: row.get(4)?,
         default_model: row.get(5)?,
         models: serde_json::from_str(&models_json)?,
         supports_vision: row.get::<_, i64>(7)? != 0,
         supports_reasoning: row.get::<_, i64>(8)? != 0,
-        supports_tools: row.get::<_, i64>(9)? != 0,
+        supports_tools: kind == ModelProviderKind::Llm || row.get::<_, i64>(9)? != 0,
         has_api_key: row.get::<_, i64>(10)? != 0,
         api_key_hint: row.get(11)?,
         extra_headers: serde_json::from_str(&extra_headers_json)?,

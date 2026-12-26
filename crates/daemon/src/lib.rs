@@ -162,6 +162,11 @@ impl DaemonServer {
         // 3. Open local sovereign SQLite + ArtifactStore and initialize domain runtime.
         let storage = Storage::open_in_dir(&config.home_dir)
             .with_context(|| format!("failed to open storage in {}", config.home_dir.display()))?;
+        // The exclusive daemon lock guarantees no other live session owns these rows.
+        storage.chats().purge_temporary_chats().await
+            .context("failed to clear interrupted temporary chats")?;
+        storage.chats().backfill_chat_titles().await
+            .context("failed to fill missing chat titles")?;
         let runtime_cfg = RuntimeConfig {
             home_dir: config.home_dir.clone(),
             event_ring_capacity: config.event_ring_capacity,

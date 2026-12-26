@@ -507,6 +507,7 @@ async fn http_wire_adapters_responses_and_chat_completions_sse() {
     let out = resp_client
         .generate(
             ModelRequest {
+                session_scope: None,
                 model: "gpt-5.2-codex".into(),
                 instructions: "be helpful".into(),
                 input: vec![ResponseItem::message(Role::User, "hi")],
@@ -515,6 +516,7 @@ async fn http_wire_adapters_responses_and_chat_completions_sse() {
                 max_output_tokens: Some(256),
                 reasoning_effort: Some(openo1_protocol::ReasoningEffort::Medium),
                 temperature: None,
+                sampling_defaults: None,
             },
             Some(Arc::new(move |d| {
                 if let Ok(mut guard) = deltas_cb.try_lock() {
@@ -545,7 +547,7 @@ async fn http_wire_adapters_responses_and_chat_completions_sse() {
         let parsed: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["stream"], true);
         assert_eq!(parsed["messages"][0]["role"], "system");
-        assert!(parsed.get("reasoning_effort").is_none());
+        assert_eq!(parsed["reasoning_effort"], "high");
         assert!(parsed.get("max_completion_tokens").is_none());
 
         let sse = concat!(
@@ -570,12 +572,15 @@ async fn http_wire_adapters_responses_and_chat_completions_sse() {
         socket.write_all(&sse.as_bytes()[split_at..]).await.unwrap();
     });
 
-    let chat_client = ChatCompletionsClient::new(ProviderConfig::new(
-        format!("http://{chat_addr}/v1"),
-        "test-key",
-        "deepseek-reasoner",
-        WireApi::ChatCompletions,
-    ))
+    let chat_client = ChatCompletionsClient::new(
+        ProviderConfig::new(
+            format!("http://{chat_addr}/v1"),
+            "test-key",
+            "deepseek-reasoner",
+            WireApi::ChatCompletions,
+        )
+        .with_dialect(openo1_protocol::ProviderDialect::DeepSeek),
+    )
     .unwrap();
     let chat_specs: Vec<ToolSpec> = build_default_registry(ApplyPatchMode::Function).specs();
     let reasoning_deltas = Arc::new(tokio::sync::Mutex::new(String::new()));
@@ -583,6 +588,7 @@ async fn http_wire_adapters_responses_and_chat_completions_sse() {
     let chat_out = chat_client
         .generate_with_reasoning(
             ModelRequest {
+                session_scope: None,
                 model: "deepseek-reasoner".into(),
                 instructions: "sys".into(),
                 input: vec![ResponseItem::message(Role::User, "read a.txt")],
@@ -591,6 +597,7 @@ async fn http_wire_adapters_responses_and_chat_completions_sse() {
                 max_output_tokens: Some(512),
                 reasoning_effort: Some(openo1_protocol::ReasoningEffort::High),
                 temperature: Some(0.2),
+                sampling_defaults: None,
             },
             None,
             Some(Arc::new(move |d| {
@@ -620,6 +627,159 @@ async fn http_wire_adapters_responses_and_chat_completions_sse() {
 
     // Suppress unused Duration warning if timeout not needed
     let _ = Duration::from_secs(1);
+}
+
+#[tokio::test]
+async fn http_wire_adapters_public_reasoning_is_live_only() {
+    // An array is an SSE transcript. An object is a complete JSON reply.
+    async fn check(wire: WireApi, reply: Value, expected: &str) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = read_http_request(&mut socket).await;
+            assert!(!body.contains("encrypted_content"));
+            let (mime, payload) = if let Some(events) = reply.as_array() {
+                let mut data = events
+                    .iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .collect::<String>();
+                data.push_str("data: [DONE]\n\n");
+                ("text/event-stream", data)
+            } else {
+                ("application/json", reply.to_string())
+            };
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            socket.write_all(http.as_bytes()).await.unwrap();
+        });
+        let config = ProviderConfig::new(format!("http://{addr}/v1"), "local", "alias", wire);
+        let client: Box<dyn ModelClient> = match wire {
+            WireApi::Responses => Box::new(ResponsesApiClient::new(config).unwrap()),
+            WireApi::ChatCompletions => Box::new(ChatCompletionsClient::new(config).unwrap()),
+        };
+        let display = Arc::new(std::sync::Mutex::new(String::new()));
+        let updates = display.clone();
+        let out = client
+            .generate_with_reasoning(
+                ModelRequest::new(
+                    "alias",
+                    "",
+                    vec![ResponseItem::message(Role::User, "hi")],
+                    vec![],
+                ),
+                None,
+                Some(Arc::new(move |delta| {
+                    updates.lock().unwrap().push_str(&delta)
+                })),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(*display.lock().unwrap(), expected);
+        assert_eq!(out.items.len(), 1);
+        assert_eq!(out.items[0].message_text().as_deref(), Some("正文"));
+    }
+
+    let reasoning = json!({
+        "type":"reasoning", "encrypted_content":"ignored", "content":[{"text":"ignored"}],
+        "summary":[
+            {"type":"summary_text","text":"公开摘要"},
+            {"type":"summary_text","text":"第二段"},
+            {"type":"summary_text","text":"ignored","hidden":true},
+            {"type":"reasoning_text","text":"ignored"}
+        ]
+    });
+    let answer = json!({"type":"message","role":"assistant","content":[
+        {"type":"output_text","text":"正文"},
+        {"type":"reasoning_text","text":"ignored"}
+    ]});
+    let response = json!({"status":"completed","output":[reasoning,answer]});
+    let completed = json!({"type":"response.completed","response":response});
+    check(
+        WireApi::Responses,
+        json!([
+            {"type":"response.reasoning.delta","delta":"ignored"},
+            {"type":"response.reasoning_summary_text.delta","delta":"ignored","private":true},
+            {"type":"response.reasoning_summary_text.delta","delta":"公开"},
+            {"type":"response.reasoning_summary_text.done","text":"公开摘要"},
+            {"type":"response.reasoning_summary_part.done","part":reasoning["summary"][0]},
+            {"type":"response.output_item.done","item":reasoning},
+            completed
+        ]),
+        "公开摘要\n第二段",
+    )
+    .await;
+    check(WireApi::Responses, json!([completed]), "公开摘要\n第二段").await;
+    check(
+        WireApi::Responses,
+        json!([{"type":"response.completed","response":response,"private":true}]),
+        "",
+    )
+    .await;
+    check(WireApi::Responses, response, "公开摘要\n第二段").await;
+
+    let chat = json!({
+        "role":"assistant","reasoning":"ignored","reasoning_content":"duplicate",
+        "reasoning_details":[
+            {"type":"reasoning.text","text":"duplicate","signature":"ignored"},
+            {"type":"reasoning.summary","summary":"公开摘要"},
+            {"type":"reasoning.summary","summary":"ignored","visibility":"private"},
+            {"type":"reasoning.encrypted","data":"ignored"}
+        ],
+        "content":"正文"
+    });
+    check(
+        WireApi::ChatCompletions,
+        json!({"choices":[{"message":chat,"finish_reason":"stop"}]}),
+        "公开摘要",
+    )
+    .await;
+    check(
+        WireApi::ChatCompletions,
+        json!([
+            {"choices":[{"delta":{"reasoning_content":"ignored"},"hidden":true}]},
+            {"choices":[{"delta":{"reasoning_content":"ignored","reasoning_details":[
+                {"type":"reasoning.encrypted","data":"ignored"}
+            ]}}]},
+            {"choices":[{"delta":{"reasoning_details":[
+                {"type":"reasoning.text","text":"公开","signature":"ignored"}
+            ]}}]},
+            {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"文本"}]}}]},
+            {"choices":[{"delta":{"reasoning_content":"duplicate","content":"正文"},"finish_reason":"stop"}]}
+        ]),
+        "公开文本",
+    ).await;
+    check(
+        WireApi::ChatCompletions,
+        json!({"choices":[{"message":{
+            "reasoning_details":[],"reasoning_content":"公开文本","content":"正文"
+        },"finish_reason":"stop"}]}),
+        "公开文本",
+    )
+    .await;
+    check(
+        WireApi::ChatCompletions,
+        json!([
+            {"choices":[{"delta":{"reasoning":"ignored","private":true}}]},
+            {"choices":[{"delta":{"reasoning":{"text":"ignored"}}}]},
+            {"choices":[{"delta":{"reasoning_content":"  ","reasoning":"第一段"}}]},
+            {"choices":[{"delta":{"reasoning":"\n"}}]},
+            {"choices":[{"delta":{"reasoning":"第二段","reasoning_content":"duplicate"}}]},
+            {"choices":[{"delta":{"content":"正文"},"finish_reason":"stop"}]}
+        ]),
+        "第一段\n第二段",
+    )
+    .await;
+    check(
+        WireApi::ChatCompletions,
+        json!({"choices":[{"message":{"reasoning":"公开文本","content":"正文"},"finish_reason":"stop"}]}),
+        "公开文本",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -688,11 +848,12 @@ async fn turn_hook_appends_runtime_receipt_footer_to_model_visible_output() {
             approval_policy: ApprovalPolicy::Never,
             sandbox_policy: SandboxPolicy::default(),
             truncation_policy: TruncationPolicy::default(),
-            max_turns: 4,
+            max_turns: Some(4),
             max_history_tokens: 100_000,
             max_output_tokens: None,
             reasoning_effort: None,
             temperature: None,
+            sampling_defaults: None,
             model_client: mock.clone(),
             runtime,
             history: Arc::new(Mutex::new(ContextManager::new())),

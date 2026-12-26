@@ -73,6 +73,12 @@ impl<F: Fn(EventMsg)> WorkflowTurn<'_, F> {
             Err((reason, message)) => {
                 self.supervisor.cancel_all();
                 self.supervisor.reclaim_all().await;
+                if !self.workspace_review_required && matches!(reason, TurnAbortReason::GoalBlocked | TurnAbortReason::GoalStalled) {
+                    // Retain the last accepted stage prefix as Running. Marking
+                    // the root Failed would make an unchanged workspace
+                    // ineligible for explicit resume.
+                    return Err(RunStop::goal(reason, message));
+                }
                 let mut running: Vec<_> = self
                     .state
                     .workflow_invocations
@@ -238,6 +244,7 @@ impl<F: Fn(EventMsg)> WorkflowTurn<'_, F> {
         }
         let mut reserved: Vec<String> = vec![];
         let mut requests = vec![];
+        let grant = merge::LeaseGrant::capture(self.config, self.supervisor.work_permissions());
         for job in jobs.iter_mut() {
             let pkt = &mut job.packet;
             pkt.budget_slice.max_tokens = tokens;
@@ -265,12 +272,12 @@ impl<F: Fn(EventMsg)> WorkflowTurn<'_, F> {
                 worker_id: wid,
                 route_id: pkt.route_id.clone(),
                 writable_paths: pkt.tool_scope.writable_paths.clone(),
-                read_only: pkt.tool_scope.read_only_only,
+                read_only: pkt.tool_scope.read_only_only || !grant.writable,
             });
         }
-        let result = match self.leases.acquire_batch_leases(&requests) {
+        let result = match self.leases.acquire_scoped_leases(&requests, grant.allow_git) {
             Ok(leases) => {
-                let result = self.execute_leased(jobs, &leases).await;
+                let result = self.execute_leased(jobs, &leases, &grant).await;
                 for lease in &leases {
                     self.leases.release_lease(lease);
                 }
@@ -319,6 +326,7 @@ impl<F: Fn(EventMsg)> WorkflowTurn<'_, F> {
         &mut self,
         jobs: &[WorkflowJob],
         leases: &[WorkspaceLease],
+        grant: &merge::LeaseGrant,
     ) -> Result<(), Failure> {
         let size = if leases.iter().any(|l| l.serialize_execution) {
             1
@@ -331,10 +339,11 @@ impl<F: Fn(EventMsg)> WorkflowTurn<'_, F> {
                 return Err(interrupted());
             }
             self.nodes(group, PlanNodeStatus::Running)?;
-            if let Err(failure) = self.group(group, spaces).await {
+            if let Err(failure) = self.group(group, spaces, grant).await {
                 // Snapshots belong to the whole batch. Restoring one here would
                 // erase successful earlier jobs and unrelated workspace edits.
-                self.workspace_review_required |= failure.0 != TurnAbortReason::Interrupted
+                self.workspace_review_required |= !matches!(failure.0,
+                    TurnAbortReason::Interrupted | TurnAbortReason::GoalBlocked | TurnAbortReason::GoalStalled)
                     && spaces.iter().any(|lease| lease.serialize_execution);
                 if let Err((_, message)) = self.nodes(group, PlanNodeStatus::Failed) {
                     (self.emit)(EventMsg::Error { message });
@@ -372,6 +381,7 @@ impl<F: Fn(EventMsg)> WorkflowTurn<'_, F> {
         &mut self,
         jobs: &[WorkflowJob],
         leases: &[WorkspaceLease],
+        grant: &merge::LeaseGrant,
     ) -> Result<(), Failure> {
         let has_non_worktree_writer = jobs.iter().zip(leases).any(|(job, lease)| {
             !job.packet.tool_scope.read_only_only
@@ -432,7 +442,9 @@ impl<F: Fn(EventMsg)> WorkflowTurn<'_, F> {
                 } => {
                     *self.usage += outcome.usage;
                     *self.calls += outcome.tool_calls_count;
-                    if !outcome.completed {
+                    if let Some(stop) = worker_goal_stop(&outcome) {
+                        failure.get_or_insert(stop);
+                    } else if !outcome.completed {
                         failure.get_or_insert((
                             outcome.abort_reason.unwrap_or(TurnAbortReason::Error),
                             format!("workflow worker {worker_id} failed"),
@@ -488,7 +500,7 @@ impl<F: Fn(EventMsg)> WorkflowTurn<'_, F> {
             commit_worker_budget(self.supervisor, id, id, self.state, self.started);
             self.supervisor.reclaim_resources(id).await;
         }
-        if failure.is_none() && self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() {
             failure = Some(interrupted());
         }
         if let Some(err) = failure {
@@ -563,7 +575,7 @@ impl<F: Fn(EventMsg)> WorkflowTurn<'_, F> {
             None
         };
         drop(after);
-        let mut progress = merge::MergeProgress::default();
+        let mut progress = merge::MergeProgress::new(grant);
         for lease in leases {
             let published = progress
                 .publish(

@@ -306,6 +306,79 @@ pub(crate) struct ProReportSources {
     pub(crate) evidence_ids: Vec<String>,
 }
 
+/// Only ordinary delegated Boost runs have a specialist session. The stable
+/// worker name is separate from the per-attempt node, receipt and approval IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BoostSession {
+    pub worker_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<openo1_protocol::reasoning::SamplingSnapshot>,
+    pub reason: String,
+    pub background: String,
+    /// Pre-routing checkpoints stored a composite prompt, including memory.
+    #[serde(default)]
+    pub legacy_prompt: bool,
+    #[serde(default)]
+    pub restart_required: bool,
+    #[serde(default)]
+    pub last_restart: Option<String>,
+    pub history: crate::store::ContextSnapshot,
+    /// Accepted tool state survives compaction and a fresh specialist lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_plan: Option<openo1_protocol::UpdatePlanArgs>,
+    pub report_id: Option<String>,
+    pub repair_reason: Option<String>,
+    pub stop_reason: Option<String>,
+    pub gaps: Vec<String>,
+    pub stagnant_rounds: usize,
+    pub seen_fingerprints: BTreeSet<String>,
+    pub seen_evidence: BTreeSet<String>,
+    pub resolved_blockers: usize,
+    /// Acknowledged on resume but still unresolved until the independent
+    /// verifier checks the corresponding blocker against the current work.
+    #[serde(default)]
+    pub recheck_blockers: BTreeSet<String>,
+    pub steering: Vec<String>,
+    pub delivered: usize,
+    pub verified: bool,
+}
+
+impl BoostSession {
+    pub fn new(
+        goal: &ImmutableGoal,
+        reason: String,
+        background: String,
+        fingerprint: String,
+    ) -> Self {
+        let role = crate::BoostRoute::from_goal(goal)
+            .specialist()
+            .unwrap_or(WorkerArchetype::Investigator);
+        Self {
+            worker_id: format!("w_{}_boost", role.as_str()),
+            sampling: None,
+            reason,
+            background,
+            legacy_prompt: false,
+            restart_required: false,
+            last_restart: None,
+            history: Default::default(),
+            goal_plan: None,
+            report_id: None,
+            repair_reason: None,
+            stop_reason: None,
+            gaps: Vec::new(),
+            stagnant_rounds: 0,
+            seen_fingerprints: BTreeSet::from([fingerprint]),
+            seen_evidence: BTreeSet::new(),
+            resolved_blockers: 0,
+            recheck_blockers: BTreeSet::new(),
+            steering: Vec::new(),
+            delivered: 0,
+            verified: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedState {
     pub run_id: String,
@@ -324,6 +397,8 @@ pub struct SharedState {
     pub reports: Vec<WorkerReport>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) pro_report_sources: BTreeMap<String, ProReportSources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) boost: Option<Box<BoostSession>>,
     pub verdicts: Vec<VerificationVerdict>,
     pub blockers: BTreeMap<String, BlockerRecord>,
     pub negative_memory: Vec<NegativeMemoryEntry>,
@@ -351,6 +426,9 @@ pub struct SharedState {
     pub accumulated_tool_calls: usize,
     #[serde(default)]
     pub file_change_ledger: WorkFileChangeLedger,
+    /// Monotonic Work project authority. AGENTS.md is never checkpointed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) work_project_policy: Option<openo1_protocol::CapabilityPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_checkpoint: Option<Box<crate::workflow::WorkflowCheckpoint>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -401,6 +479,7 @@ impl SharedState {
             evidence: BTreeMap::new(),
             reports: Vec::new(),
             pro_report_sources: BTreeMap::new(),
+            boost: None,
             verdicts: Vec::new(),
             blockers: BTreeMap::new(),
             negative_memory: Vec::new(),
@@ -419,9 +498,43 @@ impl SharedState {
             accumulated_usage: TokenUsage::default(),
             accumulated_tool_calls: 0,
             file_change_ledger,
+            work_project_policy: None,
             workflow_checkpoint: None,
             workflow_invocations: BTreeMap::new(),
         }
+    }
+
+    pub fn is_boost(&self) -> bool {
+        self.boost.is_some()
+            && self.profile.kind == openo1_protocol::OrchestrationProfileKind::Boost
+            && self.workflow_checkpoint.is_none()
+    }
+
+    pub fn boost_gaps(&self) -> Option<&[String]> {
+        self.boost.as_ref().map(|session| session.gaps.as_slice())
+    }
+
+    pub(crate) fn specialist_report(&self) -> Option<&WorkerReport> {
+        let session = self.boost.as_deref()?;
+        let id = session.report_id.as_ref()?;
+        self.reports.last().filter(|r| {
+            &r.report_id == id
+                && r.worker_id == session.worker_id
+                && r.route_id == self.active_route_id
+                && Some(r.archetype) == crate::BoostRoute::from_goal(&self.goal).specialist()
+                && self.pro_report_sources.contains_key(id)
+        })
+    }
+
+    pub(crate) fn active_counterexamples(&self) -> impl Iterator<Item = &EvidenceItem> {
+        let route = self.active_route();
+        let single_route = self.is_boost();
+        self.evidence.values().filter(move |ev| {
+            route.is_some_and(|route| matches!(&ev.kind,
+                EvidenceKind::Counterexample { target_hypothesis, .. }
+                if single_route || target_hypothesis == &route.hypothesis || target_hypothesis == &route.route_id
+                    || self.claims.contains_key(target_hypothesis)))
+        })
     }
 
     pub fn reasoning_tree(&self) -> &ReasoningTree {

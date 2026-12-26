@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::RwLock as StdRwLock;
 use std::sync::atomic::AtomicU16;
 use std::sync::atomic::AtomicU64;
@@ -11,6 +12,7 @@ use async_trait::async_trait;
 use openo1_core::ApprovalBroker;
 use openo1_core::ApprovalContext;
 use openo1_core::ApprovalResolveResult;
+use openo1_heraclitus::{BoostInput, BoostRoute, IntakeTriage};
 use openo1_heraclitus::CheckpointBinding;
 use openo1_heraclitus::CheckpointMeta;
 use openo1_heraclitus::CheckpointStore;
@@ -19,6 +21,7 @@ use openo1_heraclitus::HeraclitusEngine;
 use openo1_heraclitus::HeraclitusEngineConfig;
 use openo1_heraclitus::HeraclitusRunOutcome;
 use openo1_heraclitus::PreparedWorkResume;
+use openo1_heraclitus::ResumeCheckpoint;
 use openo1_heraclitus::ResumeError;
 use openo1_heraclitus::ResumeOptions;
 use openo1_heraclitus::ReviewedCheckpoint;
@@ -37,9 +40,11 @@ use openo1_protocol::EventMsg;
 use openo1_protocol::EventScope;
 use openo1_protocol::OrchestrationProfileKind;
 use openo1_protocol::PendingApprovalView;
+use openo1_protocol::{PermissionTier, WorkIntent};
 use openo1_protocol::ReasoningEffort;
 use openo1_protocol::ReviewDecision;
 use openo1_protocol::TokenUsage;
+use openo1_protocol::WorkModelSelection;
 use openo1_protocol::WorkerControlAction;
 use openo1_storage::CreateWork;
 use openo1_storage::FileChangeKind as StorageFileChangeKind;
@@ -54,6 +59,7 @@ use openo1_storage::WorkRecord;
 use openo1_storage::WorkStatus;
 use openo1_storage::WorksRepo;
 use openo1_storage::WorkspaceMode;
+use openo1_storage::repo::works::workspace::{PermissionParent, WorkPermissions, WorkWorkspace, WorkspaceOrigin};
 use openo1_tools::BinaryArtifactWriter;
 use openo1_tools::CapabilityRegistry;
 use openo1_tools::ConcurrencyDomain;
@@ -74,6 +80,21 @@ use crate::error::RuntimeResult;
 use crate::event_bus::EventBus;
 use crate::lifecycle::{RuntimeLifecycle, TaskPermit};
 use crate::model_pool::ModelPool;
+use crate::model_pool::WorkModelPath;
+use crate::model_pool::WorkModels;
+
+mod permissions;
+mod project_memory;
+mod workspace;
+
+/// Keep stored tiers and their aliases readable. Only an explicit request
+/// should fail here. Obsolete desktop defaults are handled separately.
+pub(crate) fn require_available_tier(tier: Option<OrchestrationProfileKind>) -> RuntimeResult<()> {
+    if tier == Some(OrchestrationProfileKind::Pro) {
+        return Err(RuntimeError::WorkTierLocked);
+    }
+    Ok(())
+}
 
 /// Explicit dispatch specification curated by Chat (or user) when spawning a Work.
 /// Enforces PRD §4.1 strict memory isolation: Work NEVER reads global personal memory.
@@ -94,6 +115,9 @@ pub struct WorkDispatchSpec {
 /// Request payload for `POST /v1/works` and Chat's `spawn_work` tool.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StartWorkRequest {
+    /// Only the in-process Chat dispatcher supplies the observed source scope.
+    #[serde(skip)]
+    pub(crate) expected_parent_project: Option<Option<String>>,
     #[serde(default)]
     pub project_id: Option<String>,
     #[serde(default)]
@@ -108,12 +132,22 @@ pub struct StartWorkRequest {
     #[serde(default)]
     pub dispatch_spec: Option<WorkDispatchSpec>,
     #[serde(default)]
-    /// Omitted inherits the parent Chat's tier. Explicit Standard is an override.
+    /// An explicit choice applies to this task only. Otherwise use desktop preferences.
     pub execution_tier: Option<OrchestrationProfileKind>,
     #[serde(default)]
-    pub reasoning_effort: Option<ReasoningEffort>,
+    pub permission_tier: Option<PermissionTier>,
+    /// Explicitly opt into a specific Boost path. Other tiers reject this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boost_route: Option<BoostRoute>,
+    /// When set, every worker in this Work uses this model, also on resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<WorkModelSelection>,
     #[serde(default)]
-    pub budget_mode: BudgetMode,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Omission and null mean unlimited on every route. Persist the resolved
+    /// mode so a resume never needs to infer it from the tier or token count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_mode: Option<BudgetMode>,
     #[serde(default)]
     pub callback_policy: WorkCallbackPolicy,
     #[serde(default)]
@@ -262,11 +296,68 @@ pub trait WorkCompletionObserver: Send + Sync {
 
 struct ActiveWorkHandle {
     instance_id: u64,
+    permissions: Arc<permissions::LiveWork>,
     batch_id: Option<String>,
     cancel: CancellationToken,
-    worker_control_tx: mpsc::UnboundedSender<(String, WorkerControlAction)>,
-    inject_tx: mpsc::UnboundedSender<WorkInjection>,
+    worker_control_tx: Option<mpsc::UnboundedSender<(String, WorkerControlAction)>>,
+    progress: Arc<StdMutex<WorkProgress>>,
     done_rx: watch::Receiver<bool>,
+}
+
+/// Per execution, never shared with a resumed instance of the same Work.
+/// The lock orders successful sends and their queued event before the bridge
+/// can acknowledge them. No durable publication or await occurs under it.
+#[derive(Default)]
+struct WorkProgress {
+    inject_tx: Option<mpsc::UnboundedSender<WorkInjection>>,
+    steering_scope: Option<EventScope>,
+    single_agent: bool,
+    boost: bool,
+    queued: u64,
+    delivered: u64,
+    latest: Option<Box<EventMsg>>,
+    verification: Option<(Box<EventMsg>, Option<u64>)>,
+}
+
+impl WorkProgress {
+    fn observe(&mut self, event: &EventMsg) {
+        let Some(id) = self.steering_scope.as_ref().and_then(|s| s.work_id.as_ref()) else {
+            return;
+        };
+        match event {
+            EventMsg::BoostProgress { run_id, .. } if self.boost && run_id == id => {
+                self.latest = Some(Box::new(event.clone()));
+            }
+            EventMsg::VerificationRecorded { run_id, .. } if self.boost && run_id == id => {
+                let round = match self.latest.as_deref() {
+                    Some(EventMsg::BoostProgress { round, .. }) => Some(*round),
+                    _ => None,
+                };
+                self.verification = Some((Box::new(event.clone()), round));
+            }
+            EventMsg::WorkSteering { run_id, status, count }
+                if run_id == id && status == "delivered" =>
+            {
+                self.delivered = self.delivered.saturating_add(*count);
+            }
+            _ => {}
+        }
+    }
+
+    fn write_result(self, result: &mut Value) {
+        if let Some(latest) = self.latest {
+            result["boost_progress"] = json!(latest);
+        }
+        if let Some((check, round)) = self.verification {
+            let mut verification = json!(check);
+            verification["round"] = json!(round);
+            result["verification"] = verification;
+        }
+        result["steering"] = json!({
+            "delivered": self.delivered,
+            "undelivered": self.queued.saturating_sub(self.delivered),
+        });
+    }
 }
 
 enum WorkSlotState {
@@ -353,7 +444,7 @@ impl Drop for WorkSlotGuard {
     }
 }
 
-/// Daemon-level concurrent Work orchestrator (`Standard`, `Boost`, `Pro`, `Workflow`),
+/// Daemon-level concurrent Work orchestrator (`Standard`, `Boost`, `Workflow`),
 /// rehydratable multi-client approvals sync, CAS diff/rollback, and desktop emergency stop.
 ///
 /// **Type-Level Memory Isolation (PRD §4.1)**:
@@ -361,6 +452,7 @@ impl Drop for WorkSlotGuard {
 /// and `WorksRepo` — it has NO field or reference to `MemoryRepo` or `ChatsRepo`, making it
 /// impossible at compile time for any Work to access global personal memory.
 pub struct WorkManager {
+    pub questions: Arc<crate::interactions::Questions>,
     pub(crate) lifecycle: Arc<RuntimeLifecycle>,
     projects_repo: ProjectsRepo,
     works_repo: WorksRepo,
@@ -390,6 +482,7 @@ impl WorkManager {
         daemon_loopback_port: Arc<AtomicU16>,
     ) -> Arc<Self> {
         let mgr = Arc::new(Self {
+            questions: Arc::new(crate::interactions::Questions::new(Arc::clone(&event_bus))),
             lifecycle: RuntimeLifecycle::new(),
             projects_repo,
             works_repo,
@@ -515,6 +608,11 @@ impl WorkManager {
         patch: UpdateWorkState,
     ) -> RuntimeResult<WorkRecord> {
         let work = self.works_repo.update_work_state(work_id, patch).await?;
+        self.publish_status(&work).await;
+        Ok(work)
+    }
+
+    async fn publish_status(&self, work: &WorkRecord) {
         self.publish_work_state(
             &work.id,
             work.project_id.clone(),
@@ -522,7 +620,6 @@ impl WorkManager {
             work.status,
         )
         .await;
-        Ok(work)
     }
 
     pub fn active_work_count(&self) -> usize {
@@ -611,6 +708,22 @@ impl WorkManager {
             })
     }
 
+    /// Admission counts belong to this running instance only. A pending
+    /// instruction still has time to be delivered until the instance stops.
+    pub(crate) fn live_steering(&self, work_id: &str) -> Option<Value> {
+        let progress = {
+            let works = self.active_works.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(&works.get(work_id)?.running()?.progress)
+        };
+        let progress = progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        progress.steering_scope.as_ref()?;
+        Some(json!({
+            "queued": progress.queued,
+            "delivered": progress.delivered,
+            "pending": progress.queued.saturating_sub(progress.delivered),
+        }))
+    }
+
     /// Waits for a running Work to reach completion (primarily for embedded CLI/test integration).
     pub async fn wait_for_work(&self, work_id: &str) -> RuntimeResult<WorkRecord> {
         let maybe_rx = {
@@ -639,17 +752,31 @@ impl WorkManager {
 
     pub(crate) async fn start_creation(
         self: &Arc<Self>,
-        req: StartWorkRequest,
+        mut req: StartWorkRequest,
     ) -> RuntimeResult<WorkStart> {
         // Resolve the project and model under admission. The slot acquires
         // its own permit only after preflight, before writing a Work row.
         let _preflight = self.lifecycle.admit()?;
-        if req.prompt.trim().is_empty() {
+        // Check before /plan can switch the request to its read-only route.
+        require_available_tier(req.execution_tier)?;
+        if req.prompt.trim().is_empty() || WorkIntent::parse(&req.prompt).is_some_and(|(_, body)| body.is_empty()) {
             return Err(RuntimeError::InvalidArgument(
                 "work prompt cannot be empty".to_string(),
             ));
         }
 
+        self.resolve_preferences(&mut req).await?;
+        let intent = WorkIntent::parse(&req.prompt).map(|pair| pair.0);
+        if intent == Some(WorkIntent::Plan) {
+            if req.workflow_json.is_some() || req.boost_route.is_some() {
+                return Err(RuntimeError::InvalidArgument(
+                    "只读规划不能同时指定可执行工作流或专员路线。".into(),
+                ));
+            }
+            // A plan has no execution phase, worker lease or merge. This
+            // one-off route never writes back to the user's Work settings.
+            req.execution_tier = Some(OrchestrationProfileKind::Standard);
+        }
         let project = match req.project_id.as_deref() {
             Some(pid) => Some(self.projects_repo.get_project(pid).await?.ok_or_else(|| {
                 RuntimeError::NotFound {
@@ -659,6 +786,10 @@ impl WorkManager {
             })?),
             None => None,
         };
+
+        if project.as_ref().is_some_and(|p| p.project_kind != openo1_storage::ProjectKind::Work) {
+            return Err(RuntimeError::InvalidArgument("Work 只能使用 Work 项目的目录和权限。".into()));
+        }
 
         // Parse optional dynamic workflow definition upfront so invalid JSON fails fast (400).
         let workflow_runtime = if let Some(ref wf_val) = req.workflow_json {
@@ -672,9 +803,32 @@ impl WorkManager {
         };
 
         // Ensure LLM provider/router is configured BEFORE creating a work that would fail immediately.
+        let tier = req.execution_tier.unwrap_or_default();
+        let boost = workflow_runtime.is_none() && tier == OrchestrationProfileKind::Boost;
+        if req.boost_route.is_some() && !boost {
+            return Err(RuntimeError::InvalidArgument(
+                "boost_route 仅适用于未指定工作流的 Boost 任务。".into(),
+            ));
+        }
+        let mut boost_input = BoostInput::default();
+        let path = if boost {
+            boost_input.route = req.boost_route;
+            if let Some(spec) = &req.dispatch_spec {
+                boost_input.acceptance_criteria = spec.acceptance_criteria.iter()
+                    .filter(|item| !item.trim().is_empty()).cloned().collect();
+            }
+            let triage = IntakeTriage::boost(&req.prompt, &boost_input);
+            BoostRoute::from_goal(&triage.goal).specialist()
+                .map_or(WorkModelPath::Standard, WorkModelPath::Boost)
+        } else if workflow_runtime.is_none() && tier == OrchestrationProfileKind::Standard {
+            WorkModelPath::Standard
+        } else {
+            WorkModelPath::Orchestrated { needs_planner: true }
+        };
+        let budget_mode = req.budget_mode.unwrap_or_default();
         let model_router = self
             .model_pool
-            .build_heraclitus_router(req.reasoning_effort)
+            .build_work_router(req.model_override.as_ref(), req.reasoning_effort, path)
             .await?;
 
         // Build Work record ID first and reserve its active slot atomically (RAII-guarded).
@@ -688,15 +842,30 @@ impl WorkManager {
             },
             format!("work '{work_id}' slot already reserved"),
         )?;
-        let (workspace_root, effective_policy) =
+        let (workspace_root, mut effective_policy, origin) =
             self.resolve_workspace_and_policy(&work_id, project.as_ref(), &req)?;
-        let initial_fp = WorkspaceCleanlinessSnapshot::capture(&workspace_root)
-            .ok()
-            .map(|s| s.fingerprint);
+        if intent == Some(WorkIntent::Plan) {
+            effective_policy.intersect(CapabilityPolicy::for_read_only());
+            effective_policy.allow_shell = false;
+        }
+        let permissions = WorkPermissions {
+            tier: req.permission_tier.unwrap_or(PermissionTier::FullAccess)
+                .intersect(effective_policy.permission_tier),
+            ceiling: effective_policy.clone(),
+            revision: 0,
+        };
+        let (workspace_root, initial_fp) = tokio::task::spawn_blocking(move || {
+            let fp = WorkspaceCleanlinessSnapshot::capture(&workspace_root)
+                .ok()
+                .map(|s| s.fingerprint);
+            (workspace_root, fp)
+        })
+        .await
+        .map_err(|e| RuntimeError::Internal(format!("workspace scan failed: {e}")))?;
 
         // Assemble strictly Work-isolated prompt (explicit WorkDispatchSpec + Project Memories ONLY).
         let isolated_prompt = self
-            .compose_isolated_work_prompt(&req, project.as_ref())
+            .compose_isolated_work_prompt(&req, project.as_ref(), boost.then_some(&mut boost_input))
             .await?;
 
         let input = CreateWork {
@@ -707,40 +876,48 @@ impl WorkManager {
             title: req.title,
             prompt: req.prompt,
             execution_tier: req.execution_tier,
+            model_override: req.model_override,
             reasoning_effort: req.reasoning_effort,
-            budget_mode: req.budget_mode,
+            budget_mode,
             callback_policy: req.callback_policy,
             workdir: Some(workspace_root.to_string_lossy().into_owned()),
             workspace_fingerprint: initial_fp,
         };
         let manager = Arc::clone(self);
         Ok(WorkStart(tokio::spawn(async move {
-            manager.works_repo.create_work(input).await?;
             let running_record = manager
-                .persist_work_status(
-                    &work_id,
-                    UpdateWorkState {
-                        status: Some(WorkStatus::Running),
-                        phase: Some("intake".to_string()),
-                        ..Default::default()
+                .works_repo
+                .create_running_work(
+                    input,
+                    WorkWorkspace {
+                        permissions: Some(permissions),
+                        origin: Some(origin),
+                        project,
                     },
+                    req.expected_parent_project,
                 )
                 .await?;
-            let engine_cfg = manager.build_engine_config(
+            manager.publish_status(&running_record).await;
+            let mut engine_cfg = manager.build_engine_config(
                 &work_id,
                 workspace_root,
                 effective_policy,
                 running_record.execution_tier,
-                req.budget_mode,
+                budget_mode,
                 req.max_turns_override,
                 workflow_runtime,
             );
+            engine_cfg.work_intent = intent;
+            engine_cfg.boost_input = boost_input;
+            engine_cfg.work_project = running_record.project_id.is_some();
+            engine_cfg.independent_scratch = origin == WorkspaceOrigin::Scratch;
             manager.spawn_work_task(
                 slot_guard,
                 running_record.clone(),
                 isolated_prompt,
                 req.batch_id,
                 engine_cfg,
+                path,
                 model_router,
                 None,
             );
@@ -751,6 +928,40 @@ impl WorkManager {
     // -----------------------------------------------------------------------
     // Explicit Resume (with Workspace Drift Pre-Flight Check)
     // -----------------------------------------------------------------------
+
+    /// Pre-migration workflows can share the locked tier in SQLite. Only the
+    /// linked, verified workflow checkpoint identifies an independent run.
+    /// Never infer its type from a prompt, phase, title or a client flag.
+    async fn legacy_workflow(&self, work: &WorkRecord) -> Option<ResumeCheckpoint> {
+        if work.execution_tier != OrchestrationProfileKind::Pro
+            || !matches!(
+                work.status,
+                WorkStatus::Paused | WorkStatus::InterruptedResumable | WorkStatus::Cancelled
+            )
+        {
+            return None;
+        }
+        let dir = self.work_runtime_dir(&work.id);
+        let id = work.id.clone();
+        let binding = CheckpointBinding {
+            seq: work.checkpoint_seq,
+            sha256: work.checkpoint_sha256.clone(),
+            rolled_back: Vec::new(),
+        };
+        tokio::task::spawn_blocking(move || {
+            ResumeCheckpoint::load(&dir, &id, WorkExecutionTier::Pro, &binding)
+                .ok()
+                .filter(ResumeCheckpoint::is_workflow)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Detail-only hint. An actual resume reads again under the Work slot.
+    pub async fn is_independent_workflow(&self, work: &WorkRecord) -> bool {
+        self.legacy_workflow(work).await.is_some()
+    }
 
     pub async fn resume_work(
         self: &Arc<Self>,
@@ -778,6 +989,11 @@ impl WorkManager {
         )?;
 
         let work = self.get_work(work_id).await?;
+        let legacy = if work.execution_tier == OrchestrationProfileKind::Pro {
+            Some(self.legacy_workflow(&work).await.ok_or(RuntimeError::WorkTierLocked)?)
+        } else {
+            None
+        };
         if work.status == WorkStatus::Completed {
             return Err(RuntimeError::conflict(
                 "work_already_completed",
@@ -805,7 +1021,7 @@ impl WorkManager {
             ));
         }
         let runtime_dir = self.work_runtime_dir(work_id);
-        let workspace_root = self.resolve_existing_workdir(&work)?;
+        let (workspace_root, policy, workspace) = self.existing_workspace(&work).await?;
 
         let rolled_back = match &work.checkpoint_sha256 {
             Some(digest) => {
@@ -821,22 +1037,7 @@ impl WorkManager {
             rolled_back,
         };
 
-        let project = match work.project_id.as_deref() {
-            Some(pid) => self.projects_repo.get_project(pid).await?,
-            None => None,
-        };
-        let mut policy = project
-            .as_ref()
-            .map(|p| p.capability_policy.clone())
-            .unwrap_or_else(CapabilityPolicy::for_restricted);
-        if project
-            .as_ref()
-            .is_some_and(|p| p.workspace_mode == WorkspaceMode::None)
-        {
-            policy.allow_workspace_write = false;
-        }
-
-        let engine_cfg = self.build_engine_config(
+        let mut engine_cfg = self.build_engine_config(
             work_id,
             workspace_root,
             policy,
@@ -846,6 +1047,13 @@ impl WorkManager {
             None,
         );
 
+        engine_cfg.work_intent = WorkIntent::parse(&work.prompt).map(|pair| pair.0);
+        engine_cfg.reset_output_access = work.permission_revision > 0;
+        engine_cfg.work_project = workspace.project.is_some();
+        // existing_workspace has already verified that a legacy independent
+        // task with no recorded origin uses its own scratch directory.
+        engine_cfg.independent_scratch = !engine_cfg.work_project
+            && matches!(workspace.origin, None | Some(WorkspaceOrigin::Scratch));
         let resume_opts = ResumeOptions {
             reviewed_checkpoint: req.reviewed_checkpoint,
             allow_workspace_drift: req.allow_workspace_drift,
@@ -866,22 +1074,41 @@ impl WorkManager {
             .await;
         let config = engine_cfg.clone();
         let id = work_id.to_owned();
-        let prepared = tokio::task::spawn_blocking(move || {
+        let prepared = tokio::task::spawn_blocking(move || -> RuntimeResult<_> {
             let _guard = guard;
-            PreparedWorkResume::prepare(&runtime_dir, &id, &config, binding, resume_opts)
+            let failure = |e: ResumeError| RuntimeError::from_work_control(&id, e.into());
+            let saved = match legacy {
+                Some(saved) => saved,
+                None => ResumeCheckpoint::load(&runtime_dir, &id, config.execution_tier, &binding)
+                    .map_err(failure)?,
+            };
+            if !saved.is_workflow() {
+                // A checkpoint may be newer than its SQLite projection.
+                require_available_tier(Some(saved.profile()))?;
+            }
+            PreparedWorkResume::prepare_loaded(saved, &config, binding, resume_opts).map_err(failure)
         })
         .await
-        .map_err(|e| RuntimeError::Internal(format!("resume preflight failed: {e}")))?
-        .map_err(|e| RuntimeError::from_work_control(work_id, e.into()))?;
+        .map_err(|e| RuntimeError::Internal(format!("resume preflight failed: {e}")))??;
 
+        let path = if prepared.is_standard() {
+            WorkModelPath::Standard
+        } else if let Some(role) = prepared.boost_specialist() {
+            WorkModelPath::Boost(role)
+        } else {
+            WorkModelPath::Orchestrated {
+                needs_planner: prepared.needs_planning(),
+            }
+        };
         let model_router = self
             .model_pool
-            .build_heraclitus_router(work.reasoning_effort)
+            .build_work_router(work.model_override.as_ref(), work.reasoning_effort, path)
             .await?;
         let manager = Arc::clone(self);
         Ok(WorkStart(tokio::spawn(async move {
             let running_record = manager
-                .persist_work_status(
+                .works_repo
+                .update_work_state_checked(
                     &work.id,
                     UpdateWorkState {
                         status: Some(WorkStatus::Running),
@@ -891,14 +1118,17 @@ impl WorkManager {
                         error_message: Some(None),
                         ..Default::default()
                     },
+                    Some(workspace),
                 )
                 .await?;
+            manager.publish_status(&running_record).await;
             manager.spawn_work_task(
                 slot_guard,
                 running_record.clone(),
                 work.prompt,
                 None,
                 engine_cfg,
+                path,
                 model_router,
                 Some(prepared),
             );
@@ -1035,13 +1265,13 @@ impl WorkManager {
         }
     }
 
-    pub async fn inject_work(&self, work_id: &str, injection: WorkInjection) -> RuntimeResult<()> {
+    pub async fn inject_work(&self, work_id: &str, mut injection: WorkInjection) -> RuntimeResult<()> {
         if injection.message.trim().is_empty() && injection.artifact_ids.is_empty() {
             return Err(RuntimeError::InvalidArgument(
                 "injection must contain a non-empty message or artifact_ids".to_string(),
             ));
         }
-        let tx = {
+        let progress = {
             let guard = self
                 .active_works
                 .read()
@@ -1049,9 +1279,9 @@ impl WorkManager {
             guard
                 .get(work_id)
                 .and_then(|s| s.running())
-                .map(|h| h.inject_tx.clone())
+                .map(|h| Arc::clone(&h.progress))
         };
-        let Some(tx) = tx else {
+        let Some(progress) = progress else {
             // Distinguish NotFound vs not-running Conflict.
             let _ = self.get_work(work_id).await?;
             return Err(RuntimeError::conflict(
@@ -1062,15 +1292,35 @@ impl WorkManager {
                 Value::Null,
             ));
         };
-        tx.send(injection).map_err(|_| {
-            RuntimeError::conflict(
+        let mut progress = progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if progress.single_agent && let Some(target) = injection.target_worker_id.take() {
+            if progress.boost || target != "standard_agent" {
+                return Err(RuntimeError::InvalidArgument(
+                    "当前任务由单个 Agent 执行，请省略 target_worker_id 向任务补充指令。".into(),
+                ));
+            }
+        }
+        if !progress.inject_tx.as_ref().is_some_and(|tx| tx.send(injection).is_ok()) {
+            return Err(RuntimeError::conflict(
                 "work_not_running",
                 "work",
                 work_id,
                 "work injection channel closed",
                 Value::Null,
-            )
-        })
+            ));
+        }
+        if let Some(scope) = progress.steering_scope.clone() {
+            progress.queued = progress.queued.saturating_add(1);
+            self.event_bus.publish_ephemeral(
+                scope,
+                EventMsg::WorkSteering {
+                    run_id: work_id.to_owned(),
+                    status: "queued".into(),
+                    count: 1,
+                },
+            );
+        }
+        Ok(())
     }
 
     pub async fn control_worker(
@@ -1099,6 +1349,13 @@ impl WorkManager {
                 Value::Null,
             ));
         };
+        let tx = tx.ok_or_else(|| RuntimeError::conflict(
+            "worker_control_unsupported",
+            "work",
+            work_id,
+            "单 Agent 任务没有可单独控制的子成员。请直接补充指令或停止整个任务。",
+            Value::Null,
+        ))?;
         tx.send((worker_id, action)).map_err(|_| {
             RuntimeError::conflict(
                 "work_not_running",
@@ -1170,12 +1427,12 @@ impl WorkManager {
                 .as_ref()
                 .filter(|_| req.paths.is_some() && req.expected_checkpoint_seq.is_some()),
         )?;
-        let workspace_root = self.resolve_existing_workdir(&work)?;
+        let workspace_root = self.rollback_workspace(&work).await?;
         let runtime_dir = self.work_runtime_dir(work_id);
         let wid = work_id.to_string();
         let binding = CheckpointBinding {
             seq: work.checkpoint_seq,
-            sha256: work.checkpoint_sha256,
+            sha256: work.checkpoint_sha256.clone(),
             rolled_back: Vec::new(),
         };
         // A cancelled caller may drop out of the queue before disk work starts.
@@ -1191,6 +1448,11 @@ impl WorkManager {
                 ResourcePriority::Interactive,
             )
             .await;
+        // An unrelated writer may have held this directory for a long time.
+        // Resolve project permissions again before admitting the disk operation.
+        if self.rollback_workspace(&work).await? != workspace_root {
+            return Err(workspace::changed(&work.id));
+        }
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             let work_id = wid.clone();
@@ -1329,6 +1591,14 @@ impl WorkManager {
         Ok(self.approval_broker.list_pending_filtered(work_id, chat_id))
     }
 
+    pub(crate) fn pending_work_counts<'a>(
+        &self,
+        chat_id: &str,
+        work_ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<&'a str, usize> {
+        self.approval_broker.pending_work_counts(chat_id, work_ids)
+    }
+
     pub async fn resolve_approval(
         &self,
         approval_id: &str,
@@ -1446,16 +1716,42 @@ impl WorkManager {
         effective_prompt: String,
         batch_id: Option<String>,
         engine_cfg: HeraclitusEngineConfig,
-        model_router: Arc<openo1_heraclitus::ModelRouter>,
+        path: WorkModelPath,
+        models: WorkModels,
         prepared_resume: Option<PreparedWorkResume>,
     ) {
         let work_id = work.id.clone();
         let instance_id = slot_guard.instance_id;
         let cancel = self.lifecycle.child_token();
+        let work_approvals = Arc::new(SessionApprovals::for_work(
+            work.permission_tier.unwrap_or(engine_cfg.capability_policy.permission_tier),
+        ));
+        let permissions = Arc::new(permissions::LiveWork::new(
+            work.project_id.clone(), Arc::clone(&work_approvals),
+        ));
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let (inject_tx, inject_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = watch::channel(false);
         slot_guard.done_tx = Some(done_tx);
+        let scope = EventScope {
+            project_id: work.project_id.clone(),
+            chat_id: work.parent_chat_id.clone(),
+            work_id: Some(work_id.clone()),
+            worker_id: None,
+        };
+        let boost = prepared_resume.as_ref().map_or_else(
+            || work.execution_tier == OrchestrationProfileKind::Boost && engine_cfg.workflow.is_none(),
+            PreparedWorkResume::is_boost,
+        );
+        let single_agent = path == WorkModelPath::Standard;
+        let track_steering = single_agent || boost;
+        let progress = Arc::new(StdMutex::new(WorkProgress {
+            inject_tx: Some(inject_tx),
+            steering_scope: track_steering.then(|| scope.clone()),
+            single_agent,
+            boost,
+            ..Default::default()
+        }));
 
         {
             let mut active = self
@@ -1466,10 +1762,11 @@ impl WorkManager {
                 work_id.clone(),
                 WorkSlotState::Running(ActiveWorkHandle {
                     instance_id,
+                    permissions: Arc::clone(&permissions),
                     batch_id: batch_id.clone(),
                     cancel: cancel.clone(),
-                    worker_control_tx: ctrl_tx,
-                    inject_tx,
+                    worker_control_tx: (!single_agent).then_some(ctrl_tx),
+                    progress: Arc::clone(&progress),
                     done_rx,
                 }),
             );
@@ -1490,17 +1787,12 @@ impl WorkManager {
             // Keep RAII `slot_guard` alive across the entire task so even panics/aborts release
             // `active_works` and signal `done_tx`.
             let slot_guard = slot_guard;
-            let scope = EventScope {
-                project_id: work.project_id.clone(),
-                chat_id: work.parent_chat_id.clone(),
-                work_id: Some(work_id.clone()),
-                worker_id: None,
-            };
 
             let phase_tracker = Arc::new(StdRwLock::new(work.phase.clone()));
             let usage_tracker = Arc::new(StdRwLock::new(work.usage));
             let phase_cb = Arc::clone(&phase_tracker);
             let usage_cb = Arc::clone(&usage_tracker);
+            let progress_cb = Arc::clone(&progress);
             let (ev_tx, bridge_handle) = mgr.event_bus.spawn_tracked_event_bridge(
                 scope.clone(),
                 Arc::clone(&mgr.approval_broker),
@@ -1515,20 +1807,35 @@ impl WorkManager {
                             *acc += *u;
                         }
                     }
+                    EventMsg::BoostProgress { .. }
+                    | EventMsg::VerificationRecorded { .. }
+                    | EventMsg::WorkSteering { .. } if track_steering => {
+                        progress_cb
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .observe(msg);
+                    }
                     _ => {}
                 })),
                 Some(slot_guard.permit.clone()),
             );
 
-            // Isolated per-Work SessionApprovals so session-level approvals never bleed across Works.
-            let work_approvals = Arc::new(SessionApprovals::new());
             let engine = HeraclitusEngine::with_capabilities(
                 engine_cfg,
-                model_router,
+                models.router,
                 Arc::clone(&mgr.capabilities),
                 work_approvals,
                 Arc::clone(&mgr.approval_broker),
-            );
+            ).with_injection_barrier(Arc::clone(&progress))
+              .with_interactive_tools(mgr.questions.tools(scope.clone()));
+            let engine = if single_agent && !boost && let Some(project_id) = &work.project_id {
+                engine.with_project_memory_tool(Arc::new(project_memory::ProjectMemoryRecall {
+                    repo: mgr.projects_repo.clone(),
+                    project_id: project_id.clone(),
+                }))
+            } else {
+                engine
+            };
 
             let outcome_res: Result<HeraclitusRunOutcome, String> = match prepared_resume {
                 Some(prepared) => engine
@@ -1554,18 +1861,36 @@ impl WorkManager {
                     .await),
             };
 
-            // Close channel and drain bridge before persisting final status.
+            // Close admission first, including callers that already looked up
+            // this instance. Count the final model receipt only after drain.
+            *permissions.open.lock().await = false;
+            progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner).inject_tx = None;
             drop(ev_tx);
             let _ = bridge_handle.await;
+            let progress = std::mem::take(
+                &mut *progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let undelivered = progress.queued.saturating_sub(progress.delivered);
+            if undelivered > 0 {
+                mgr.event_bus.publish(
+                    scope,
+                    EventMsg::WorkSteering {
+                        run_id: work_id.clone(),
+                        status: "undelivered".into(),
+                        count: undelivered,
+                    },
+                ).await;
+            }
 
             // Cleanup revertible capability effects (browser tabs, desktop leases) and approval scope (RAM + DB).
             mgr.capabilities.dispose_scope(&work_id).await;
             mgr.abort_scope_approvals(&work_id).await;
             mgr.approval_broker.clear_scope_context(&work_id);
 
-            let (final_status, final_phase, summary_text, result_val, error_msg, final_usage) =
+            let (final_status, final_phase, summary_text, mut result_val, error_msg, final_usage) =
                 match outcome_res {
                     Ok(outcome) => {
+                        let receipt_ids = outcome.receipt_ids();
                         let diff_files = outcome.file_change_ledger.touched_paths();
                         let review = outcome.workspace_review_required;
                         let can_resume = outcome.final_checkpoint.is_some();
@@ -1601,6 +1926,10 @@ impl WorkManager {
                             }
                         } else if outcome.completed {
                             WorkStatus::Completed
+                        } else if can_resume && matches!(outcome.abort_reason,
+                            Some(openo1_protocol::TurnAbortReason::GoalBlocked | openo1_protocol::TurnAbortReason::GoalStalled))
+                        {
+                            WorkStatus::Paused
                         } else if cancel.is_cancelled()
                             || outcome.abort_reason
                                 == Some(openo1_protocol::TurnAbortReason::Interrupted)
@@ -1614,6 +1943,10 @@ impl WorkManager {
                             "workspace_review_required".to_string()
                         } else if outcome.completed {
                             "completed".to_string()
+                        } else if outcome.abort_reason == Some(openo1_protocol::TurnAbortReason::GoalBlocked) {
+                            "goal_blocked".to_string()
+                        } else if outcome.abort_reason == Some(openo1_protocol::TurnAbortReason::GoalStalled) {
+                            "goal_stalled".to_string()
                         } else {
                             phase_tracker
                                 .read()
@@ -1621,24 +1954,25 @@ impl WorkManager {
                                 .unwrap_or_else(|_| "aborted".to_string())
                         };
 
-                        let receipt_ids: Vec<String> = outcome
-                            .shared_state
-                            .as_ref()
-                            .map(|s| s.runtime_receipts.keys().cloned().collect())
-                            .unwrap_or_default();
                         let mut remaining_gaps: Vec<String> = outcome
                             .shared_state
                             .as_ref()
                             .map(|s| {
+                                if boost && let Some(gaps) = s.boost_gaps() {
+                                    return gaps.to_vec();
+                                }
                                 s.reports
                                     .iter()
-                                    .flat_map(|r| r.remaining_gaps.clone())
+                                    .flat_map(|r| r.remaining_gaps.iter().cloned())
                                     .collect()
                             })
                             .unwrap_or_default();
                         let summary = outcome.final_message.unwrap_or_else(|| {
                             if review {
                                 return "工作区已保留，未自动回滚。请人工审阅文件变更。".to_owned();
+                            }
+                            if status == WorkStatus::Failed && let Some(issue) = models.failure.get() {
+                                return issue.clone();
                             }
                             format!(
                                 "Work '{}' finished with status {} (tool_calls={}, files_changed={})",
@@ -1648,11 +1982,16 @@ impl WorkManager {
                                 diff_files.len()
                             )
                         });
+                        if outcome.fast_path && !outcome.completed && !review {
+                            remaining_gaps.push(summary.clone());
+                        }
                         let mut err_msg = if review {
                             remaining_gaps.push(summary.clone());
                             Some(summary.clone())
                         } else if status == WorkStatus::Failed {
-                            outcome.abort_reason.map(|r| format!("Work aborted: {r:?}"))
+                            models.failure.get().cloned()
+                                .or_else(|| outcome.fast_path.then(|| summary.clone()))
+                                .or_else(|| outcome.abort_reason.map(|r| format!("Work aborted: {r:?}")))
                         } else {
                             None
                         };
@@ -1695,6 +2034,13 @@ impl WorkManager {
                         )
                     }
                 };
+
+            if track_steering {
+                // A resume can fail after accepting a correction, before the
+                // engine emits TurnStarted. Preserve that receipt as well.
+                let result = result_val.get_or_insert_with(|| json!({ "error": error_msg }));
+                progress.write_result(result);
+            }
 
             let committed = mgr
                 .persist_work_status(
@@ -1825,79 +2171,6 @@ impl WorkManager {
         Ok((checkpoint, changes))
     }
 
-    fn resolve_workspace_and_policy(
-        &self,
-        work_id: &str,
-        project: Option<&Project>,
-        req: &StartWorkRequest,
-    ) -> RuntimeResult<(PathBuf, CapabilityPolicy)> {
-        let mut policy = req
-            .capability_policy_override
-            .clone()
-            .or_else(|| project.map(|p| p.capability_policy.clone()))
-            .unwrap_or_else(CapabilityPolicy::for_restricted);
-
-        if let Some(allow_cu) = req.allow_computer_use {
-            policy = policy.with_computer_use(allow_cu);
-        }
-
-        let workspace_root = if let Some(ref custom) = req.workdir_override
-            && !custom.trim().is_empty()
-        {
-            PathBuf::from(custom)
-        } else if let Some(proj) = project {
-            match proj.workspace_mode {
-                WorkspaceMode::BoundLocalDir => {
-                    let path_str = proj.workspace_path.as_deref().ok_or_else(|| {
-                        RuntimeError::InvalidArgument(format!(
-                            "project '{}' has bound_local_dir without workspace_path",
-                            proj.id
-                        ))
-                    })?;
-                    PathBuf::from(path_str)
-                }
-                WorkspaceMode::ManagedSandbox => {
-                    let dir = proj
-                        .workspace_path
-                        .as_deref()
-                        .filter(|p| !p.trim().is_empty())
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| self.project_sandbox_dir(&proj.id));
-                    std::fs::create_dir_all(&dir)?;
-                    dir
-                }
-                WorkspaceMode::None => {
-                    policy.allow_workspace_write = false;
-                    let scratch = self.work_runtime_dir(work_id).join("scratch");
-                    std::fs::create_dir_all(&scratch)?;
-                    scratch
-                }
-            }
-        } else {
-            let scratch = self.work_runtime_dir(work_id).join("scratch");
-            std::fs::create_dir_all(&scratch)?;
-            scratch
-        };
-
-        if !workspace_root.exists() {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "workspace directory '{}' does not exist",
-                workspace_root.display()
-            )));
-        }
-
-        Ok((workspace_root, policy))
-    }
-
-    fn resolve_existing_workdir(&self, work: &WorkRecord) -> RuntimeResult<PathBuf> {
-        if let Some(ref wd) = work.workdir
-            && !wd.trim().is_empty()
-        {
-            return Ok(PathBuf::from(wd));
-        }
-        Ok(self.work_runtime_dir(&work.id).join("scratch"))
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn build_engine_config(
         &self,
@@ -1935,9 +2208,12 @@ impl WorkManager {
         &self,
         req: &StartWorkRequest,
         project: Option<&Project>,
+        mut boost: Option<&mut BoostInput>,
     ) -> RuntimeResult<String> {
         let mut sections = Vec::new();
-        sections.push(req.prompt.trim().to_string());
+        if boost.is_none() {
+            sections.push(req.prompt.trim().to_string());
+        }
 
         if let Some(ref spec) = req.dispatch_spec {
             let mut block = String::from("## Work Dispatch Specification\n");
@@ -1953,7 +2229,7 @@ impl WorkManager {
                     block.push_str(&format!("  - {c}\n"));
                 }
             }
-            if !spec.acceptance_criteria.is_empty() {
+            if boost.is_none() && !spec.acceptance_criteria.is_empty() {
                 block.push_str("- Acceptance Criteria:\n");
                 for ac in &spec.acceptance_criteria {
                     block.push_str(&format!("  - {ac}\n"));
@@ -1965,10 +2241,24 @@ impl WorkManager {
                     spec.artifact_ids.join(", ")
                 ));
             }
-            sections.push(block.trim_end().to_string());
+            if let Some(input) = boost.as_deref_mut() {
+                input.dispatch = block;
+            } else {
+                sections.push(block.trim_end().to_string());
+            }
         }
 
         if let Some(proj) = project {
+            if req.execution_tier.unwrap_or_default() == OrchestrationProfileKind::Standard
+                && req.workflow_json.is_none()
+            {
+                if let Some(context) = project_memory::initial_context(
+                    &self.projects_repo, proj, req.prompt.trim()
+                ).await? {
+                    sections.push(context);
+                }
+                return Ok(sections.join("\n\n"));
+            }
             let pmems = self
                 .projects_repo
                 .list_project_memories(&proj.id, false)
@@ -1984,10 +2274,17 @@ impl WorkManager {
                         openo1_protocol::take_bytes_at_char_boundary(&m.content, 400)
                     ));
                 }
-                sections.push(block.trim_end().to_string());
+                if let Some(input) = boost.as_deref_mut() {
+                    input.project_memory = block;
+                } else {
+                    sections.push(block.trim_end().to_string());
+                }
             }
         }
 
+        if boost.is_some() {
+            return Ok(req.prompt.clone());
+        }
         Ok(sections.join("\n\n"))
     }
 }

@@ -2,6 +2,48 @@ use crate::types::ImmutableGoal;
 use crate::types::NegativeMemoryEntry;
 use crate::types::WorkPacket;
 use crate::types::WorkerArchetype;
+use openo1_tools::ToolRegistry;
+
+/// Render after both capability and role filtering. A worker's tool list
+/// can be narrower than the packages selected by its capability policy.
+pub(super) fn append_workspace_guidance(
+    instructions: &mut String,
+    tools: &ToolRegistry,
+    independent_scratch: bool,
+) {
+    if independent_scratch {
+        instructions.push_str(
+            "\n\nThis Work uses its own scratch directory. No project folder is bound. \
+             Use the supplied context and attachments first. If project files are missing, \
+             request them or a Work project with the correct folder. Do not search the host for them.",
+        );
+    }
+    let mut first = true;
+    for (name, purpose) in [
+        ("list_dir", "for file names and directory trees"),
+        ("grep_files", "for text searches with an optional include glob"),
+        ("read_file", "for file contents"),
+    ] {
+        if tools.get(name).is_none() {
+            continue;
+        }
+        if first {
+            instructions.push_str("\n\nPrefer native workspace tools for inspection.");
+            first = false;
+        }
+        instructions.push_str(" Use ");
+        instructions.push_str(name);
+        instructions.push(' ');
+        instructions.push_str(purpose);
+        instructions.push('.');
+    }
+    if tools.get("exec_command").is_some() || tools.get("shell_command").is_some() {
+        instructions.push_str(
+            "\n\nUse host commands only when needed. Keep each command focused and follow the \
+             declared shell syntax. Respect approval decisions and never retry a denied action.",
+        );
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptFragment {
@@ -31,7 +73,7 @@ impl PromptAssembler {
         packet: &WorkPacket,
         negative_memory: &[NegativeMemoryEntry],
     ) -> String {
-        self.assemble_view(Some(goal), packet, negative_memory)
+        self.assemble_view(Some(goal), packet, negative_memory, false, None)
     }
 
     /// Nested invocations receive only their packet, not a mutable copy of the
@@ -41,6 +83,8 @@ impl PromptAssembler {
         goal: Option<&ImmutableGoal>,
         packet: &WorkPacket,
         negative_memory: &[NegativeMemoryEntry],
+        task_in_user_message: bool,
+        available: Option<&ToolRegistry>,
     ) -> String {
         let mut fragments = Vec::new();
 
@@ -67,18 +111,22 @@ You are operating inside OpenO1's Heraclitus Agentic Reasoning Runtime.
                 .iter()
                 .map(|c| format!("- [{}] ({:?}) {}", c.id, c.origin, c.description))
                 .collect();
+            let task = if task_in_user_message {
+                "See the original **Task** in the user message."
+            } else {
+                &goal.raw_prompt
+            };
             fragments.push(PromptFragment {
-            source: "task.immutable_goal".to_string(),
-            priority: 30,
-            content: format!(
-                "Immutable Goal (hash={}):\n{}\nTaskKind: {:?} | VerificationMode: {:?}\nCriteria:\n{}",
-                &goal.immutable_hash[..12.min(goal.immutable_hash.len())],
-                goal.raw_prompt,
-                goal.task_kind,
-                goal.verification_mode,
-                criteria_lines.join("\n")
-            ),
-        });
+                source: "task.immutable_goal".to_string(),
+                priority: 30,
+                content: format!(
+                    "Immutable Goal (hash={}):\n{task}\nTaskKind: {:?} | VerificationMode: {:?}\nCriteria:\n{}",
+                    &goal.immutable_hash[..12.min(goal.immutable_hash.len())],
+                    goal.task_kind,
+                    goal.verification_mode,
+                    criteria_lines.join("\n")
+                ),
+            });
         }
         let constraints_text = if packet.constraints.is_empty() {
             "None".to_string()
@@ -95,6 +143,7 @@ You are operating inside OpenO1's Heraclitus Agentic Reasoning Runtime.
             .allowed_tools
             .iter()
             .map(String::as_str)
+            .filter(|name| available.is_none_or(|tools| tools.get(name).is_some()))
             .collect();
         fragments.push(PromptFragment {
             source: "task.work_packet".to_string(),
@@ -104,7 +153,7 @@ You are operating inside OpenO1's Heraclitus Agentic Reasoning Runtime.
                 packet.packet_id,
                 packet.route_id,
                 packet.node_id,
-                packet.objective,
+                if task_in_user_message { "Handle the complete user task including the latest updates." } else { &packet.objective },
                 packet.context_brief,
                 constraints_text,
                 packet.tool_scope.execution_tier,
@@ -163,5 +212,33 @@ fn archetype_instruction(archetype: WorkerArchetype) -> &'static str {
         WorkerArchetype::Synthesizer => {
             "Role: Synthesizer. Produce a concise, honest user-facing answer grounded strictly in verified evidence and runtime receipts. Never omit unresolved blockers or fabricate citations."
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openo1_tools::ToolRegistryBuilder;
+    use openo1_tools::handlers::{ExecCommandHandler, ListDirHandler};
+
+    #[test]
+    fn workspace_guidance_tracks_the_final_tool_set_and_scratch_origin() {
+        let mut tools = ToolRegistryBuilder::new().register(ListDirHandler).build();
+        let mut text = String::new();
+        append_workspace_guidance(&mut text, &tools, false);
+        assert!(text.contains("list_dir"));
+        for absent in ["grep_files", "read_file", "host commands", "scratch"] {
+            assert!(!text.contains(absent));
+        }
+        tools.unregister("list_dir");
+        tools.register(std::sync::Arc::new(ExecCommandHandler));
+        text.clear();
+        append_workspace_guidance(&mut text, &tools, true);
+        assert!(text.contains("scratch directory"));
+        assert!(text.contains("host commands"));
+        assert!(!text.contains("list_dir"));
+        text.clear();
+        append_workspace_guidance(&mut text, &ToolRegistry::new(), false);
+        assert!(text.is_empty());
     }
 }

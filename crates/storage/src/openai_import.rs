@@ -1389,6 +1389,7 @@ fn prepare_conversation(
             let (start_offset, end_offset) = node.raw_target_reply_range.unwrap_or((None, None));
             node.annotations.push(InlineAnnotation {
                 id: format!("ann_oa_{}", node.external_id),
+                reply: true,
                 target_node_id: target_kept.clone(),
                 quote: node.raw_target_reply_label.clone().unwrap_or_default(),
                 note: String::new(),
@@ -1920,8 +1921,8 @@ async fn insert_projects_batch(storage: &Storage, gizmo_ids: Vec<String>) -> Sto
                 "INSERT OR IGNORE INTO projects (
                     id, name, description, workspace_mode, workspace_path,
                     permission_tier, capability_policy_json, pinned, archived,
-                    created_at_ms, updated_at_ms, external_source, external_id
-                 ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, 0, 0, ?7, ?7, ?8, ?9)",
+                    created_at_ms, updated_at_ms, external_source, external_id, project_kind
+                 ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, 0, 0, ?7, ?7, ?8, ?9, 'chat')",
             )?;
             for gid in gizmo_ids {
                 let short = gid.strip_prefix("g-p-").unwrap_or(&gid);
@@ -1991,6 +1992,7 @@ async fn insert_conversations_batch(
     storage: &Storage,
     batch: Vec<PreparedConversation>,
 ) -> StorageResult<()> {
+    let chats = storage.chats().clone();
     storage
         .db()
         .write_tx(move |tx| {
@@ -2045,6 +2047,7 @@ async fn insert_conversations_batch(
             )?;
 
             for conv in batch {
+                chats.ensure_persistent_id(&conv.chat_id)?;
                 let inserted = chat_stmt.execute(params![
                     conv.chat_id,
                     conv.project_id,

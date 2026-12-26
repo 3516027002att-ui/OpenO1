@@ -7,6 +7,7 @@ use openo1_protocol::EventScope;
 use openo1_protocol::PendingApprovalView;
 use openo1_protocol::ReviewDecision;
 use openo1_protocol::TokenUsage;
+use openo1_protocol::WorkModelSelection;
 use rusqlite::OptionalExtension;
 use rusqlite::Row;
 use rusqlite::Transaction;
@@ -34,11 +35,19 @@ use crate::models::WorkRecord;
 use crate::models::WorkStatus;
 use crate::models::execution_tier_to_str;
 use crate::models::parse_execution_tier;
+use crate::models::parse_permission_tier;
+use crate::models::permission_tier_to_str;
 use crate::models::parse_reasoning_effort;
 use crate::time::i64_to_u64;
 use crate::time::new_id;
 use crate::time::now_epoch_ms;
 use crate::time::u64_to_i64;
+
+mod commands;
+mod history;
+pub mod notifications;
+pub mod workspace;
+use workspace::{WorkWorkspace, WorkspaceOrigin};
 
 /// Repository for T0 `works`, Work-level `work_file_changes` CAS rollback ledger,
 /// `work_notifications` Subagent-to-Chat inbox, durable `event_log(seq)`, and `approvals`.
@@ -78,9 +87,36 @@ impl WorksRepo {
     // -----------------------------------------------------------------------
 
     pub async fn create_work(&self, input: CreateWork) -> StorageResult<WorkRecord> {
+        self.insert_work(input, None, None).await
+    }
+
+    /// Admit and create a running Work in one write. A stale project must
+    /// leave neither a dispatchable job nor an abandoned queued row.
+    pub async fn create_running_work(
+        &self,
+        input: CreateWork,
+        workspace: WorkWorkspace,
+        expected_parent_project: Option<Option<String>>,
+    ) -> StorageResult<WorkRecord> {
+        self.insert_work(input, Some(workspace), expected_parent_project).await
+    }
+
+    async fn insert_work(
+        &self,
+        input: CreateWork,
+        workspace: Option<WorkWorkspace>,
+        expected_parent_project: Option<Option<String>>,
+    ) -> StorageResult<WorkRecord> {
         if input.prompt.trim().is_empty() {
             return Err(StorageError::InvalidArgument(
                 "work prompt cannot be empty".to_string(),
+            ));
+        }
+        if let Some(selection) = &input.model_override
+            && (selection.provider_id.trim().is_empty() || selection.model_id.trim().is_empty())
+        {
+            return Err(StorageError::InvalidArgument(
+                "work model override requires both provider_id and model_id".to_string(),
             ));
         }
         let id = input
@@ -99,35 +135,75 @@ impl WorksRepo {
 
         self.db
             .write_tx(move |tx| {
-                // Resolve inherited defaults in the same transaction as INSERT. A Work
-                // never needs a Chat history, memory service or a second settings read.
-                let execution_tier = match (input.execution_tier, &input.parent_chat_id) {
-                    (Some(tier), _) => tier,
-                    (None, None) => Default::default(),
-                    (None, Some(parent)) => tx
-                        .query_row(
-                            "SELECT execution_tier FROM chats WHERE id = ?1",
-                            [parent],
-                            |row| row.get::<_, String>(0),
-                        )
+                if let Some(pid) = &input.project_id
+                    && !tx.prepare("SELECT 1 FROM projects WHERE id = ?1 AND project_kind = 'work'")?.exists([pid])?
+                {
+                    return Err(StorageError::InvalidArgument("Work 只能加入 Work 项目。".into()));
+                }
+                let permissions = workspace.as_ref().and_then(|w| w.permissions.as_ref());
+                let permission_tier = permissions.map(|p| p.tier);
+                let max_permission_tier = permissions.map(|p| p.ceiling.permission_tier);
+                let ceiling = permissions.map(|p| serde_json::to_string(&p.ceiling)).transpose()?;
+                let (status, origin) = if let Some(workspace) = workspace {
+                    workspace.check_project(tx, &id, input.project_id.as_deref())?;
+                    (WorkStatus::Running, workspace.origin)
+                } else {
+                    // Direct storage callers may explicitly supply a standalone
+                    // directory. Never guess how a project directory was chosen.
+                    let origin = if input.project_id.is_some() {
+                        WorkspaceOrigin::LegacyProject
+                    } else if input.workdir.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                        WorkspaceOrigin::Override
+                    } else {
+                        WorkspaceOrigin::Scratch
+                    };
+                    (WorkStatus::Queued, Some(origin))
+                };
+                // The parent is a reporting target. Its legacy mode must never
+                // increase the cost or change the orchestration of a new Work.
+                let execution_tier = input.execution_tier.unwrap_or_default();
+                if let Some(node) = &input.parent_node_id
+                    && !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM chat_nodes WHERE id = ?1 AND chat_id = ?2
+                         AND visibility = 'visible' AND branch_role = 'active')",
+                        params![node, input.parent_chat_id], |r| r.get::<_, bool>(0)
+                    )?
+                {
+                    return Err(StorageError::InvalidArgument(
+                        "派发节点已撤回、已被替换或不属于当前会话。".into()
+                    ));
+                }
+                let parent_project = if let Some(parent) = &input.parent_chat_id {
+                    let parent_project: Option<String> = tx
+                        .query_row("SELECT project_id FROM chats WHERE id = ?1 AND temporary = 0", [parent], |row| row.get(0))
                         .optional()?
-                        .map(|tier| parse_execution_tier(&tier))
                         .ok_or_else(|| StorageError::NotFound {
                             entity: "chat",
                             id: parent.clone(),
-                        })?,
-                };
+                        })?;
+                    if expected_parent_project.as_ref().is_some_and(|p| p != &parent_project)
+                    {
+                        return Err(StorageError::Conflict {
+                            entity: "work_workspace_binding",
+                            id: id.clone(),
+                            reason: "派发节点所属会话的项目已变化，请重新选择任务归属。".into(),
+                        });
+                    }
+                    parent_project
+                } else { None };
                 tx.execute(
                     "INSERT INTO works (
                         id, project_id, parent_chat_id, parent_node_id, title, prompt,
                         execution_tier, reasoning_effort, budget_mode_json, status, phase,
                         callback_policy, workdir, workspace_fingerprint, checkpoint_seq,
-                        usage_json, pinned, archived, created_at_ms, updated_at_ms
+                        usage_json, pinned, archived, created_at_ms, updated_at_ms,
+                        model_override_provider_id, model_override_model_id, workspace_origin, parent_project_id,
+                        permission_tier, max_permission_tier, permission_ceiling_json
                      ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6,
-                        ?7, ?8, ?9, 'queued', 'intake',
+                        ?7, ?8, ?9, ?17, 'intake',
                         ?10, ?11, ?12, 0,
-                        ?13, 0, 0, ?14, ?14
+                        ?13, 0, 0, ?14, ?14, ?15, ?16, ?18, ?19, ?20, ?21, ?22
                      )",
                     params![
                         id,
@@ -144,6 +220,14 @@ impl WorksRepo {
                         input.workspace_fingerprint,
                         usage_json,
                         u64_to_i64(now),
+                        input.model_override.as_ref().map(|m| m.provider_id.as_str()),
+                        input.model_override.as_ref().map(|m| m.model_id.as_str()),
+                        status.as_str(),
+                        origin.map(WorkspaceOrigin::as_str),
+                        parent_project,
+                        permission_tier.map(permission_tier_to_str),
+                        max_permission_tier.map(permission_tier_to_str),
+                        ceiling,
                     ],
                 )?;
 
@@ -155,9 +239,13 @@ impl WorksRepo {
                     title,
                     prompt: input.prompt,
                     execution_tier,
+                    permission_tier,
+                    max_permission_tier,
+                    permission_revision: 0,
+                    model_override: input.model_override,
                     reasoning_effort: input.reasoning_effort,
                     budget_mode: input.budget_mode,
-                    status: WorkStatus::Queued,
+                    status,
                     phase: "intake".to_string(),
                     callback_policy: input.callback_policy,
                     workdir: input.workdir,
@@ -190,7 +278,8 @@ impl WorksRepo {
                             callback_policy, workdir, workspace_fingerprint, checkpoint_seq,
                             checkpoint_artifact_id, checkpoint_path, checkpoint_sha256,
                             usage_json, summary, result_json, error_message, pinned, archived,
-                            created_at_ms, updated_at_ms, finished_at_ms
+                            created_at_ms, updated_at_ms, finished_at_ms,
+                            model_override_provider_id, model_override_model_id, permission_tier, max_permission_tier, permission_revision
                      FROM works WHERE id = ?1",
                     params![id],
                     row_to_work_sql,
@@ -208,37 +297,93 @@ impl WorksRepo {
         status: Option<WorkStatus>,
         limit: usize,
     ) -> StorageResult<Vec<WorkRecord>> {
-        let project_id = project_id.map(str::to_string);
-        let parent_chat_id = parent_chat_id.map(str::to_string);
-        let limit = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
+        self.list_works_page(project_id, parent_chat_id, status, None, limit, false)
+            .await
+    }
 
+    /// Resolve the cursor and the matching page in one read snapshot. The
+    /// project tree index has the exact order below, including the unique ID
+    /// tie-breaker. Bind optional predicates only when they are present so
+    /// SQLite can seek the project or parent index instead of scanning all rows.
+    pub async fn list_works_page(
+        &self,
+        project_id: Option<&str>,
+        parent_chat_id: Option<&str>,
+        status: Option<WorkStatus>,
+        after_id: Option<&str>,
+        limit: usize,
+        compact: bool,
+    ) -> StorageResult<Vec<WorkRecord>> {
+        use rusqlite::types::Value;
+
+        let mut filters = String::from("1");
+        let mut args = Vec::<Value>::new();
+        for (column, value) in [
+            ("project_id", project_id),
+            ("parent_chat_id", parent_chat_id),
+            ("status", status.map(|s| s.as_str())),
+        ] {
+            if let Some(value) = value {
+                filters.push_str(" AND ");
+                filters.push_str(column);
+                filters.push_str(" = ?");
+                args.push(value.to_owned().into());
+            }
+        }
+        let cursor = after_id.map(str::to_owned);
+        let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        self.db.read_interactive(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            if let Some(id) = cursor {
+                let (archived, pinned, updated): (i64, i64, i64) = tx.query_row(
+                    &format!("SELECT archived, pinned, updated_at_ms FROM works WHERE {filters} AND id = ?"),
+                    rusqlite::params_from_iter(args.iter().cloned().chain([Value::from(id.clone())])),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                ).optional()?.ok_or_else(|| StorageError::InvalidArgument("任务列表已变化，请刷新。".into()))?;
+                filters.push_str(" AND (archived > ? OR (archived = ? AND (pinned, updated_at_ms, id) < (?, ?, ?)))");
+                args.extend([archived.into(), archived.into(), pinned.into(), updated.into(), id.into()]);
+            }
+            args.push(limit.into());
+            // Do not read the prompt, result JSON or diagnostics into a tree
+            // page. The selected task is fetched separately with GET /works/{id}.
+            let (prompt, details) = if compact {
+                ("CASE WHEN trim(title) = '' THEN substr(prompt, 1, 160) ELSE '' END", "NULL, NULL, NULL")
+            } else {
+                ("prompt", "summary, result_json, error_message")
+            };
+            let sql = format!("SELECT id, project_id, parent_chat_id, parent_node_id, title, {prompt},
+                        execution_tier, reasoning_effort, budget_mode_json, status, phase,
+                        callback_policy, workdir, workspace_fingerprint, checkpoint_seq,
+                        checkpoint_artifact_id, checkpoint_path, checkpoint_sha256,
+                        usage_json, {details}, pinned, archived,
+                        created_at_ms, updated_at_ms, finished_at_ms,
+                        model_override_provider_id, model_override_model_id, permission_tier, max_permission_tier, permission_revision
+                 FROM works WHERE {filters}
+                 ORDER BY archived, pinned DESC, updated_at_ms DESC, id DESC LIMIT ?");
+            let mut stmt = tx.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row_to_work_sql(row)??);
+            }
+            Ok(out)
+        }).await
+    }
+
+    /// Sidebar preferences must not rewrite execution state, load large results,
+    /// or make an inactive task look recently updated to the runtime.
+    pub async fn set_work_pinned(&self, id: &str, pinned: bool) -> StorageResult<()> {
+        let id = id.to_owned();
         self.db
-            .read_interactive(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id, project_id, parent_chat_id, parent_node_id, title, prompt,
-                            execution_tier, reasoning_effort, budget_mode_json, status, phase,
-                            callback_policy, workdir, workspace_fingerprint, checkpoint_seq,
-                            checkpoint_artifact_id, checkpoint_path, checkpoint_sha256,
-                            usage_json, summary, result_json, error_message, pinned, archived,
-                            created_at_ms, updated_at_ms, finished_at_ms
-                     FROM works
-                     WHERE (?1 IS NULL OR project_id = ?1)
-                       AND (?2 IS NULL OR parent_chat_id = ?2)
-                       AND (?3 IS NULL OR status = ?3)
-                     ORDER BY pinned DESC, updated_at_ms DESC
-                     LIMIT ?4",
-                )?;
-                let mut rows = stmt.query(params![
-                    project_id,
-                    parent_chat_id,
-                    status.map(|s| s.as_str()),
-                    limit,
-                ])?;
-                let mut out = Vec::new();
-                while let Some(row) = rows.next()? {
-                    out.push(row_to_work_sql(row)??);
+            .write_tx(move |tx| {
+                if tx.execute(
+                    "UPDATE works SET pinned = ?2 WHERE id = ?1",
+                    params![id, pinned],
+                )? == 0
+                {
+                    return Err(StorageError::NotFound { entity: "work", id });
                 }
-                Ok(out)
+                Ok(())
             })
             .await
     }
@@ -247,6 +392,15 @@ impl WorksRepo {
         &self,
         id: &str,
         patch: UpdateWorkState,
+    ) -> StorageResult<WorkRecord> {
+        self.update_work_state_checked(id, patch, None).await
+    }
+
+    pub async fn update_work_state_checked(
+        &self,
+        id: &str,
+        patch: UpdateWorkState,
+        workspace: Option<WorkWorkspace>,
     ) -> StorageResult<WorkRecord> {
         let id = id.to_string();
         let now = now_epoch_ms();
@@ -259,7 +413,8 @@ impl WorksRepo {
                                 callback_policy, workdir, workspace_fingerprint, checkpoint_seq,
                                 checkpoint_artifact_id, checkpoint_path, checkpoint_sha256,
                                 usage_json, summary, result_json, error_message, pinned, archived,
-                                created_at_ms, updated_at_ms, finished_at_ms
+                                created_at_ms, updated_at_ms, finished_at_ms,
+                                model_override_provider_id, model_override_model_id, permission_tier, max_permission_tier, permission_revision
                          FROM works WHERE id = ?1",
                         params![id],
                         row_to_work_sql,
@@ -271,6 +426,27 @@ impl WorksRepo {
                         id: id.clone(),
                     })?;
 
+                if let Some(workspace) = workspace {
+                    workspace.check_project(tx, &id, work.project_id.as_deref())?;
+                    // The checkpoint was verified against this intersection. A
+                    // request from the prior execution must not modify this run.
+                    if let Some(grant) = workspace.permissions {
+                        let max_tier = grant.ceiling.permission_tier;
+                        let tier = grant.tier.intersect(max_tier);
+                        if tx.execute(
+                            "UPDATE works SET permission_tier = ?2, max_permission_tier = ?3,
+                                permission_ceiling_json = ?4, permission_revision = permission_revision + 1
+                             WHERE id = ?1 AND permission_revision = ?5",
+                            params![id, permission_tier_to_str(tier), permission_tier_to_str(max_tier),
+                                serde_json::to_string(&grant.ceiling)?, u64_to_i64(grant.revision)],
+                        )? != 1 {
+                            return Err(workspace::changed(&id));
+                        }
+                        work.max_permission_tier = Some(max_tier);
+                        work.permission_tier = Some(tier);
+                        work.permission_revision += 1;
+                    }
+                }
                 if let Some(status) = patch.status {
                     work.status = status;
                     if status.is_terminal() && work.finished_at_ms.is_none() {
@@ -1131,6 +1307,28 @@ impl WorksRepo {
     }
 }
 
+/// Read in the same snapshot as the events. Detaching a project or parent
+/// Chat must not expose events that still belong to its earlier scope.
+fn event_owner(
+    tx: &Transaction<'_>,
+    work_id: &str,
+) -> StorageResult<(Option<String>, Option<String>)> {
+    tx.query_row(
+        "SELECT project_id, parent_chat_id FROM works w
+         WHERE id = ?1 AND (parent_chat_id IS NULL OR EXISTS (
+             SELECT 1 FROM chats c
+             WHERE c.id = w.parent_chat_id AND c.temporary = 0
+         ))",
+        [work_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()?
+    .ok_or_else(|| StorageError::NotFound {
+        entity: "work",
+        id: work_id.to_owned(),
+    })
+}
+
 fn insert_event(
     tx: &Transaction<'_>,
     scope: EventScope,
@@ -1542,8 +1740,27 @@ fn row_to_work_sql(row: &Row<'_>) -> rusqlite::Result<StorageResult<WorkRecord>>
     let created_at_ms = i64_to_u64(row.get(24)?);
     let updated_at_ms = i64_to_u64(row.get(25)?);
     let finished_at_ms: Option<i64> = row.get(26)?;
+    let provider_id: Option<String> = row.get(27)?;
+    let model_id: Option<String> = row.get(28)?;
+    let permission_tier: Option<String> = row.get(29)?;
+    let max_permission_tier: Option<String> = row.get(30)?;
+    let permission_revision = i64_to_u64(row.get(31)?);
 
     let parse = (|| -> StorageResult<WorkRecord> {
+        let model_override = match (provider_id, model_id) {
+            (None, None) => None,
+            (Some(provider_id), Some(model_id)) => Some(WorkModelSelection {
+                provider_id,
+                model_id,
+            }),
+            _ => {
+                return Err(StorageError::IntegrityMismatch {
+                    id,
+                    expected: "both or neither Work model identifiers".into(),
+                    actual: "incomplete Work model override".into(),
+                });
+            }
+        };
         let budget_mode = serde_json::from_str(&budget_json)?;
         let usage = if usage_json.trim() == "{}" {
             TokenUsage::default()
@@ -1562,6 +1779,10 @@ fn row_to_work_sql(row: &Row<'_>) -> rusqlite::Result<StorageResult<WorkRecord>>
             title,
             prompt,
             execution_tier: parse_execution_tier(&tier_str),
+            permission_tier: permission_tier.as_deref().map(parse_permission_tier),
+            max_permission_tier: max_permission_tier.as_deref().map(parse_permission_tier),
+            permission_revision,
+            model_override,
             reasoning_effort: parse_reasoning_effort(effort_str),
             budget_mode,
             status: WorkStatus::parse(&status_str).unwrap_or(WorkStatus::Queued),

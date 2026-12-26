@@ -8,6 +8,11 @@ use crate::plan::UpdatePlanArgs;
 use crate::policy::DesktopLeaseState;
 use crate::policy::ReviewDecision;
 
+/// UTF-8 prefix retained for one live disclosure. This does not constrain
+/// model output or execution. Deferred delivery preserves one extra character
+/// when necessary so the desktop can distinguish truncation from completion.
+pub const REASONING_DISPLAY_BYTES: usize = 256 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub id: String,
@@ -62,6 +67,71 @@ pub struct DaemonEventEnvelope {
     pub event: EventMsg,
 }
 
+/// Only these tools produce entries in the Work terminal.
+pub fn is_shell_command(name: &str) -> bool {
+    matches!(name, "exec_command" | "shell_command")
+}
+
+/// One public preview, never a reconstructed pair. Call IDs can collide
+/// across workers. The sequence is local to the durable log, not the SSE bus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkCommandEvent {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub name: String,
+    pub preview: String,
+    pub result: Option<WorkCommandResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkCommandResult {
+    pub success: bool,
+    pub duration_ms: u64,
+}
+
+/// Ascending events from the newest page strictly before the supplied cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkCommandPage {
+    pub work_id: String,
+    pub events: Vec<WorkCommandEvent>,
+    pub next_before: Option<u64>,
+}
+
+/// Public timeline projections. Deliberately independent of the raw event
+/// enum, so adding a field there can never leak it into a conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkHistoryKind {
+    AgentMessage { message: String },
+    ToolCall { name: String, success: bool, duration_ms: u64 },
+    Phase { phase: String },
+    State { status: String },
+    Worker { archetype: String, status: String, phase: String },
+    Steering { status: String, count: u64 },
+    Boost { route: String, round: u64 },
+    Verification { passed: bool },
+    Plan { completed: u64, total: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkHistoryEvent {
+    pub seq: u64,
+    pub ts_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    pub kind: WorkHistoryKind,
+}
+
+/// Ascending durable seqs, independent of ephemeral SSE sequence numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkHistoryPage {
+    pub work_id: String,
+    pub events: Vec<WorkHistoryEvent>,
+    pub next_before: Option<u64>,
+}
+
 /// Rehydratable pending approval descriptor exposed to Desktop, CLI, and Mobile clients (PRD §6.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApprovalView {
@@ -81,9 +151,23 @@ pub struct PendingApprovalView {
     pub created_at_ms: u64,
 }
 
+/// A display request, never an instruction to run a command or navigate to a URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PanelContent {
+    Text { text: String },
+    Html { html: String },
+    File { path: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventMsg {
+    QuestionsChanged { pending: usize },
+    PanelRequested {
+        title: String,
+        content: PanelContent,
+    },
     SessionConfigured {
         session_id: String,
         model: String,
@@ -169,6 +253,26 @@ pub enum EventMsg {
         to_phase: String,
         reason: String,
     },
+    /// Public status only. Never include the private conversation or project memory.
+    BoostProgress {
+        run_id: String,
+        route: String,
+        reason: String,
+        round: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sampling: Option<crate::reasoning::SamplingSnapshot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair_reason: Option<String>,
+        #[serde(default)]
+        gaps: Vec<String>,
+        stagnant_rounds: u64,
+    },
+    /// A delta, counted once per accepted Work-level instruction.
+    WorkSteering {
+        run_id: String,
+        status: String,
+        count: u64,
+    },
     WorkerLifecycle {
         run_id: String,
         worker_id: String,
@@ -219,6 +323,8 @@ pub enum EventMsg {
 #[serde(rename_all = "snake_case")]
 pub enum TurnAbortReason {
     Interrupted,
+    GoalBlocked,
+    GoalStalled,
     MaxTurnsReached,
     BudgetExhausted,
     VerificationFailed,

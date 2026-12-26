@@ -48,6 +48,21 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), LeaseError> {
     }
 }
 
+/// Checked directly by the blocking writer, without relying on scheduling a
+/// background watcher while a file is being staged or published.
+#[derive(Clone, Copy)]
+struct PublicationGuard<'a> {
+    cancel: &'a CancellationToken,
+    revoked: &'a CancellationToken,
+}
+
+impl PublicationGuard<'_> {
+    fn check(self) -> Result<(), LeaseError> {
+        check_cancel(self.cancel)?;
+        check_cancel(self.revoked)
+    }
+}
+
 fn conflict(reason: impl Into<String>) -> LeaseError {
     LeaseError::MergeConflict(MergeConflictDetails {
         reason: reason.into(),
@@ -96,7 +111,20 @@ impl WorkspaceLeaseManager {
         ledger: Option<&mut WorkFileChangeLedger>,
         cancel: &CancellationToken,
     ) -> Result<MergeOutcome, LeaseError> {
-        check_cancel(cancel)?;
+        self.merge_worktree_with_permission(lease, artifacts, ledger, cancel, cancel)
+            .await
+    }
+
+    pub(crate) async fn merge_worktree_with_permission(
+        &self,
+        lease: &WorkspaceLease,
+        artifacts: Option<&ArtifactStore>,
+        ledger: Option<&mut WorkFileChangeLedger>,
+        cancel: &CancellationToken,
+        revoked: &CancellationToken,
+    ) -> Result<MergeOutcome, LeaseError> {
+        let guard = PublicationGuard { cancel, revoked };
+        guard.check()?;
         let tree = self.registered(lease)?;
         let root = self.workspace_root.clone();
         let store = artifacts.cloned();
@@ -109,6 +137,7 @@ impl WorkspaceLeaseManager {
         let plan = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(LeaseError::MergeCancelled),
+            _ = revoked.cancelled() => return Err(LeaseError::MergeCancelled),
             result = planning => result
                 .map_err(|err| conflict(format!("merge preparation stopped: {err}")))??,
         };
@@ -118,10 +147,11 @@ impl WorkspaceLeaseManager {
         let _primary_guard = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(LeaseError::MergeCancelled),
+            _ = revoked.cancelled() => return Err(LeaseError::MergeCancelled),
             guard = self.coordinator().acquire(domain, ResourcePriority::Background) => guard,
         };
         let _registered = self.registered(lease)?;
-        let publish = || plan.publish(&self.workspace_root, ledger, cancel);
+        let publish = || plan.publish(&self.workspace_root, ledger, guard);
         if tokio::runtime::Handle::current().runtime_flavor()
             == tokio::runtime::RuntimeFlavor::MultiThread
         {
@@ -148,6 +178,13 @@ impl WorkspaceLeaseManager {
             &cancel,
         )?;
         self.registered(lease)?;
-        plan.publish(&self.workspace_root, ledger, &cancel)
+        plan.publish(
+            &self.workspace_root,
+            ledger,
+            PublicationGuard {
+                cancel: &cancel,
+                revoked: &cancel,
+            },
+        )
     }
 }

@@ -41,6 +41,36 @@ const MIGRATIONS: &[Migration] = &[
         name: "v5_external_import_compat",
         sql: include_str!("sql/v5_external_import_compat.sql"),
     },
+    Migration {
+        version: 6,
+        name: "v6_reasoning_effort",
+        sql: include_str!("sql/v6_reasoning_effort.sql"),
+    },
+    Migration {
+        version: 7,
+        name: "v7_work_model_override",
+        sql: include_str!("sql/v7_work_model_override.sql"),
+    },
+    Migration {
+        version: 8,
+        name: "v8_work_workspace_origin",
+        sql: include_str!("sql/v8_work_workspace_origin.sql"),
+    },
+    Migration {
+        version: 9,
+        name: "v9_project_scopes",
+        sql: include_str!("sql/v9_project_scopes.sql"),
+    },
+    Migration {
+        version: 10,
+        name: "v10_chat_project_dream",
+        sql: include_str!("sql/v10_chat_project_dream.sql"),
+    },
+    Migration {
+        version: 11,
+        name: "v11_work_permissions",
+        sql: include_str!("sql/v11_work_permissions.sql"),
+    },
 ];
 
 /// Git may check out these reviewed files with LF or CRLF.
@@ -66,6 +96,34 @@ fn checksum_matches(version: i64, compiled: &str, recorded: &str) -> bool {
         4 => [
             "26d3dc1b33e32b77761244a7709bc9e10752c2062c4a1afa22571cb6f7e7e26c",
             "97f8873b4ac3b9b14373ee13204fc4fe0d87355f7e299c35d7ab68611b54ad78",
+        ],
+        5 => [
+            "2a676bd183a4ef00dbb3d5b1e78b93195bbd19eaae7bc49434be545284eab305",
+            "faa1e3a61e8c5206d7d185fc68d17cc98c2963577c9cba70e05a5477f9c0897b",
+        ],
+        6 => [
+            "6d1918762ab8d80618c2be8f85f8a1bc0b9191a6dd3d454bcec28dfe334dd832",
+            "404352ad1ef5ab0ec76ddd07aaa96d61c22c98cdcc95d050b1293265cfda8e3a",
+        ],
+        7 => [
+            "a74aef8a10e05ab05529e5e044ceb48040f89303e803723e5e6558c65a653912",
+            "5c6d4e1ac74f281011f8ab8a7ddc900c4aa73c615d9e7bbcc4dfeb256542d81d",
+        ],
+        8 => [
+            "d087d3d3c34209e4cf9a63f91b7752b8f9bd77b2a2b7ca2f145af6b5f2143059",
+            "cc9fe5309b4f6670429d7792f956d878502a0c43fca2a0cbefaa5fb0676b4dab",
+        ],
+        9 => [
+            "231347ab2f392aeb968a7ef628135001e3fb6661129854f6bdea19327b740c72",
+            "d6fa7fa0007b82911dde7e28578c41534f5c3bdd88a565e76d9f5d42859b4ca7",
+        ],
+        10 => [
+            "285d3e638794566be4781129cd62aa5fc9f9dcd352b0cf4a963696375c891104",
+            "0ef3311e8bf40b9f264b8fdfc16f23bf94eb02cb26de07fc42377556c08aec2d",
+        ],
+        11 => [
+            "c2af011219f7970dafc75e1226c281a8fa1618dac77ee327accb0c37fff9317a",
+            "774f3e364ee4d6d7e3e0f2200c37114ee8a27d16e96ef59c45938bfd120c26ac",
         ],
         _ => return false,
     };
@@ -248,6 +306,140 @@ mod tests {
     }
 
     #[test]
+    fn v6_preserves_imports_and_extends_effort_without_losing_links() -> StorageResult<()> {
+        use crate::models::parse_reasoning_effort;
+        use openo1_protocol::ReasoningEffort;
+
+        let mut conn = Connection::open_in_memory()?;
+        old_database(&conn, 5)?;
+        insert_tier(&conn, "legacy", "boost")?;
+        conn.execute_batch(
+            "INSERT INTO model_providers (id, name, base_url, created_at_ms, updated_at_ms)
+             VALUES ('p', 'provider', 'https://example.invalid', 1, 1);
+             INSERT INTO model_bindings (role, provider_id, model_id, reasoning_effort, updated_at_ms)
+             VALUES ('chat', 'p', 'model', 'medium', 1);
+             UPDATE chats SET reasoning_effort = 'low', external_source = 'import', external_id = 'c',
+                 starred = 1, do_not_remember = 1, metadata_json = '{\"imported\":true}';
+             UPDATE works SET reasoning_effort = 'high';
+             INSERT INTO artifacts (artifact_id, sha256, byte_len, kind, created_at_ms,
+                 last_accessed_at_ms, source_chat_id, source_node_id)
+             VALUES ('file', 'hash', 1, 'file', 1, 1, 'legacy', 'legacy');
+             CREATE TEMP TRIGGER reject_v6 BEFORE INSERT ON schema_migrations
+             WHEN NEW.version = 6 BEGIN SELECT RAISE(ABORT, 'test rollback'); END;",
+        )?;
+        assert!(run_migrations(&mut conn).is_err());
+        assert_eq!(current_schema_version(&conn)?, 5);
+        assert!(
+            conn.execute("UPDATE chats SET reasoning_effort = 'max'", [])
+                .is_err()
+        );
+        conn.execute_batch("DROP TRIGGER reject_v6;")?;
+        run_migrations(&mut conn)?;
+        assert_eq!(
+            current_schema_version(&conn)?,
+            MIGRATIONS.last().unwrap().version
+        );
+        check_tier(&conn, "legacy", "boost")?;
+        assert!(conn.prepare(
+            "SELECT 1 FROM chats c JOIN artifacts a ON a.source_chat_id = c.id
+             WHERE c.external_source = 'import' AND c.external_id = 'c'
+               AND c.starred = 1 AND c.do_not_remember = 1 AND c.metadata_json = '{\"imported\":true}'
+               AND a.source_node_id = c.active_leaf_node_id",
+        )?.exists([])?);
+        assert!(
+            conn.prepare(
+                "SELECT 1 FROM pragma_index_list('chats')
+             WHERE name = 'idx_chats_external_ref' AND \"unique\" = 1 AND partial = 1",
+            )?
+            .exists([])?
+        );
+
+        for (table, previous) in [
+            ("model_bindings", "medium"),
+            ("chats", "low"),
+            ("works", "high"),
+        ] {
+            let get = format!("SELECT reasoning_effort FROM {table}");
+            let set = format!("UPDATE {table} SET reasoning_effort = ?1");
+            assert_eq!(
+                conn.query_row(&get, [], |row| row.get::<_, String>(0))?,
+                previous
+            );
+            assert!(conn.execute(&set, ["unknown"]).is_err());
+            for value in [
+                None,
+                Some("none"),
+                Some("minimal"),
+                Some("low"),
+                Some("medium"),
+                Some("high"),
+                Some("xhigh"),
+                Some("max"),
+            ] {
+                assert_eq!(conn.execute(&set, [value])?, 1);
+                let stored = conn.query_row(&get, [], |row| row.get(0))?;
+                assert_eq!(
+                    parse_reasoning_effort(stored).map(ReasoningEffort::as_str),
+                    value
+                );
+            }
+        }
+        assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
+    fn v7_preserves_legacy_works_and_requires_paired_model_ids() -> StorageResult<()> {
+        let mut conn = Connection::open_in_memory()?;
+        old_database(&conn, 6)?;
+        insert_tier(&conn, "legacy", "boost")?;
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_v7 BEFORE INSERT ON schema_migrations
+             WHEN NEW.version = 7 BEGIN SELECT RAISE(ABORT, 'test rollback'); END;",
+        )?;
+        assert!(run_migrations(&mut conn).is_err());
+        assert_eq!(current_schema_version(&conn)?, 6);
+        assert!(
+            !conn
+                .prepare(
+                    "SELECT 1 FROM pragma_table_info('works') WHERE name LIKE 'model_override_%'"
+                )?
+                .exists([])?
+        );
+        conn.execute_batch("DROP TRIGGER reject_v7;")?;
+        run_migrations(&mut conn)?;
+        assert_eq!(
+            current_schema_version(&conn)?,
+            MIGRATIONS.last().unwrap().version
+        );
+        check_tier(&conn, "legacy", "boost")?;
+        assert!(
+            conn.prepare(
+                "SELECT 1 FROM works WHERE id = 'legacy'
+             AND model_override_provider_id IS NULL AND model_override_model_id IS NULL
+             AND workspace_origin IS NULL"
+            )?
+            .exists([])?
+        );
+        let set = "UPDATE works SET model_override_provider_id = ?1, model_override_model_id = ?2";
+        for pair in [
+            [Some("p"), None],
+            [None, Some("m")],
+            [Some(" "), Some("m")],
+            [Some("p"), Some("")],
+        ] {
+            assert!(conn.execute(set, pair).is_err());
+        }
+        assert_eq!(conn.execute(set, ["p", "m"])?, 1);
+        run_migrations(&mut conn)?;
+        assert!(conn.prepare(
+            "SELECT 1 FROM works WHERE model_override_provider_id = 'p' AND model_override_model_id = 'm'"
+        )?.exists([])?);
+        assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
     fn v2_migrates_legacy_deep_tiers_to_pro_and_accepts_new_boost() -> StorageResult<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("old-tiers.db");
@@ -269,7 +461,10 @@ mod tests {
         let mut conn = Connection::open(&path)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         run_migrations(&mut conn)?;
-        assert_eq!(current_schema_version(&conn)?, 5);
+        assert_eq!(
+            current_schema_version(&conn)?,
+            MIGRATIONS.last().unwrap().version
+        );
         check_tier(&conn, "standard", "standard")?;
         check_tier(&conn, "boost", "pro")?;
         check_tier(&conn, "deep_research", "pro")?;
@@ -310,7 +505,10 @@ mod tests {
             conn.execute_batch("DROP TRIGGER reject_migration;")?;
         }
         run_migrations(&mut conn)?;
-        assert_eq!(current_schema_version(&conn)?, 5);
+        assert_eq!(
+            current_schema_version(&conn)?,
+            MIGRATIONS.last().unwrap().version
+        );
         check_tier(&conn, "legacy", "pro")?;
         Ok(())
     }
@@ -339,7 +537,10 @@ mod tests {
             let mut conn = Connection::open(&path)?;
             conn.execute_batch("PRAGMA foreign_keys = ON;")?;
             run_migrations(&mut conn)?;
-            assert_eq!(current_schema_version(&conn)?, 5);
+            assert_eq!(
+                current_schema_version(&conn)?,
+                MIGRATIONS.last().unwrap().version
+            );
             for tier in ["standard", "boost", "pro"] {
                 check_tier(&conn, tier, tier)?;
             }

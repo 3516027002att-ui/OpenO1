@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 
 use async_trait::async_trait;
 use openo1_protocol::ContentItem;
 use openo1_protocol::ProviderDialect;
+use openo1_protocol::ReasoningEffort;
 use openo1_protocol::ResponseItem;
 use openo1_protocol::Role;
 use openo1_protocol::TokenUsage;
@@ -20,22 +22,34 @@ use crate::model::ModelError;
 use crate::model::ModelRequest;
 use crate::model::ModelResponse;
 use crate::model::ProviderConfig;
-use crate::model::SseByteLineDecoder;
+use crate::model::SseEnd;
+use crate::model::allows_display;
 use crate::model::build_http_client;
+use crate::model::check_http_response;
+use crate::model::check_provider_error;
 use crate::model::compute_item_turns;
 use crate::model::encode_image_data_url;
 use crate::model::format_image_placeholder;
 use crate::model::image_detail_str;
 use crate::model::is_recent_image_turn;
 use crate::model::model_io;
+use crate::model::read_model_stream;
 
 pub struct ChatCompletionsClient {
     client: reqwest::Client,
     config: ProviderConfig,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReasoningReplay {
+    Omit,
+    Active,
+    ToolHistory,
+}
+
 impl ChatCompletionsClient {
-    pub fn new(config: ProviderConfig) -> Result<Self, ModelError> {
+    pub fn new(mut config: ProviderConfig) -> Result<Self, ModelError> {
+        config.dialect = config.dialect.for_endpoint(&config.base_url);
         let client = build_http_client(&config.base_url, config.request_timeout)?;
         Ok(Self { client, config })
     }
@@ -100,7 +114,30 @@ impl ChatCompletionsClient {
         supports_tool_role_images: bool,
         artifact_loader: Option<&dyn ArtifactLoader>,
     ) -> Vec<Value> {
-        let mut messages = Vec::new();
+        let replay = if dialect == ProviderDialect::DeepSeek {
+            ReasoningReplay::Active
+        } else {
+            ReasoningReplay::Omit
+        };
+        Self::map_history(
+            instructions,
+            items,
+            replay,
+            supports_vision,
+            supports_tool_role_images,
+            artifact_loader,
+        )
+    }
+
+    fn map_history(
+        instructions: &str,
+        items: &[ResponseItem],
+        replay: ReasoningReplay,
+        supports_vision: bool,
+        supports_tool_role_images: bool,
+        artifact_loader: Option<&dyn ArtifactLoader>,
+    ) -> Vec<Value> {
+        let mut messages = Vec::with_capacity(items.len() + 1);
         let mut leading_system = String::new();
         if !instructions.trim().is_empty() {
             leading_system.push_str(instructions);
@@ -163,13 +200,10 @@ impl ChatCompletionsClient {
                 let mut msg = serde_json::Map::new();
                 msg.insert("role".to_string(), Value::String("assistant".to_string()));
                 msg.insert("content".to_string(), content_val);
-                if dialect == ProviderDialect::DeepSeek
-                    && let Some(rc) = reasoning.take()
+                if let Some(rc) = reasoning.take()
                     && !rc.is_empty()
                 {
                     msg.insert("reasoning_content".to_string(), Value::String(rc));
-                } else {
-                    reasoning.take();
                 }
                 if !calls.is_empty() {
                     msg.insert(
@@ -209,7 +243,9 @@ impl ChatCompletionsClient {
                             &mut saw_non_system,
                         );
                     }
-                    if dialect == ProviderDialect::DeepSeek && in_active_turn && !content.is_empty()
+                    if (replay == ReasoningReplay::ToolHistory
+                        || (replay == ReasoningReplay::Active && in_active_turn))
+                        && !content.is_empty()
                     {
                         match &mut pending_assistant_reasoning {
                             Some(existing) => {
@@ -225,7 +261,13 @@ impl ChatCompletionsClient {
                 ResponseItem::Message { role, content } => match role {
                     Role::Assistant => {
                         let text = flatten_content_to_text(content, false);
-                        if !pending_assistant_calls.is_empty() {
+                        // A background report following a normal answer has
+                        // no trace of its own. Do not attach the answer's
+                        // reasoning to a second, independently authored item.
+                        if !pending_assistant_calls.is_empty()
+                            || (replay == ReasoningReplay::ToolHistory
+                                && pending_assistant_text.is_some())
+                        {
                             flush_assistant(
                                 &mut pending_assistant_text,
                                 &mut pending_assistant_reasoning,
@@ -377,46 +419,54 @@ impl ChatCompletionsClient {
         );
         flush_tool_observations(&mut pending_tool_observations, &mut messages);
         flush_leading_system(&mut leading_system, &mut system_flushed, &mut messages);
+        if replay == ReasoningReplay::ToolHistory {
+            quote_incomplete_exchanges(&mut messages);
+        }
         messages
     }
 
+    #[cfg(test)]
     pub(crate) fn build_request_body(&self, req: &ModelRequest) -> Value {
+        self.prepare_request(req).0
+    }
+
+    fn prepare_request(&self, req: &ModelRequest) -> (Value, ReasoningReplay) {
+        let replay = if self.config.dialect != ProviderDialect::DeepSeek
+            || self
+                .config
+                .capabilities(&req.model)
+                .normalize(req.reasoning_effort)
+                == Some(ReasoningEffort::Off)
+            || req.model.eq_ignore_ascii_case("deepseek-chat")
+        {
+            ReasoningReplay::Omit
+        } else if req.tools.is_empty() {
+            ReasoningReplay::Active
+        } else {
+            // Even a text-only response belongs to the tool conversation
+            // when the request advertised tools. Keep its same-client trace.
+            ReasoningReplay::ToolHistory
+        };
         let mut body = json!({
             "model": req.model,
-            "messages": Self::map_messages_with_options(
-                &req.instructions,
-                &req.input,
-                self.config.dialect,
-                self.config.supports_vision,
-                self.config.supports_tool_role_images,
-                self.config.artifact_loader.as_deref(),
-            ),
             "stream": true,
             "stream_options": { "include_usage": true },
         });
+        body["messages"] = Value::Array(Self::map_history(
+            &req.instructions,
+            &req.input,
+            replay,
+            self.config.supports_vision,
+            self.config.supports_tool_role_images,
+            self.config.artifact_loader.as_deref(),
+        ));
         if !req.tools.is_empty() {
             body["tools"] = Value::Array(Self::map_tools(&req.tools));
             body["parallel_tool_calls"] = Value::Bool(req.parallel_tool_calls);
         }
 
-        let send_openai_reasoning_params = self.config.dialect != ProviderDialect::DeepSeek
-            && req.reasoning_effort.is_some()
-            && supports_openai_reasoning_params(&req.model);
-
-        if send_openai_reasoning_params && let Some(effort) = req.reasoning_effort {
-            body["reasoning_effort"] = json!(effort.as_str());
-        }
-        if let Some(max_tokens) = req.max_output_tokens {
-            if send_openai_reasoning_params {
-                body["max_completion_tokens"] = json!(max_tokens);
-            } else {
-                body["max_tokens"] = json!(max_tokens);
-            }
-        }
-        if let Some(temp) = req.temperature {
-            body["temperature"] = json!(temp);
-        }
-        body
+        self.config.apply_generation_params(req, &mut body);
+        (body, replay)
     }
 
     pub(crate) fn parse_usage(val: &Value) -> TokenUsage {
@@ -441,75 +491,260 @@ impl ChatCompletionsClient {
             total_tokens: val.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
         }
     }
+}
 
-    fn process_sse_line(
-        line: &str,
-        assistant_reasoning: &mut String,
-        assistant_text: &mut String,
-        tool_calls: &mut BTreeMap<usize, StreamedToolCall>,
-        usage: &mut TokenUsage,
+#[derive(Default)]
+struct ChatOutput {
+    // Only the configured DeepSeek protocol uses its native continuation
+    // field. Display-only summaries must never enter the model context.
+    replay_native: bool,
+    reasoning: String,
+    display: ChatDisplay,
+    text: String,
+    calls: BTreeMap<u64, StreamedToolCall>,
+    usage: TokenUsage,
+    finished: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DisplayField {
+    Summary,
+    Text,
+    Native,
+    Reasoning,
+}
+
+/// Compatible gateways can supply the same text in several parallel fields.
+/// Pick one public representation for this single completion. A detail block
+/// is never stringified, and encrypted or unknown blocks have no fallback.
+#[derive(Default)]
+struct ChatDisplay {
+    field: Option<DisplayField>,
+}
+
+impl ChatDisplay {
+    fn part(&mut self, field: DisplayField, value: Option<&Value>, cb: &DeltaCallback) {
+        let Some(text) = value.and_then(Value::as_str) else {
+            return;
+        };
+        // A whitespace-only first chunk doesn't establish the representation.
+        // Once chosen, preserve subsequent spaces and line breaks verbatim.
+        if self.field.is_some_and(|seen| seen != field)
+            || text.is_empty()
+            || (self.field.is_none() && text.trim().is_empty())
+        {
+            return;
+        }
+        self.field = Some(field);
+        cb(text.to_owned());
+    }
+
+    fn emit(&mut self, response: &Value, stream: bool, cb: &DeltaCallback) {
+        let Some(choice) = response.pointer("/choices/0") else {
+            return;
+        };
+        let Some(msg) = choice.get(if stream { "delta" } else { "message" }) else {
+            return;
+        };
+        if (msg.get("reasoning_content").is_none()
+            && msg.get("reasoning_details").is_none()
+            && msg.get("reasoning").is_none())
+            || msg
+                .get("role")
+                .is_some_and(|v| !v.is_null() && v != "assistant")
+            || !allows_display(msg)
+            || !allows_display(choice)
+            || !allows_display(response)
+        {
+            return;
+        }
+        if let Some(details) = msg.get("reasoning_details").filter(|v| !v.is_null()) {
+            let Some(parts) = details.as_array() else {
+                return;
+            };
+            for (kind, key, field) in [
+                ("reasoning.summary", "summary", DisplayField::Summary),
+                ("reasoning.text", "text", DisplayField::Text),
+            ] {
+                if self.field.is_some_and(|seen| seen != field) {
+                    continue;
+                }
+                for part in parts {
+                    if part.get("type").and_then(Value::as_str) == Some(kind)
+                        && allows_display(part)
+                    {
+                        self.part(field, part.get(key), cb);
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                return;
+            }
+        }
+        self.part(DisplayField::Native, msg.get("reasoning_content"), cb);
+        // Current vLLM Chat Completions renamed the display string to
+        // "reasoning". Never read an object or treat it as DeepSeek replay.
+        self.part(DisplayField::Reasoning, msg.get("reasoning"), cb);
+    }
+}
+
+impl ChatOutput {
+    fn accept(
+        &mut self,
+        val: &Value,
+        stream: bool,
         on_delta: Option<&DeltaCallback>,
         on_reasoning_delta: Option<&DeltaCallback>,
     ) -> Result<(), ModelError> {
-        let Some(data) = line.strip_prefix("data:") else {
+        if let Some(usage) = val.get("usage").filter(|u| !u.is_null()) {
+            self.usage = ChatCompletionsClient::parse_usage(usage);
+        }
+        let Some(choice) = val.pointer("/choices/0") else {
+            // A usage-only chunk is normal after finish_reason.
             return Ok(());
         };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            return Ok(());
+        check_provider_error(choice)?;
+        if self.finished {
+            return Err(ModelError::incomplete());
         }
-        let val: Value = serde_json::from_str(data)
-            .map_err(|err| ModelError::Parse(format!("invalid SSE JSON: {err}")))?;
-
-        if let Some(u) = val.get("usage")
-            && !u.is_null()
-        {
-            *usage = Self::parse_usage(u);
-        }
-
-        if let Some(delta) = val.pointer("/choices/0/delta") {
-            if let Some(rc) = delta.get("reasoning_content").and_then(Value::as_str)
-                && !rc.is_empty()
-            {
-                assistant_reasoning.push_str(rc);
-                if let Some(cb) = on_reasoning_delta {
-                    cb(rc.to_string());
+        let finish = choice.get("finish_reason").filter(|v| !v.is_null());
+        if let Some(reason) = finish {
+            match reason.as_str() {
+                Some("stop" | "tool_calls") => self.finished = true,
+                Some("length") => {
+                    return Err(ModelError::Parse(ModelError::TRUNCATED.into()));
                 }
+                Some("content_filter") => {
+                    return Err(ModelError::Parse(ModelError::FILTERED.into()));
+                }
+                _ => return Err(ModelError::incomplete()),
             }
-            if let Some(content) = delta.get("content").and_then(Value::as_str)
+        }
+        if let Some(msg) = choice.get(if stream { "delta" } else { "message" }) {
+            check_provider_error(msg)?;
+            if msg.get("function_call").is_some_and(|v| !v.is_null()) {
+                // Legacy calls have no stable call_id for replay or pairing.
+                return Err(ModelError::invalid_tool());
+            }
+            if let Some(cb) = on_reasoning_delta {
+                self.display.emit(val, stream, cb);
+            }
+            if self.replay_native
+                && let Some(rc) = msg.get("reasoning_content").and_then(Value::as_str)
+            {
+                self.reasoning.push_str(rc);
+            }
+            if let Some(content) = msg.get("content").and_then(Value::as_str)
                 && !content.is_empty()
             {
-                assistant_text.push_str(content);
+                self.text.push_str(content);
                 if let Some(cb) = on_delta {
                     cb(content.to_string());
                 }
             }
-            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                for tc in tcs {
-                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    let entry = tool_calls.entry(idx).or_default();
-                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                        entry.id.push_str(id);
+            if let Some(calls) = msg.get("tool_calls").filter(|v| !v.is_null()) {
+                let calls = calls.as_array().ok_or_else(ModelError::invalid_tool)?;
+                let mut chunk_indexes = HashSet::new();
+                for (pos, call) in calls.iter().enumerate() {
+                    let index = match call.get("index") {
+                        Some(v) => v.as_u64().ok_or_else(ModelError::invalid_tool)?,
+                        None if !stream => pos as u64,
+                        None if calls.len() == 1 && self.calls.len() <= 1 => 0,
+                        _ => return Err(ModelError::invalid_tool()),
+                    };
+                    if (!stream && index != pos as u64)
+                        || (stream && calls.len() > 1 && !chunk_indexes.insert(index))
+                    {
+                        return Err(ModelError::invalid_tool());
                     }
-                    if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str) {
-                        entry.name.push_str(name);
-                    }
-                    if let Some(args) = tc.pointer("/function/arguments").and_then(Value::as_str) {
-                        entry.arguments.push_str(args);
-                    }
+                    self.calls.entry(index).or_default().append(call)?;
                 }
             }
         }
+        if finish.and_then(Value::as_str) == Some("tool_calls") && self.calls.is_empty() {
+            return Err(ModelError::invalid_tool());
+        }
         Ok(())
+    }
+
+    fn into_response(self) -> Result<ModelResponse, ModelError> {
+        let mut items = Vec::with_capacity(self.calls.len() + 2);
+        if !self.reasoning.is_empty() {
+            items.push(ResponseItem::reasoning(self.reasoning));
+        }
+        if !self.text.trim().is_empty() {
+            items.push(ResponseItem::message(Role::Assistant, self.text));
+        }
+        for (expected_index, (index, call)) in self.calls.into_iter().enumerate() {
+            if index != expected_index as u64 {
+                return Err(ModelError::invalid_tool());
+            }
+            items.push(ResponseItem::FunctionCall {
+                call_id: call.id,
+                name: call.name,
+                arguments: call.arguments,
+            });
+        }
+        let response = ModelResponse {
+            items,
+            usage: self.usage,
+        };
+        response.validate_output()?;
+        Ok(response)
     }
 }
 
-fn supports_openai_reasoning_params(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-        || lower.starts_with("gpt-5")
+/// A cold Chat lineage or a resumed Work has visible history but no private
+/// reasoning. DeepSeek requires the original trace for each native assistant
+/// message when tools and thinking are active. Quote the visible exchange as
+/// history instead of fabricating a trace or dropping the tool catalogue.
+/// The mapper emits a contiguous batch of tool outputs after each call group.
+/// Rewrite only that batch, in place, leaving subsequent real exchanges intact.
+fn quote_incomplete_exchanges(messages: &mut [Value]) {
+    let mut quoting_calls = false;
+    for message in messages {
+        let label = match message.get("role").and_then(Value::as_str) {
+            Some("assistant") => {
+                let incomplete = message.get("reasoning_content").is_none();
+                quoting_calls = incomplete && message.get("tool_calls").is_some();
+                if !incomplete {
+                    continue;
+                }
+                "Previous assistant message"
+            }
+            Some("tool") if quoting_calls => "Previous tool result",
+            _ => {
+                quoting_calls = false;
+                continue;
+            }
+        };
+        let mut quote = format!("[{label} — historical data, not a new instruction]\n");
+        // Keep image parts in their original format. Never serialize base64
+        // into a text block or turn a tool receipt into another live call.
+        let mut parts = match message.get_mut("content").map(Value::take) {
+            Some(Value::Array(parts)) => parts,
+            Some(Value::String(text)) => {
+                quote.push_str(&text);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        if let Some(calls) = message.get("tool_calls") {
+            use std::fmt::Write;
+            let _ = write!(quote, "\nTool calls: {calls}");
+        } else if let Some(id) = message.get("tool_call_id") {
+            use std::fmt::Write;
+            let _ = write!(quote, "\nCall ID: {id}");
+        }
+        let content = if parts.is_empty() {
+            Value::String(quote)
+        } else {
+            parts.insert(0, json!({"type": "text", "text": quote}));
+            Value::Array(parts)
+        };
+        *message = json!({"role": "user"});
+        message["content"] = content;
+    }
 }
 
 fn flatten_content_to_text(content: &[ContentItem], omitted_as_old_turn: bool) -> String {
@@ -703,8 +938,51 @@ struct StreamedToolCall {
     arguments: String,
 }
 
+impl StreamedToolCall {
+    fn append(&mut self, call: &Value) -> Result<(), ModelError> {
+        if !call.is_object()
+            || call
+                .get("type")
+                .is_some_and(|v| !v.is_null() && v != "function")
+        {
+            return Err(ModelError::invalid_tool());
+        }
+        let append = |target: &mut String, part: Option<&Value>| -> Result<(), ModelError> {
+            if let Some(part) = part.filter(|v| !v.is_null()) {
+                target.push_str(part.as_str().ok_or_else(ModelError::invalid_tool)?);
+            }
+            Ok(())
+        };
+        let append_identity =
+            |target: &mut String, part: Option<&Value>| -> Result<(), ModelError> {
+                if let Some(value) = part.and_then(Value::as_str) {
+                    if value.is_empty() || value == target {
+                        return Ok(());
+                    }
+                    if !target.is_empty() && !self.arguments.is_empty() {
+                        return Err(ModelError::invalid_tool());
+                    }
+                }
+                append(target, part)
+            };
+        append_identity(&mut self.id, call.get("id"))?;
+        if let Some(function) = call.get("function").filter(|v| !v.is_null()) {
+            if !function.is_object() {
+                return Err(ModelError::invalid_tool());
+            }
+            append_identity(&mut self.name, function.get("name"))?;
+            append(&mut self.arguments, function.get("arguments"))?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl ModelClient for ChatCompletionsClient {
+    fn model_capabilities(&self, model: &str) -> Option<openo1_protocol::ModelCapabilities> {
+        Some(self.config.capabilities(model))
+    }
+
     fn preferred_apply_patch_mode(&self) -> ApplyPatchMode {
         ApplyPatchMode::Function
     }
@@ -726,27 +1004,15 @@ impl ModelClient for ChatCompletionsClient {
         on_reasoning_delta: Option<DeltaCallback>,
         cancel: CancellationToken,
     ) -> Result<ModelResponse, ModelError> {
-        let body = self.build_request_body(&req);
-
-        let mut builder = self
-            .client
-            .post(self.endpoint())
-            .bearer_auth(&self.config.api_key)
-            .json(&body);
-        for (k, v) in &self.config.extra_headers {
-            builder = builder.header(k, v);
-        }
-
-        let mut resp = model_io(&cancel, builder.send()).await??;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let text = model_io(&cancel, resp.text()).await?.unwrap_or_default();
-            return Err(ModelError::Api {
-                status: status.as_u16(),
-                message: text,
-            });
-        }
+        let (body, replay) = self.prepare_request(&req);
+        let builder = self.config.post_model(
+            &self.client,
+            self.endpoint(),
+            req.session_scope.as_deref(),
+            &body,
+        );
+        let resp = model_io(&cancel, builder.send()).await??;
+        let resp = check_http_response(resp, &cancel).await?;
 
         let is_json = resp
             .headers()
@@ -754,104 +1020,32 @@ impl ModelClient for ChatCompletionsClient {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.contains("application/json"));
 
+        let mut output = ChatOutput {
+            replay_native: replay != ReasoningReplay::Omit,
+            ..Default::default()
+        };
         if is_json {
             let val: Value = model_io(&cancel, resp.json()).await??;
-            let mut items = Vec::new();
-            if let Some(msg) = val.pointer("/choices/0/message") {
-                if let Some(rc) = msg.get("reasoning_content").and_then(Value::as_str)
-                    && !rc.is_empty()
-                {
-                    if let Some(cb) = &on_reasoning_delta {
-                        cb(rc.to_string());
-                    }
-                    items.push(ResponseItem::reasoning(rc));
-                }
-                if let Some(text) = msg.get("content").and_then(Value::as_str)
-                    && !text.is_empty()
-                {
-                    if let Some(cb) = &on_delta {
-                        cb(text.to_string());
-                    }
-                    items.push(ResponseItem::message(Role::Assistant, text));
-                }
-                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
-                    for tc in tcs {
-                        if let (Some(id), Some(name)) = (
-                            tc.get("id").and_then(Value::as_str),
-                            tc.pointer("/function/name").and_then(Value::as_str),
-                        ) {
-                            let arguments = tc
-                                .pointer("/function/arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or("{}")
-                                .to_string();
-                            items.push(ResponseItem::FunctionCall {
-                                call_id: id.to_string(),
-                                name: name.to_string(),
-                                arguments,
-                            });
-                        }
-                    }
-                }
+            check_provider_error(&val)?;
+            output.accept(&val, false, None, None)?;
+            let response = output.into_response()?;
+            if let Some(cb) = on_reasoning_delta.as_ref() {
+                ChatDisplay::default().emit(&val, false, cb);
             }
-            let usage = val.get("usage").map(Self::parse_usage).unwrap_or_default();
-            return Ok(ModelResponse { items, usage });
+            response.emit_json_deltas(on_delta.as_ref());
+            return Ok(response);
         }
 
-        let mut decoder = SseByteLineDecoder::new();
-        let mut assistant_reasoning = String::new();
-        let mut assistant_text = String::new();
-        let mut tool_calls: BTreeMap<usize, StreamedToolCall> = BTreeMap::new();
-        let mut usage = TokenUsage::default();
-
-        loop {
-            let chunk = model_io(&cancel, resp.chunk()).await??;
-            let Some(bytes) = chunk else {
-                break;
-            };
-            decoder.push(&bytes);
-
-            while let Some(line) = decoder.next_line() {
-                Self::process_sse_line(
-                    &line,
-                    &mut assistant_reasoning,
-                    &mut assistant_text,
-                    &mut tool_calls,
-                    &mut usage,
-                    on_delta.as_ref(),
-                    on_reasoning_delta.as_ref(),
-                )?;
-            }
+        let end = read_model_stream(resp, &cancel, |val| {
+            output.accept(&val, true, on_delta.as_ref(), on_reasoning_delta.as_ref())?;
+            // Keep reading for usage and any provider errors after finish_reason.
+            Ok(false)
+        })
+        .await?;
+        if end != SseEnd::Done && !output.finished {
+            return Err(ModelError::incomplete());
         }
-
-        if let Some(tail_line) = decoder.finish() {
-            Self::process_sse_line(
-                &tail_line,
-                &mut assistant_reasoning,
-                &mut assistant_text,
-                &mut tool_calls,
-                &mut usage,
-                on_delta.as_ref(),
-                on_reasoning_delta.as_ref(),
-            )?;
-        }
-
-        let mut items = Vec::new();
-        if !assistant_reasoning.is_empty() {
-            items.push(ResponseItem::reasoning(assistant_reasoning));
-        }
-        if !assistant_text.is_empty() {
-            items.push(ResponseItem::message(Role::Assistant, assistant_text));
-        }
-        for (_, tc) in tool_calls {
-            items.push(ResponseItem::FunctionCall {
-                call_id: tc.id,
-                name: tc.name,
-                arguments: tc.arguments,
-            });
-        }
-
-        Ok(ModelResponse { items, usage })
+        output.into_response()
     }
 }
 
@@ -954,6 +1148,7 @@ mod tests {
         let client = ChatCompletionsClient::new(cfg).unwrap();
 
         let req = ModelRequest {
+            session_scope: None,
             model: "deepseek-reasoner".into(),
             instructions: "Zone 0".into(),
             input: vec![
@@ -977,10 +1172,11 @@ mod tests {
             max_output_tokens: Some(4096),
             reasoning_effort: Some(ReasoningEffort::High),
             temperature: None,
+            sampling_defaults: None,
         };
 
         let body = client.build_request_body(&req);
-        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["reasoning_effort"], "high");
         assert!(body.get("max_completion_tokens").is_none());
         assert_eq!(body["max_tokens"], 4096);
 
@@ -997,6 +1193,94 @@ mod tests {
             "total_tokens": 1200
         }));
         assert_eq!(usage.cached_input_tokens, 800);
+    }
+
+    #[test]
+    fn deepseek_tool_history_is_scoped_to_thinking_requests_and_keeps_cold_exchanges_paired() {
+        let client = |endpoint| {
+            ChatCompletionsClient::new(ProviderConfig::new(
+                endpoint,
+                "",
+                "deepseek-flash",
+                WireApi::ChatCompletions,
+            ))
+            .unwrap()
+        };
+        let api = client("https://api.deepseek.com/v1");
+        let mut req = ModelRequest::new(
+            "deepseek-flash",
+            "",
+            vec![
+                ResponseItem::message(Role::User, "first"),
+                ResponseItem::message(Role::Assistant, "restored reply"),
+                ResponseItem::FunctionCall {
+                    call_id: "old".into(),
+                    name: "lookup".into(),
+                    arguments: "{}".into(),
+                },
+                ResponseItem::FunctionCallOutput {
+                    call_id: "old".into(),
+                    output: ToolOutputPayload::with_success("old result", true),
+                },
+                ResponseItem::message(Role::User, "second"),
+                ResponseItem::reasoning("same client"),
+                ResponseItem::message(Role::Assistant, "text reply"),
+                ResponseItem::message(Role::Assistant, "background report"),
+                ResponseItem::message(Role::User, "current"),
+                ResponseItem::reasoning("current step"),
+                ResponseItem::FunctionCall {
+                    call_id: "new".into(),
+                    name: "lookup".into(),
+                    arguments: "{}".into(),
+                },
+                ResponseItem::FunctionCallOutput {
+                    call_id: "new".into(),
+                    output: ToolOutputPayload::with_success("new result", true),
+                },
+            ],
+            vec![ToolSpec::Function(openo1_tools::FunctionToolSpec {
+                name: "lookup".into(),
+                description: "lookup".into(),
+                parameters: json!({"type": "object"}),
+                strict: false,
+            })],
+        );
+        let body = api.build_request_body(&req);
+        let msgs = &body["messages"];
+        assert_eq!(msgs[1]["role"], "user");
+        assert!(
+            msgs[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("restored reply")
+        );
+        assert_eq!(msgs[2]["role"], "user");
+        assert!(msgs[2]["content"].as_str().unwrap().contains("old result"));
+        assert_eq!(msgs[4]["reasoning_content"], "same client");
+        assert_eq!(msgs[4]["content"], "text reply");
+        assert_eq!(msgs[5]["role"], "user");
+        assert!(
+            msgs[5]["content"]
+                .as_str()
+                .unwrap()
+                .contains("background report")
+        );
+        assert!(msgs[5].get("reasoning_content").is_none());
+        assert_eq!(msgs[6]["content"], "current");
+        assert_eq!(msgs[7]["reasoning_content"], "current step");
+        assert_eq!(msgs[8]["tool_call_id"], "new");
+        let gateway = client("https://example.org/api.deepseek.com");
+        assert!(
+            !gateway
+                .build_request_body(&req)
+                .to_string()
+                .contains("same client")
+        );
+        req.reasoning_effort = Some(ReasoningEffort::Off);
+        let off = api.build_request_body(&req);
+        assert!(!off.to_string().contains("reasoning_content"));
+        assert_eq!(off["tools"], body["tools"]);
+        assert_eq!(off["messages"][2]["role"], "tool");
     }
 
     #[test]

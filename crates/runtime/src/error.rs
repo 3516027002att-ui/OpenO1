@@ -20,6 +20,9 @@ pub enum RuntimeError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    #[error("Pro 已锁定。请使用 Standard 或 Boost 新建任务。")]
+    WorkTierLocked,
+
     #[error("conflict on {entity} '{id}': {reason}")]
     Conflict {
         code: &'static str,
@@ -132,7 +135,7 @@ impl RuntimeError {
             | Self::RollbackConflict { .. }
             | Self::ResumeDrift { .. }
             | Self::Busy(_) => 409,
-            Self::Locked { .. } => 423,
+            Self::Locked { .. } | Self::WorkTierLocked => 423,
             Self::ProviderNotConfigured(_) => 503,
             Self::Model(_) => 502,
             Self::RollbackBookkeepingFailed { .. }
@@ -156,6 +159,7 @@ impl RuntimeError {
             Self::RollbackPartial { .. } => "work_rollback_partial",
             Self::ResumeDrift { .. } => "workspace_fingerprint_drift",
             Self::Locked { .. } => "locked",
+            Self::WorkTierLocked => "work_tier_locked",
             Self::Busy(_) => "busy",
             Self::ProviderNotConfigured(_) => "provider_not_configured",
             Self::Model(_) => "model_error",
@@ -172,6 +176,7 @@ impl RuntimeError {
     pub fn details(&self) -> Value {
         match self {
             Self::NotFound { entity, id } => json!({ "entity": entity, "id": id }),
+            Self::WorkTierLocked => json!({ "execution_tier": "pro" }),
             Self::Conflict {
                 entity,
                 id,
@@ -230,6 +235,8 @@ impl From<StorageError> for RuntimeError {
                     "dream_run" => "dream_already_running",
                     "model_provider" => "provider_in_use",
                     "chat_branch" => "chat_branch_changed",
+                    "work_workspace_binding" => "work_workspace_binding_changed",
+                    "work_permission" => "work_permission_changed",
                     _ => "conflict",
                 };
                 Self::Conflict {

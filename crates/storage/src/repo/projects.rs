@@ -1,4 +1,5 @@
 use openo1_protocol::CapabilityPolicy;
+use openo1_protocol::PermissionTier;
 use rusqlite::OptionalExtension;
 use rusqlite::Row;
 use rusqlite::params;
@@ -12,6 +13,7 @@ use crate::models::CreateProject;
 use crate::models::CreateProjectMemory;
 use crate::models::MemoryStatus;
 use crate::models::Project;
+use crate::models::ProjectKind;
 use crate::models::ProjectMemory;
 use crate::models::RecallEntityKind;
 use crate::models::UpdateProject;
@@ -24,6 +26,17 @@ use crate::time::i64_to_u64;
 use crate::time::new_id;
 use crate::time::now_epoch_ms;
 use crate::time::u64_to_i64;
+
+pub mod recall;
+
+fn project_policy(tier: PermissionTier, policy: Option<CapabilityPolicy>) -> CapabilityPolicy {
+    let Some(mut policy) = policy else {
+        return CapabilityPolicy::from_tier(tier);
+    };
+    // A nested, more restrictive tier must not be overwritten by a default.
+    policy.permission_tier = tier.intersect(policy.permission_tier);
+    policy
+}
 
 /// Repository for L1 `projects` and Work-isolated `project_memories`.
 #[derive(Clone)]
@@ -43,16 +56,32 @@ impl ProjectsRepo {
                 "project name cannot be empty".to_string(),
             ));
         }
+        // Legacy clients identify a Work project by binding a directory.
+        let kind = input.project_kind.unwrap_or(if input.workspace_mode == WorkspaceMode::None {
+            ProjectKind::Chat
+        } else {
+            ProjectKind::Work
+        });
+        let tier = input.permission_tier.unwrap_or(match kind {
+            ProjectKind::Chat => PermissionTier::Restricted,
+            ProjectKind::Work => PermissionTier::FullAccess,
+        });
+        if (kind == ProjectKind::Chat && (input.workspace_mode != WorkspaceMode::None
+            || input.workspace_path.is_some() || input.capability_policy.is_some()
+            || tier != PermissionTier::Restricted))
+            || (kind == ProjectKind::Work && !input.instructions.is_empty())
+        {
+            return Err(StorageError::InvalidArgument(
+                "Chat 项目使用项目指令，工作目录和权限仅适用于 Work 项目。".into(),
+            ));
+        }
         validate_workspace_binding(input.workspace_mode, input.workspace_path.as_deref())?;
 
         let id = input
             .id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| new_id("proj"));
-        let mut policy = input
-            .capability_policy
-            .unwrap_or_else(|| CapabilityPolicy::from_tier(input.permission_tier));
-        policy.permission_tier = input.permission_tier;
+        let policy = project_policy(tier, input.capability_policy);
         let policy_json = serde_json::to_string(&policy)?;
         let now = now_epoch_ms();
 
@@ -62,28 +91,32 @@ impl ProjectsRepo {
                     "INSERT INTO projects (
                         id, name, description, workspace_mode, workspace_path,
                         permission_tier, capability_policy_json, pinned, archived,
-                        created_at_ms, updated_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9)",
+                        created_at_ms, updated_at_ms, project_kind, instructions
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, ?10, ?11)",
                     params![
                         id,
                         name,
                         input.description,
                         input.workspace_mode.as_str(),
                         input.workspace_path,
-                        permission_tier_to_str(input.permission_tier),
+                        permission_tier_to_str(policy.permission_tier),
                         policy_json,
                         i64::from(input.pinned),
                         u64_to_i64(now),
+                        kind.as_str(),
+                        input.instructions,
                     ],
                 )?;
 
                 Ok(Project {
+                    project_kind: kind,
+                    instructions: input.instructions,
                     id,
                     name,
                     description: input.description,
                     workspace_mode: input.workspace_mode,
                     workspace_path: input.workspace_path,
-                    permission_tier: input.permission_tier,
+                    permission_tier: policy.permission_tier,
                     capability_policy: policy,
                     pinned: input.pinned,
                     archived: false,
@@ -97,18 +130,7 @@ impl ProjectsRepo {
     pub async fn get_project(&self, id: &str) -> StorageResult<Option<Project>> {
         let id = id.to_string();
         self.db
-            .read_interactive(move |conn| {
-                conn.query_row(
-                    "SELECT id, name, description, workspace_mode, workspace_path,
-                            permission_tier, capability_policy_json, pinned, archived,
-                            created_at_ms, updated_at_ms
-                     FROM projects WHERE id = ?1",
-                    params![id],
-                    row_to_project_sql,
-                )
-                .optional()?
-                .transpose()
-            })
+            .read_interactive(move |conn| project_by_id(conn, &id))
             .await
     }
 
@@ -118,13 +140,13 @@ impl ProjectsRepo {
                 let sql = if include_archived {
                     "SELECT id, name, description, workspace_mode, workspace_path,
                             permission_tier, capability_policy_json, pinned, archived,
-                            created_at_ms, updated_at_ms
+                            created_at_ms, updated_at_ms, project_kind, instructions
                      FROM projects
                      ORDER BY archived ASC, pinned DESC, updated_at_ms DESC"
                 } else {
                     "SELECT id, name, description, workspace_mode, workspace_path,
                             permission_tier, capability_policy_json, pinned, archived,
-                            created_at_ms, updated_at_ms
+                            created_at_ms, updated_at_ms, project_kind, instructions
                      FROM projects
                      WHERE archived = 0
                      ORDER BY pinned DESC, updated_at_ms DESC"
@@ -149,7 +171,7 @@ impl ProjectsRepo {
                     .query_row(
                         "SELECT id, name, description, workspace_mode, workspace_path,
                                 permission_tier, capability_policy_json, pinned, archived,
-                                created_at_ms, updated_at_ms
+                                created_at_ms, updated_at_ms, project_kind, instructions
                          FROM projects WHERE id = ?1",
                         params![id],
                         row_to_project_sql,
@@ -161,6 +183,23 @@ impl ProjectsRepo {
                         id: id.clone(),
                     })?;
 
+                let original = (proj.workspace_mode, proj.workspace_path.clone(), proj.capability_policy.clone());
+                match proj.project_kind {
+                    ProjectKind::Chat => {
+                        if patch.workspace_mode.is_some() || patch.workspace_path.is_some()
+                            || patch.permission_tier.is_some() || patch.capability_policy.is_some()
+                        {
+                            return Err(StorageError::InvalidArgument("Chat 项目不能绑定工作目录或权限。".into()));
+                        }
+                        if let Some(instructions) = patch.instructions {
+                            proj.instructions = instructions;
+                        }
+                    }
+                    ProjectKind::Work if patch.instructions.is_some() => {
+                        return Err(StorageError::InvalidArgument("Work 项目从工作目录读取 AGENTS.md。".into()));
+                    }
+                    ProjectKind::Work => {}
+                }
                 if let Some(name) = patch.name {
                     let trimmed = name.trim().to_string();
                     if trimmed.is_empty() {
@@ -184,21 +223,34 @@ impl ProjectsRepo {
                 }
                 validate_workspace_binding(proj.workspace_mode, proj.workspace_path.as_deref())?;
 
-                if let Some(tier) = patch.permission_tier {
-                    proj.permission_tier = tier;
-                    if patch.capability_policy.is_none() {
+                if let Some(policy) = patch.capability_policy {
+                    proj.capability_policy = project_policy(
+                        patch.permission_tier.unwrap_or(proj.permission_tier),
+                        Some(policy),
+                    );
+                    proj.permission_tier = proj.capability_policy.permission_tier;
+                } else if let Some(tier) = patch.permission_tier
+                    && tier != proj.permission_tier
+                {
+                    // A tier edit changes a stock preset, but must not erase
+                    // custom shell, domain or other fine-grained restrictions.
+                    if proj.capability_policy == CapabilityPolicy::from_tier(proj.permission_tier) {
                         proj.capability_policy = CapabilityPolicy::from_tier(tier);
+                    } else {
+                        proj.capability_policy.permission_tier = tier;
                     }
-                }
-                if let Some(mut policy) = patch.capability_policy {
-                    policy.permission_tier = proj.permission_tier;
-                    proj.capability_policy = policy;
+                    proj.permission_tier = tier;
                 }
                 if let Some(pinned) = patch.pinned {
                     proj.pinned = pinned;
                 }
                 if let Some(archived) = patch.archived {
                     proj.archived = archived;
+                }
+                if original.0 != proj.workspace_mode || original.1 != proj.workspace_path
+                    || original.2 != proj.capability_policy
+                {
+                    ensure_project_idle(tx, &id)?;
                 }
                 proj.updated_at_ms = now;
 
@@ -213,7 +265,8 @@ impl ProjectsRepo {
                         capability_policy_json = ?7,
                         pinned = ?8,
                         archived = ?9,
-                        updated_at_ms = ?10
+                        updated_at_ms = ?10,
+                        instructions = ?11
                      WHERE id = ?1",
                     params![
                         proj.id,
@@ -226,6 +279,7 @@ impl ProjectsRepo {
                         i64::from(proj.pinned),
                         i64::from(proj.archived),
                         u64_to_i64(proj.updated_at_ms),
+                        proj.instructions,
                     ],
                 )?;
 
@@ -238,6 +292,7 @@ impl ProjectsRepo {
         let id = id.to_string();
         self.db
             .write_tx(move |tx| {
+                ensure_project_idle(tx, &id)?;
                 // Clean up FTS entries for cascading project_memories first.
                 let mut stmt =
                     tx.prepare("SELECT id FROM project_memories WHERE project_id = ?1")?;
@@ -283,7 +338,7 @@ impl ProjectsRepo {
             .write_tx(move |tx| {
                 let exists: bool = tx
                     .query_row(
-                        "SELECT 1 FROM projects WHERE id = ?1",
+                        "SELECT 1 FROM projects WHERE id = ?1 AND project_kind = 'work'",
                         params![input.project_id],
                         |_| Ok(true),
                     )
@@ -575,6 +630,20 @@ impl ProjectsRepo {
     }
 }
 
+/// Workspace bindings and custom capability rules are immutable for an
+/// admitted execution. Live tier changes go through the Work controller.
+fn ensure_project_idle(tx: &rusqlite::Transaction<'_>, id: &str) -> StorageResult<()> {
+    if tx.prepare_cached("SELECT 1 FROM works WHERE project_id=?1 AND status IN ('running','waiting_approval') LIMIT 1")?
+        .exists(params![id])?
+    {
+        return Err(StorageError::Conflict {
+            entity: "project", id: id.into(),
+            reason: "项目仍有运行中的任务，可直接在任务里修改权限。结束任务后可更换项目目录、授权范围或删除项目。".into(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_workspace_binding(mode: WorkspaceMode, path: Option<&str>) -> StorageResult<()> {
     match mode {
         WorkspaceMode::BoundLocalDir => {
@@ -597,6 +666,22 @@ fn validate_workspace_binding(mode: WorkspaceMode, path: Option<&str>) -> Storag
     Ok(())
 }
 
+pub(super) fn project_by_id(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> StorageResult<Option<Project>> {
+    conn.query_row(
+        "SELECT id, name, description, workspace_mode, workspace_path,
+                permission_tier, capability_policy_json, pinned, archived,
+                created_at_ms, updated_at_ms, project_kind, instructions
+         FROM projects WHERE id = ?1",
+        params![id],
+        row_to_project_sql,
+    )
+    .optional()?
+    .transpose()
+}
+
 fn row_to_project_sql(row: &Row<'_>) -> rusqlite::Result<StorageResult<Project>> {
     let mode_str: String = row.get(3)?;
     let tier_str: String = row.get(5)?;
@@ -617,7 +702,15 @@ fn row_to_project_sql(row: &Row<'_>) -> rusqlite::Result<StorageResult<Project>>
         serde_json::from_str(&policy_json).map_err(StorageError::from)
     };
 
+    let project_kind = match row.get::<_, String>(11)?.as_str() {
+        "work" => ProjectKind::Work,
+        "chat" => ProjectKind::Chat,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let instructions = row.get(12)?;
     Ok(policy.map(|capability_policy| Project {
+        project_kind,
+        instructions,
         id,
         name,
         description,
@@ -649,4 +742,66 @@ fn row_to_project_memory(row: &Row<'_>) -> rusqlite::Result<ProjectMemory> {
         created_at_ms: i64_to_u64(row.get(11)?),
         updated_at_ms: i64_to_u64(row.get(12)?),
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn project_defaults_follow_kind_and_preserve_explicit_limits() -> StorageResult<()> {
+    use PermissionTier::*;
+    use serde_json::{from_value, json};
+
+    let dir = tempfile::tempdir()?;
+    let storage = crate::Storage::open_in_dir(dir.path())?;
+    let repo = storage.projects();
+    for (body, tier) in [
+        (json!({"name":"chat"}), Restricted),
+        (json!({"name":"work","project_kind":"work"}), FullAccess),
+        (
+            json!({"name":"legacy","workspace_mode":"managed_sandbox"}),
+            FullAccess,
+        ),
+        (
+            json!({"name":"r","project_kind":"work","permission_tier":"read_only"}),
+            ReadOnly,
+        ),
+        (
+            json!({"name":"w","project_kind":"work","permission_tier":"restricted"}),
+            Restricted,
+        ),
+    ] {
+        let p = repo.create_project(from_value(body)?).await?;
+        assert_eq!(p.permission_tier, tier);
+        assert_eq!(p.capability_policy, CapabilityPolicy::from_tier(tier));
+        assert_eq!(repo.get_project(&p.id).await?.as_ref(), Some(&p));
+    }
+    assert!(
+        from_value::<CreateProject>(json!({
+            "name":"invalid", "project_kind":"work", "permission_tier":null
+        }))
+        .is_err()
+    );
+    let p = repo
+        .create_project(from_value(json!({
+            "name":"custom", "project_kind":"work",
+            "capability_policy":{"allow_shell":false, "allowed_domains":["example.org"]}
+        }))?)
+        .await?;
+    assert_eq!(p.permission_tier, FullAccess);
+    let updated = repo
+        .update_project(&p.id, from_value(json!({"permission_tier":"restricted"}))?)
+        .await?;
+    assert_eq!(updated.permission_tier, Restricted);
+    assert!(!updated.capability_policy.allow_shell);
+    assert_eq!(updated.capability_policy.allowed_domains, ["example.org"]);
+    let limited = repo
+        .update_project(
+            &p.id,
+            from_value(json!({
+                "permission_tier":"full_access", "capability_policy":{"permission_tier":"read_only"}
+            }))?,
+        )
+        .await?;
+    assert_eq!(limited.permission_tier, ReadOnly);
+    assert_eq!(limited.capability_policy.permission_tier, ReadOnly);
+    storage.shutdown().await
 }

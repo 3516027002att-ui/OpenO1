@@ -57,6 +57,47 @@ impl CheckpointBinding {
     }
 }
 
+/// A verified checkpoint can identify a legacy independent workflow before
+/// touching its workspace. Move it into preflight rather than loading twice.
+pub struct ResumeCheckpoint {
+    meta: CheckpointMeta,
+    checkpoint: WorkCheckpoint,
+    workflow: Option<Arc<crate::WorkflowRuntime>>,
+    tier: WorkExecutionTier,
+}
+
+impl ResumeCheckpoint {
+    pub fn load(
+        runtime_dir: &Path,
+        run_id: &str,
+        tier: WorkExecutionTier,
+        binding: &CheckpointBinding,
+    ) -> Result<Self, ResumeError> {
+        let store = CheckpointStore::for_read(runtime_dir.join("checkpoints"));
+        let (meta, mut checkpoint) = store.load_verified_work_checkpoint(run_id)?;
+        binding.check_identity(&meta)?;
+        checkpoint.prepare_resume(tier);
+        if checkpoint.is_completed() {
+            return Err(ResumeError::AlreadyCompleted {
+                run_id: run_id.to_owned(),
+            });
+        }
+        let workflow = checkpoint.resume_workflow()?;
+        Ok(Self { meta, checkpoint, workflow, tier })
+    }
+
+    pub fn is_workflow(&self) -> bool {
+        self.workflow.is_some()
+    }
+
+    pub fn profile(&self) -> OrchestrationProfileKind {
+        match &self.checkpoint {
+            WorkCheckpoint::Standard(saved) => saved.profile_kind,
+            WorkCheckpoint::Orchestrated(state) => state.profile.kind,
+        }
+    }
+}
+
 /// Created only after the entire checkpoint, sandbox and workspace pass
 /// preflight. The runtime moves this into the Work task without cloning history.
 pub struct PreparedWorkResume {
@@ -71,6 +112,33 @@ pub struct PreparedWorkResume {
 }
 
 impl PreparedWorkResume {
+    /// The verified checkpoint is authoritative even when a workflow used
+    /// the Standard profile for its original request.
+    pub fn is_standard(&self) -> bool {
+        matches!(&self.checkpoint, WorkCheckpoint::Standard(_))
+    }
+
+    pub fn is_boost(&self) -> bool {
+        match &self.checkpoint {
+            WorkCheckpoint::Standard(ckpt) => ckpt.profile_kind == OrchestrationProfileKind::Boost,
+            WorkCheckpoint::Orchestrated(state) => state.is_boost(),
+        }
+    }
+
+    pub fn boost_specialist(&self) -> Option<WorkerArchetype> {
+        match &self.checkpoint {
+            WorkCheckpoint::Orchestrated(state) if state.is_boost() => {
+                BoostRoute::from_goal(&state.goal).specialist()
+            }
+            _ => None,
+        }
+    }
+
+    pub fn needs_planning(&self) -> bool {
+        matches!(&self.checkpoint, WorkCheckpoint::Orchestrated(state)
+            if !state.is_boost() && !DecompositionGate::evaluate(state).passed)
+    }
+
     pub fn prepare(
         runtime_dir: &Path,
         run_id: &str,
@@ -78,26 +146,54 @@ impl PreparedWorkResume {
         binding: CheckpointBinding,
         options: ResumeOptions,
     ) -> Result<Self, ResumeError> {
-        let store = CheckpointStore::new(runtime_dir.join("checkpoints"))?;
-        let (meta, mut checkpoint) = store.load_verified_work_checkpoint(run_id)?;
+        let saved = ResumeCheckpoint::load(runtime_dir, run_id, config.execution_tier, &binding)?;
+        Self::prepare_loaded(saved, config, binding, options)
+    }
+
+    pub fn prepare_loaded(
+        saved: ResumeCheckpoint,
+        config: &HeraclitusEngineConfig,
+        binding: CheckpointBinding,
+        options: ResumeOptions,
+    ) -> Result<Self, ResumeError> {
+        let ResumeCheckpoint { meta, mut checkpoint, workflow, tier } = saved;
         binding.check_identity(&meta)?;
         let rolled_back = if binding.seq == meta.seq && binding.sha256.is_some() {
             binding.rolled_back
         } else {
             Vec::new()
         };
-        checkpoint.prepare_resume(config.execution_tier);
-        if checkpoint.is_completed() {
-            return Err(ResumeError::AlreadyCompleted {
-                run_id: run_id.to_owned(),
-            });
+        if let WorkCheckpoint::Orchestrated(state) = &mut checkpoint
+            && state.profile.kind == OrchestrationProfileKind::Boost
+            && workflow.is_none()
+            && state.boost.is_none()
+        {
+            // Older single-specialist checkpoints may contain a truncated
+            // planner objective. Keep their immutable goal, never its branch.
+            let fingerprint = state
+                .active_route()
+                .ok_or(ResumeError::CheckpointChanged)?
+                .latest_workspace_fingerprint
+                .clone();
+            let mut session = crate::state::BoostSession::new(
+                &state.goal,
+                "从旧版 Boost 检查点恢复，按完整任务重新核验。".into(),
+                String::new(),
+                fingerprint,
+            );
+            session.legacy_prompt = true;
+            state.boost = Some(Box::new(session));
+            state.problem_map = None;
+            specialist::request_revision(
+                state,
+                "旧版检查点未保存专员对话，请先核对现场与原始要求。",
+            );
         }
-        let workflow = checkpoint.resume_workflow()?;
         let mut prepared = Self {
             meta,
             checkpoint,
             workflow,
-            tier: config.execution_tier,
+            tier,
             root: config.workspace_root.clone(),
             fingerprint: String::new(),
             rolled_back,
@@ -122,8 +218,24 @@ impl PreparedWorkResume {
         if self.tier != config.execution_tier || self.root != config.workspace_root {
             return Err(ResumeError::CheckpointChanged);
         }
-        self.checkpoint
-            .check_workflow_sandbox(&config.sandbox_policy)?;
+        // A Work can request less than its project allows. Compare the
+        // workflow against the exact policy that resume_inner will install.
+        // The original workflow sandbox must still match in every field.
+        if config.work_project
+            && let WorkCheckpoint::Orchestrated(state) = &self.checkpoint
+            && state.workflow_checkpoint.is_some()
+            && let Some(saved) = &state.work_project_policy
+        {
+            if config.sandbox_policy != config.capability_policy.to_sandbox_policy() {
+                return Err(ResumeError::CheckpointChanged);
+            }
+            let policy = work_project_policy(config.capability_policy.clone(), Some(saved));
+            self.checkpoint
+                .check_workflow_sandbox(&policy.to_sandbox_policy())?;
+        } else {
+            self.checkpoint
+                .check_workflow_sandbox(&config.sandbox_policy)?;
+        }
         if let Some(requested) = config.workflow.as_deref()
             && Some(requested) != self.workflow.as_deref()
         {
@@ -285,6 +397,9 @@ impl PreparedWorkResume {
                     diff_artifact_id: None,
                 });
             branches::invalidate_current_nodes(state, &mut update);
+            if state.is_boost() {
+                specialist::request_revision(state, "工作区已发生变化，请重新读取现场并核验。");
+            }
             state
                 .apply_module_result(update)
                 .map_err(|_| ResumeError::CheckpointChanged)?;
@@ -383,9 +498,8 @@ impl HeraclitusEngine {
 
         match loaded {
             WorkCheckpoint::Standard(ckpt) => {
-                let mut profile = OrchestrationProfile::for_kind(ckpt.profile_kind);
-                if let Some(max_turns) = self.config.max_turns_override {
-                    profile.default_worker_step_limit = max_turns.max(1);
+                if ckpt.profile_kind == OrchestrationProfileKind::Boost {
+                    specialist::emit_solo(&event_tx, &run_id, "从上次直接执行的检查点继续。");
                 }
                 let _ = event_tx.send(Event {
                     id: run_id.clone(),
@@ -399,17 +513,22 @@ impl HeraclitusEngine {
                         ),
                     },
                 });
-                let resume_items = options
-                    .inject_guidance
-                    .map(|g| vec![UserInputItem::text(g)])
-                    .unwrap_or_default();
-                let history = ckpt.context.into_manager();
+                let mut resume_items = Vec::new();
+                if ckpt.context.items.is_empty() {
+                    resume_items.push(UserInputItem::text(ckpt.prompt.clone()));
+                }
+                if let Some(guidance) = options.inject_guidance {
+                    resume_items.push(UserInputItem::text(guidance));
+                }
+                let history = ckpt.context.into_verified_turn_history();
                 Ok(self
                     .run_standard_loop(
                         ckpt.run_id,
                         ckpt.prompt,
                         resume_items,
-                        profile,
+                        ckpt.profile_kind,
+                        ckpt.constraints,
+                        ckpt.goal_plan,
                         history,
                         ckpt.step,
                         ckpt.seq,
@@ -435,23 +554,43 @@ impl HeraclitusEngine {
                 crate::WorkflowCheckpoint::reactivate(&mut state);
                 let mut resumed = self.clone();
                 resumed.config.workflow = workflow;
+                if resumed.config.work_project {
+                    let policy = work_project_policy(
+                        resumed.config.capability_policy.clone(),
+                        state.work_project_policy.as_ref(),
+                    );
+                    resumed.config.sandbox_policy = policy.to_sandbox_policy();
+                    resumed.config.approval_policy = policy.to_approval_policy();
+                    resumed.config.capability_policy = policy.clone();
+                    state.work_project_policy = Some(policy);
+                }
 
                 if let Some(guidance) = options
                     .inject_guidance
                     .filter(|text| !text.trim().is_empty())
                 {
-                    branches::apply_resume_guidance(&mut state, &guidance)?;
-                    state.round_guidance = match state.round_guidance.take() {
-                        Some(prev) => Some(format!("{prev}\n{guidance}")),
-                        None => Some(guidance),
-                    };
+                    if state.is_boost() {
+                        if let Some(session) = &mut state.boost {
+                            session.steering.push(guidance);
+                        }
+                    } else {
+                        branches::apply_resume_guidance(&mut state, &guidance)?;
+                        state.round_guidance = match state.round_guidance.take() {
+                            Some(prev) => Some(format!("{prev}\n{guidance}")),
+                            None => Some(guidance),
+                        };
+                    }
                 }
 
                 if let Some(max_turns) = self.config.max_turns_override {
                     state.profile.default_worker_step_limit = max_turns.max(1);
                 }
 
-                let skip_decomposition = DecompositionGate::evaluate(&state).passed;
+                if state.is_boost() {
+                    specialist::prepare_resume(&mut state);
+                }
+                let skip_decomposition =
+                    state.is_boost() || DecompositionGate::evaluate(&state).passed;
                 Ok(resumed
                     .run_orchestrated_loop(
                         *state,

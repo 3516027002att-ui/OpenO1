@@ -13,7 +13,7 @@ async fn chat_stream_cursor_survives_interleaved_deltas() -> RuntimeResult<()> {
     let runtime = OpenO1Runtime::open_in_dir(home.path()).await?;
     let chat = runtime.create_chat(CreateChat::default()).await?;
     let engine = runtime.chat_engine();
-    let reservation = engine.reserve_chat_turn(&chat.id)?;
+    let reservation = engine.reserve_chat_turn(&chat.id).await?;
     assert_eq!(engine.streaming_turn(&chat.id), None);
 
     // Move the live cursor ahead of the durable log. Hold the writer so the
@@ -76,7 +76,7 @@ async fn chat_stream_cursor_rejects_the_global_write_gap() -> RuntimeResult<()> 
         .await?;
     let mut events = runtime.subscribe_events(EventFilter::default());
     let engine = runtime.chat_engine();
-    let reservation = engine.reserve_chat_turn(&chat.id)?;
+    let reservation = engine.reserve_chat_turn(&chat.id).await?;
     timeout(LIMIT, reservation.start_stream(chat.project_id))
         .await
         .unwrap();

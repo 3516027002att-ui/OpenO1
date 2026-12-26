@@ -41,20 +41,14 @@ async fn a_report_never_moves_to_a_different_head_during_synthesis() -> RuntimeR
     let storage = runtime.storage();
     for (initially_empty, fork) in [(true, false), (false, false), (false, true)] {
         let chat = runtime.create_chat(CreateChat::default()).await?;
-        let slot = engine
-            .branch_contexts
-            .slot(&chat.id, &chat.active_branch_id);
         let mut next: AppendChatNode = serde_json::from_value(json!({
             "chat_id": chat.id, "role": "user", "content_text": "before synthesis"
         }))?;
-        let mut original = None;
-        if !initially_empty {
-            let head = storage.chats().append_node(next.clone()).await?;
-            let history =
-                ContextManager::from_parts(vec![chat_node_to_response_item(&head).unwrap()], None);
-            slot.store(head.id.clone(), history);
-            original = Some(head.id);
-        }
+        let original_head = if initially_empty {
+            None
+        } else {
+            Some(storage.chats().append_node(next.clone()).await?)
+        };
         if fork {
             next.branch_id = Some("other-branch".into());
         }
@@ -67,6 +61,20 @@ async fn a_report_never_moves_to_a_different_head_during_synthesis() -> RuntimeR
             "mock",
             false,
         );
+        let resolved = runtime.model_pool().resolve_role(ROLE_CHAT).await?;
+        let slot = engine.branch_contexts.slot(
+            &chat.id,
+            &chat.active_branch_id,
+            &resolved.client,
+            &resolved.model,
+            "",
+        );
+        let original = original_head.map(|head| {
+            let history =
+                ContextManager::from_parts(vec![chat_node_to_response_item(&head).unwrap()], None);
+            slot.store(head.id.clone(), history);
+            head.id
+        });
         let work = storage
             .works()
             .create_work(serde_json::from_value(json!({
@@ -76,7 +84,7 @@ async fn a_report_never_moves_to_a_different_head_during_synthesis() -> RuntimeR
         let notification = storage
             .works()
             .enqueue_work_notification(CreateWorkNotification {
-                work_id: work.id,
+                work_id: work.id.clone(),
                 chat_id: chat.id.clone(),
                 batch_id: None,
                 kind: WorkNotificationKind::Completed,
@@ -99,7 +107,11 @@ async fn a_report_never_moves_to_a_different_head_during_synthesis() -> RuntimeR
         assert_eq!(pending[0].id, notification.id);
         assert_eq!(pending[0].status, WorkNotificationStatus::Unread);
         assert_eq!(
-            slot.0.lock().unwrap().as_ref().map(|h| h.leaf.clone()),
+            slot.history
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|h| h.leaf.clone()),
             original
         );
 
@@ -128,6 +140,41 @@ async fn a_report_never_moves_to_a_different_head_during_synthesis() -> RuntimeR
         assert_eq!(report.parent_id.as_ref(), Some(&leaf.id));
         assert_eq!(report.branch_id, leaf.branch_id);
         assert_eq!(report.content_text, "fresh report");
+        let works = storage.works();
+        assert!(
+            works
+                .work_history(&work.id, None, 1)
+                .await?
+                .events
+                .is_empty()
+        );
+        // A legacy daemon wrote a duplicate right before chat_node_updated.
+        // Keep the real task response even when both texts are identical.
+        let scope = openo1_protocol::EventScope {
+            chat_id: Some(chat.id.clone()),
+            work_id: Some(work.id.clone()),
+            ..Default::default()
+        };
+        let body = openo1_protocol::EventMsg::AgentMessage {
+            message: report.content_text.clone(),
+        };
+        let original = works.append_event(scope.clone(), body.clone()).await?;
+        works.append_event(scope.clone(), body).await?;
+        works
+            .append_event(
+                scope,
+                openo1_protocol::EventMsg::ChatNodeUpdated {
+                    chat_id: chat.id.clone(),
+                    node_id: report.id.clone(),
+                    branch_id: report.branch_id.clone(),
+                    kind: "work_report_created".into(),
+                },
+            )
+            .await?;
+        let page = works.work_history(&work.id, None, 1).await?;
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].seq, original.seq);
+        assert!(page.next_before.is_none());
         let delivered = storage
             .works()
             .list_work_notifications(&chat.id, None, 2)
