@@ -276,6 +276,98 @@ fn current_recovery_retries_401_and_unrelated_404_without_dropping_the_selection
 }
 
 #[test]
+fn temporary_refresh_requires_an_exact_chat_tombstone() {
+    let mut root = selected();
+    assert!(!super::first_turn::retire_missing(&mut root, Some(&missing("chat", "a"))));
+    root.app.nav.temporary = true;
+    for error in [missing("chat", "b"), missing("chat_branch", "a"), missing("work", "a"),
+                  ApiError::Http { status: 404, body: String::new() }] {
+        assert!(!super::first_turn::retire_missing(&mut root, Some(&error)));
+        assert_eq!(root.ui.composer.text, "未发的草稿");
+    }
+    assert!(super::first_turn::retire_missing(&mut root, Some(&missing("chat", "a"))));
+    assert!(!root.app.nav.temporary && root.app.chat.chat_id.is_none());
+    assert!(root.ui.composer.text.is_empty() && root.app.saved_drafts.is_empty());
+}
+
+#[test]
+fn temporary_recovery_discards_only_the_missing_private_chat() {
+    for (entity, id) in [("chat", "a"), ("work", "w")] {
+        let mut root = selected();
+        root.app.nav.temporary = true;
+        root.app.nav.temporary_reference_memory = true;
+        root.app.nav.work_scope_project_only = true;
+        root.app.nav.work_project_id = Some("p".into());
+        sync_selection(&mut root);
+        root.app.works.select("w".into());
+        root.bind_injection();
+        root.ui.inject_message = rune::TextEdit::new("Work 草稿");
+        root.app.conn.resync_pending = Some(1);
+        let ticket = Recovery::begin(&mut root.app, 0..0).unwrap();
+        let parked = ("a".to_owned(), "other".to_owned());
+        root.app.saved_drafts.entry(parked.clone()).or_default().content = "临时草稿".into();
+        root.app.saved_drafts.entry(Default::default()).or_default().content = "普通草稿".into();
+        root.app.saved_edits.insert(("a".into(), "other".into(), "n".into()), "编辑".into());
+        assert!(finish_recovery(&mut root, ticket, Err(missing(entity, id))));
+        if entity == "chat" {
+            assert!(!root.app.nav.temporary && !root.app.nav.temporary_reference_memory);
+            assert!(root.app.chat.chat_id.is_none() && root.app.draft_owner.is_none());
+            assert!(root.app.saved_drafts.is_empty() && root.app.saved_edits.is_empty());
+            assert_eq!(root.ui.composer.text, "普通草稿");
+            assert_eq!(root.app.works.selected.as_deref(), Some("w"));
+            assert_eq!(root.ui.inject_message.text, "Work 草稿");
+        } else {
+            assert!(root.app.works.selected.is_none());
+            assert!(root.app.nav.temporary && root.app.nav.temporary_reference_memory);
+            assert_eq!(root.app.chat.chat_id.as_deref(), Some("a"));
+            assert_eq!(root.ui.composer.text, "未发的草稿");
+            assert_eq!(root.app.saved_drafts[&parked].content, "临时草稿");
+        }
+    }
+}
+
+#[test]
+fn temporary_close_keeps_work_reads_until_their_actual_scope_changes() {
+    use crate::app::work::Request;
+    for project_only in [false, true] {
+        let mut root = selected();
+        root.app.nav.temporary = true;
+        root.app.nav.work_project_id = Some("project".into());
+        root.app.nav.work_scope_project_only = project_only;
+        sync_selection(&mut root);
+        root.app.works.select("w".into());
+        root.bind_injection();
+        root.ui.inject_message = rune::TextEdit::new("保留纠偏");
+        let project = root.app.nav.work_project().clone();
+        let next = |root: &mut Root, kind| {
+            let parent = root.app.nav.work_parent(root.app.chat.chat_id.as_deref());
+            root.app.works.begin_scoped(kind, project.as_deref(), parent, project_only, Some("w")).unwrap()
+        };
+        let list = next(&mut root, Request::List);
+        let detail = next(&mut root, Request::Detail);
+        let diff = next(&mut root, Request::Diff);
+        super::end_temporary(&mut root);
+        assert_eq!(root.app.works.selected.as_deref(), Some("w"));
+        assert_eq!(root.ui.inject_message.text, "保留纠偏");
+        assert!(list.current(&root.app) && detail.current(&root.app) && diff.current(&root.app));
+        detail.apply(&mut root.app, (), |app, ()| {
+            app.works.detail_loading = false;
+            UiHint::Instant
+        }).unwrap();
+        assert!(!root.app.works.detail_loading);
+        if project_only {
+            root.app.nav.work_project_id = Some("other".into());
+        } else {
+            root.app.chat.select(Some("ordinary".into()), Some("main".into()));
+        }
+        sync_selection(&mut root);
+        assert!(!list.current(&root.app) && !diff.current(&root.app));
+        assert!(!root.app.works.loading && !root.app.works.diff_loading);
+        assert!(root.app.works.selected.is_none());
+    }
+}
+
+#[test]
 fn exact_404_retires_only_the_missing_selection_and_parks_chat_input_for_recovery() {
     for (entity, id) in [("chat", "a"), ("work", "w")] {
         let (mut root, ticket) = recovering();

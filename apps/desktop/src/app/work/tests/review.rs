@@ -304,6 +304,7 @@ fn review_waits_for_fresh_detail_and_diff_after_a_persisted_event() {
         Ok(WorkDetailResponse {
             work,
             pending_approvals: vec![],
+            independent_workflow: None,
         }),
     );
     confirm(&mut app);

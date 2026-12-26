@@ -18,6 +18,8 @@ mod tests;
 
 struct Pending {
     ticket: WorkTicket,
+    submitted_at: u64,
+    submitted_after: u64,
     operation: PendingWrite,
     work_id: String,
     attempt: Arc<Attempt>,
@@ -26,6 +28,7 @@ struct Pending {
     untrimmed: Option<String>,
     history: (usize, usize),
     files: HashSet<u64>,
+    notes: std::collections::HashMap<String, String>,
 }
 
 fn prepare(root: &mut Root, work_id: String, request: WorkInjection) -> Option<Pending> {
@@ -34,9 +37,12 @@ fn prepare(root: &mut Root, work_id: String, request: WorkInjection) -> Option<P
     let draft = &app.works.injections.active;
     if !app.injection_ready()
         || app.works.selected.as_ref() != Some(&work_id)
+        || !root.ui.editor.steering_ready(app)
+        || !app.injection_versions_current()
         || editor.is_composing()
         || request.target_worker_id.is_some()
-        || request.message != editor.text.trim()
+        || root.ui.inject_notes.values().any(rune::TextEdit::is_composing)
+        || openo1_protocol::annotated_text(editor.text.trim(), &draft.annotations) != request.message
         || (request.message.is_empty() && request.artifact_ids.is_empty())
         || !request
             .artifact_ids
@@ -66,10 +72,11 @@ fn prepare(root: &mut Root, work_id: String, request: WorkInjection) -> Option<P
     };
     let project = work.project_id.clone();
     let parent = work.parent_chat_id.clone();
-    let ticket = app.works.begin(
+    let ticket = app.works.begin_scoped(
         Request::Inject,
-        app.nav.project_id.as_deref(),
-        app.chat.chat_id.as_deref(),
+        app.nav.work_project().as_deref(),
+        app.nav.work_parent(app.chat.chat_id.as_deref()),
+        app.nav.work_scope_project_only,
         Some(&work_id),
     )?;
     let operation = PendingWrite {
@@ -105,7 +112,10 @@ fn prepare(root: &mut Root, work_id: String, request: WorkInjection) -> Option<P
     editor.break_history_group();
     let untrimmed = (editor.text != attempt.request.message).then(|| editor.text.clone());
     Some(Pending {
+        submitted_at: crate::app::state::now_ms(),
+        notes: draft.annotations.iter().map(|a| (a.id.clone(), a.note.clone())).collect(),
         ticket,
+        submitted_after: app.conn.applied_seq,
         operation,
         work_id,
         attempt,
@@ -124,6 +134,13 @@ fn settle(root: &mut Root, sent: &Pending, result: Result<WorkInjectResponse, Ap
         return UiHint::None;
     };
     let same_daemon = daemon.same_daemon(app);
+    if same_daemon && result.as_ref().is_ok_and(|r| r.work_id == sent.work_id && r.accepted)
+        && sent.ticket.current(app)
+        && app.selected_work().is_some_and(|w| w.project_id == sent.attempt.project
+            && w.parent_chat_id == sent.attempt.parent)
+    {
+        app.works.injections.record(&sent.work_id, sent.submitted_at, sent.operation.operation, &sent.attempt);
+    }
     let owns_draft = app.works.injections.active.pending == Some(sent.operation);
     if !same_daemon
         || !owns_draft
@@ -139,8 +156,8 @@ fn settle(root: &mut Root, sent: &Pending, result: Result<WorkInjectResponse, Ap
             app.works.injections.active.interrupt();
         }
         if same_daemon
-            && (app.nav.project_id.is_none() || app.nav.project_id == sent.attempt.project)
-            && (app.chat.chat_id.is_none() || app.chat.chat_id == sent.attempt.parent)
+            && app.nav.work_project().as_deref().is_none_or(|id| Some(id) == sent.attempt.project.as_deref())
+            && app.work_chat_filter().is_none_or(|chat| Some(chat) == sent.attempt.parent.as_deref())
         {
             app.works.refresh.changed();
         }
@@ -166,6 +183,16 @@ fn settle(root: &mut Root, sent: &Pending, result: Result<WorkInjectResponse, Ap
         Ok(_) => {
             retries.remove(&sent.work_id);
             draft.error = None;
+            draft.annotations.retain(|a| {
+                if sent.notes.get(&a.id) == Some(&a.note)
+                    && !root.ui.inject_notes.get(&a.id).is_some_and(rune::TextEdit::is_composing)
+                {
+                    root.ui.inject_notes.remove(&a.id);
+                    false
+                } else {
+                    true
+                }
+            });
             draft
                 .files
                 .retain(|f| !sent.files.contains(&f.selection_id));
@@ -196,7 +223,11 @@ fn settle(root: &mut Root, sent: &Pending, result: Result<WorkInjectResponse, Ap
             draft.error = Some(err.user_message());
         }
     }
-    apply::work_injected(app, result);
+    // A late HTTP response acknowledges enqueue only. If the event stream
+    // already shows the outcome, don't replace it with a stale toast.
+    if result.is_err() || !app.works.progress.has_delivery_after(&sent.work_id, sent.submitted_after) {
+        apply::work_injected(app, result);
+    }
     UiHint::Instant
 }
 

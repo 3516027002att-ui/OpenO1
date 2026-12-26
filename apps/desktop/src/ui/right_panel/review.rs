@@ -3,8 +3,8 @@
 use rune::El;
 
 use crate::api::dto::{WorkRecord, WorkStatus};
-use crate::app::{Command, RightTab};
-use crate::ui::{Root, adapter, widgets};
+use crate::app::RightTab;
+use crate::ui::{Root, widgets};
 
 pub(super) fn work(mut detail: El, root: &Root, row: &WorkRecord) -> El {
     let view = &root.app.works;
@@ -22,6 +22,8 @@ pub(super) fn work(mut detail: El, root: &Root, row: &WorkRecord) -> El {
         "已核对当前检查点。重新加载或切换任务后需再次确认。"
     } else if row.rollback_review_required() {
         "上次回滚中断。请在 Diff 中核对任务记录和当前磁盘文件，再决定下一步。"
+    } else if view.resume_tier_locked(row) {
+        "工作区可能已有部分改动。请在 Diff 中核对文件，再决定是否回滚。"
     } else {
         "工作区可能已有部分改动。请在 Diff 中核对文件并确认，再决定是否恢复或回滚。"
     };
@@ -37,15 +39,7 @@ pub(super) fn work(mut detail: El, root: &Root, row: &WorkRecord) -> El {
                 {
                     return;
                 }
-                root.app.nav.right_tab = RightTab::Diff;
-                if root.app.works.diff.is_none() && !root.app.works.diff_loading {
-                    adapter::dispatch(
-                        root,
-                        Command::LoadDiff {
-                            work_id: id.clone(),
-                        },
-                    );
-                }
+                crate::ui::shell::show_panel(root, RightTab::Diff);
             },
         )
         .key("open-work-review"),
@@ -84,7 +78,7 @@ pub(super) fn diff(mut pane: El, root: &Root) -> El {
                 .wrap(),
         );
     }
-    let resumable = matches!(
+    let resumable = !view.resume_tier_locked(work) && matches!(
         work.status,
         WorkStatus::Paused | WorkStatus::InterruptedResumable
     );

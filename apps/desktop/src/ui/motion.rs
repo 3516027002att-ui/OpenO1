@@ -107,6 +107,13 @@ pub fn impact() -> Spring {
     MotionRole::ImpactSpring.spring()
 }
 
+/// An entering page can contain a long document, never blur or scale it.
+/// Its controls become available on the first frame, including stop actions.
+pub fn page(body: El) -> El {
+    let fade = rune::Curve::tween(0.120, rune::Easing::LINEAR);
+    body.transition(Transition::opacity()).transition_motion(fade, fade)
+}
+
 /// A form-bearing surface stays critically damped so its edge never bounces
 /// away from the side of the window. Rune owns retargeting and hit testing.
 pub fn drawer(panel: El) -> El {

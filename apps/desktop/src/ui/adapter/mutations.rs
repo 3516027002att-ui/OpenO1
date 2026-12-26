@@ -9,7 +9,7 @@ use crate::api::{ApiError, Client};
 use crate::app::state::{ChatWrite, PendingWrite, RetryEdit, RevertGroup};
 use crate::app::{AppState, Command, ConnPhase, ToastKind, UiHint, apply};
 use crate::features::chat;
-use crate::ui::Root;
+use crate::ui::{Root, inline_files};
 
 struct Ticket {
     key: (String, ChatWrite),
@@ -19,6 +19,7 @@ struct Ticket {
     context: u64,
     turn: u64,
     window: u64,
+    inline: Option<inline_files::Layout>,
 }
 
 fn ready(app: &AppState) -> bool {
@@ -39,6 +40,7 @@ impl Ticket {
             key, pending, branch: app.chat.branch_id.clone(), selection: app.chat.generation,
             context: app.chat.context_generation, turn: app.chat.turn_generation,
             window: app.chat.window_generation,
+            inline: None,
         })
     }
 
@@ -210,8 +212,13 @@ fn editor_key(root: &Root) -> Option<(String, String, String)> {
 }
 
 pub fn edit_review(root: &Root) -> Option<Review> {
-    let previous = root.app.edit_retries.get(&editor_key(root)?)?;
-    if previous.request.content != root.ui.edit_draft.text { return None; }
+    let key = editor_key(root)?;
+    let previous = root.app.edit_retries.get(&key)?;
+    let node = root.app.chat.node(&key.2)?;
+    let draft = root.ui.edit_draft.text.as_str();
+    let submitted = previous.request.content.as_str();
+    if !inline_files::layout(root, node).map_or(draft == submitted,
+        |layout| layout.matches_edit(node, draft, submitted)) { return None; }
     previous.replay.needed(&root.app.conn, root.app.chat.generation)
 }
 
@@ -275,10 +282,16 @@ fn finish_edit(
         }
     }
     ticket.finish(root, result, |root, response| {
+        let node = &response.outcome.node;
+        let mut submitted = node.content_text.as_str();
+        if owns && let Some(layout) = &ticket.inline {
+            submitted = layout.body(node);
+            root.ui.inline_files.remember(node, layout.clone());
+        }
         if same_editor && let Some(branch) = ticket.branch.as_deref() {
             // validate_edit has compared the echoed content byte-for-byte
             // with the request, including any leading or trailing whitespace.
-            super::drafts::settle_edit(root, &ticket.key.0, branch, source, &response.outcome.node.content_text);
+            super::drafts::settle_edit(root, &ticket.key.0, branch, source, submitted);
         }
     }, apply::node_mutation)
 }
@@ -292,23 +305,34 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
     }
     let add = matches!(cmd, C::AddReaction { .. });
     match cmd {
-        C::Interrupt { chat_id } => {
-            let Some(live) = app.chat.live.as_ref().filter(|live| live.active) else { return; };
-            let kind = ChatWrite::Interrupt(live.turn_id.clone());
+        C::Interrupt { chat_id, turn_id } => {
+            if !app.health.as_ref().is_some_and(|h| h.chat_interrupt_turn_id) {
+                app.toast(ToastKind::Warning, "请更新本机服务后再停止指定回合");
+                return;
+            }
+            if turn_id.trim().is_empty() || !app.chat.live.as_ref().is_some_and(|live|
+                live.active && live.turn_id.as_deref() == Some(turn_id.as_str())) {
+                return;
+            }
+            let kind = ChatWrite::Interrupt(Some(turn_id.clone()));
             let Some(ticket) = Ticket::start(app, &chat_id, kind) else { return; };
             super::spawn_job(root, client, move |c| {
-                let response = chat::interrupt(c, &chat_id)?;
+                let response = chat::interrupt(c, &chat_id, &turn_id)?;
                 if response.chat_id != chat_id { return Err(mismatch()); }
                 Ok(response)
             }, move |root, result| ticket.finish(root, result, |_, _| {}, apply::interrupt))
         }
-        C::EditNode { chat_id, node_id, req, idem } => {
-            let Some(node) = visible(app, &chat_id, &node_id) else { return; };
+        C::EditNode { chat_id, node_id, mut req, idem } => {
+            let Some(node) = visible(&root.app, &chat_id, &node_id) else { return; };
             if node.role != ChatRole::User || root.ui.editing_node.as_ref() != Some(&node_id)
                 || root.ui.edit_draft.is_composing() || root.ui.edit_draft.text != req.content
+                || crate::ui::slash::Field::Chat.issue_for(root, &req.content).is_some()
                 || req.content.trim().is_empty() || idem.is_empty() { return; }
             let (parent, depth, branch) = (node.parent_id.clone(), node.depth, node.branch_id.clone());
-            let Some(ticket) = Ticket::start(app, &chat_id, ChatWrite::Tree) else { return; };
+            let inline = inline_files::layout(root, node).map(|layout| layout.edit(node, &mut req.content));
+            let app = &mut root.app;
+            let Some(mut ticket) = Ticket::start(app, &chat_id, ChatWrite::Tree) else { return; };
+            ticket.inline = inline;
             let Some((req, idem, previous)) = prepare_edit(app, &ticket, &node_id, req, idem) else { return; };
             let source = node_id.clone();
             super::spawn_job(root, client, move |c| {
@@ -386,7 +410,7 @@ mod tests {
 
     fn branch(id: &str) -> ChatResponse {
         ChatResponse { chat: Chat {
-            id: "a".into(), project_id: None, title: "旧标题".into(), title_locked: false,
+            temporary: false, reference_memory: true, id: "a".into(), project_id: None, title: "旧标题".into(), title_locked: false,
             pinned: false, archived: false, starred: false, do_not_remember: false,
             active_branch_id: id.into(), active_leaf_node_id: None,
             memory_snapshot_version: 0, memory_snapshot_json: None, reasoning_effort: None,

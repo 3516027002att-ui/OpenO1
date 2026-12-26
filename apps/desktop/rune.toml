@@ -1,0 +1,17 @@
+[dev]
+package = "openo1-desktop"
+bin = "OpenO1"
+features = ["dev-reload"]
+# Let Rune validate view edits. Transport, command dispatch, state and startup
+# changes go through a full desktop restart, even for function-body changes.
+patch = [
+    "src/ui/composer.rs", "src/ui/composer/**/*.rs", "src/ui/compress.rs",
+    "src/ui/icons.rs", "src/ui/kit.rs", "src/ui/memory_view.rs",
+    "src/ui/message.rs", "src/ui/models_view.rs", "src/ui/models_view/**/*.rs", "src/ui/motion.rs",
+    "src/ui/right_panel.rs", "src/ui/right_panel/**/*.rs",
+    "src/ui/settings_view.rs", "src/ui/settings_view/**/*.rs", "src/ui/shell.rs", "src/ui/shell/toolbar.rs",
+    "src/ui/sidebar.rs", "src/ui/sidebar/**/*.rs",
+    "src/ui/stage.rs", "src/ui/stage/**/*.rs", "src/ui/tokens.rs",
+    "src/ui/picker.rs", "src/ui/transcript.rs", "src/ui/widgets.rs",
+    "src/ui/workdesk.rs", "src/ui/workdesk/**/*.rs",
+]

@@ -30,6 +30,10 @@ pub fn button<H>(label: &str, tone: Tone, on_press: H) -> El
 where
     H: Fn(&mut Root) + 'static,
 {
+    button_tx(label, tone, move |root, _| on_press(root))
+}
+
+pub fn button_tx(label: &str, tone: Tone, on_press: impl Fn(&mut Root, &mut rune::Tx) + 'static) -> El {
     let t = tokens::tokens();
     let (bg, fg) = tone_colors(t, tone);
     el().role("button")

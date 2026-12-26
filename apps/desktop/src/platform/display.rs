@@ -1,9 +1,10 @@
-//! Local appearance preferences, independent of daemon settings and of Rune.
+//! Desktop preferences, independent of daemon settings and of Rune.
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::app::state::DisplayPreferences;
@@ -24,7 +25,7 @@ fn read(path: &Path) -> io::Result<Map<String, Value>> {
     let mut data = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut data)?;
     if data.len() as u64 > MAX_BYTES {
-        return Err(io::Error::new(ErrorKind::InvalidData, "显示偏好文件过大"));
+        return Err(io::Error::new(ErrorKind::InvalidData, "桌面偏好文件过大"));
     }
     let bytes = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&data);
     serde_json::from_slice(bytes).map_err(io::Error::from)
@@ -32,21 +33,26 @@ fn read(path: &Path) -> io::Result<Map<String, Value>> {
 
 pub fn load() -> io::Result<DisplayPreferences> {
     let fields = read(&path()?)?;
-    serde_json::from_value(Value::Object(fields)).map_err(io::Error::from)
+    serde_json::from_value(Value::Object(fields))
+        .map(DisplayPreferences::available_work_modes)
+        .map_err(io::Error::from)
 }
 
 pub fn save(prefs: DisplayPreferences) -> io::Result<()> {
     let path = path()?;
-    // Merge only the allow-listed display fields. Keep unrelated keys from
+    // Merge only the allow-listed desktop fields. Keep unrelated keys from
     // another build, and never truncate an unreadable or malformed file.
-    let mut fields = read(&path)?;
-    let Value::Object(changes) = serde_json::to_value(prefs)? else {
-        return Err(io::Error::new(ErrorKind::InvalidData, "显示偏好格式无效"));
+    let mut document = Value::Object(read(&path)?);
+    DisplayPreferences::deserialize(&document)?;
+    let (Some(fields), Value::Object(changes)) =
+        (document.as_object_mut(), serde_json::to_value(prefs.available_work_modes())?)
+    else {
+        return Err(io::Error::new(ErrorKind::InvalidData, "桌面偏好格式无效"));
     };
     fields.extend(changes);
     let bytes = serde_json::to_vec_pretty(&fields)?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(io::Error::new(ErrorKind::InvalidData, "显示偏好文件过大"));
+        return Err(io::Error::new(ErrorKind::InvalidData, "桌面偏好文件过大"));
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

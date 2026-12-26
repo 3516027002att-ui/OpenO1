@@ -27,6 +27,11 @@ fn limits() -> rune::ImageLimits {
         .with_first_frame_only(true)
 }
 
+// Hashing the encoded bytes can be expensive. Call this on the file worker.
+pub(crate) fn local_image(cache: &rune::ImageCache, bytes: std::sync::Arc<[u8]>) -> rune::Image {
+    cache.load_scaled_with_limits(bytes, SIDE as f32 / 2.0, 2.0, limits())
+}
+
 /// No allocation on the steady-state path. Reserve slots for the composer
 /// and actual viewport first. The remainder may be used by nearby rows.
 fn update_wanted<'a>(app: &'a AppState, ui: &mut UiState) {
@@ -135,7 +140,7 @@ pub(super) fn poll(root: &mut Root, tx: &mut Tx) -> bool {
 
 pub(super) fn retry(root: &mut Root, id: String) {
     root.ui.preview_failures.remove(&id);
-    if let Some(handle) = super::handle() { handle.wake(); }
+    if let Some(handle) = &root.ui.handle { handle.wake(); }
 }
 
 fn make_room(ui: &mut UiState) -> bool {
@@ -170,7 +175,7 @@ fn failed(ui: &mut UiState, id: String, retryable: bool) {
 
 fn start(root: &mut Root, id: String) -> bool {
     let (Some(handle), Some(client), Some(cache)) =
-        (super::handle(), root.app.client.clone(), root.ui.images.clone()) else { return false };
+        (root.ui.handle.clone(), root.app.client.clone(), root.ui.images.clone()) else { return false };
     if !root.ui.preview_loading.insert(id.clone()) { return false; }
     let key = id.clone();
     let result = rune::task::spawn("openo1-thumbnail", move || {

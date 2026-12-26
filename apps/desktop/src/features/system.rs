@@ -3,7 +3,7 @@
 use crate::api::Client;
 use crate::api::discovery::{Endpoint, discover};
 use crate::api::dto::{
-    CapabilitiesResponse, DesktopLeaseResponse, EmergencyStopRequest, HealthResponse,
+    CapabilitiesResponse, DesktopLeaseResponse, HealthResponse,
 };
 use crate::api::error::ApiError;
 
@@ -39,15 +39,6 @@ pub fn capabilities(client: &Client) -> Result<CapabilitiesResponse, ApiError> {
 
 pub fn lease(client: &Client) -> Result<DesktopLeaseResponse, ApiError> {
     client.get("/v1/desktop/lease", &[])
-}
-
-/// Safety-critical: the caller must submit this immediately on trigger.
-pub fn emergency_stop(
-    client: &Client,
-    req: &EmergencyStopRequest,
-    idem: &str,
-) -> Result<DesktopLeaseResponse, ApiError> {
-    client.post_json("/v1/desktop/emergency-stop", &[], req, Some(idem))
 }
 
 /// Only offered after the user has completed a manual check.

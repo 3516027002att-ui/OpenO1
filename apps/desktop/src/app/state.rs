@@ -8,11 +8,13 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use serde_json::Value;
 
 use crate::api::Client;
+use crate::api::error::ConnectionIssue;
 use crate::api::dto::{
     ApprovalResolution, CapabilitiesResponse, Chat, ChatNode, ChatOutlineItem, ChatTreeView,
     DesktopLeaseState, DreamConfigResponse, DreamRun, DreamRunStatus, HealthResponse,
     InlineAnnotation, MemoryEntry, MemoryLayer, MemoryMeshEdge, MemoryStatus, ModelBinding,
-    ModelProviderView, OrchestrationProfileKind, PendingApprovalView, Project, ProjectMemory,
+    ModelProviderKind, ModelProviderView, OrchestrationProfileKind, PendingApprovalView,
+    PermissionTier, Project, ProjectMemory,
     ProviderTestResult, ReasoningEffort, RecallHit, ThinkingThread, ThinkingThreadEntry,
     TokenUsage, WorkRecord,
 };
@@ -45,7 +47,7 @@ pub struct Connection {
     pub(crate) daemon_generation: u64,
     pub base_url: Option<String>,
     pub daemon_version: Option<String>,
-    pub last_error: Option<String>,
+    pub last_error: Option<ConnectionIssue>,
     /// Highest `seq` the daemon told us about (`health.latest_event_seq`,
     /// `resync_required.latest_seq`).
     pub latest_seq: u64,
@@ -107,25 +109,36 @@ impl Connection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(all(debug_assertions, feature = "dev-reload"), derive(serde::Serialize, serde::Deserialize))]
 pub enum Screen {
     #[default]
     Chat,
+    Work,
     Memory,
     Models,
     Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(all(debug_assertions, feature = "dev-reload"), derive(serde::Serialize, serde::Deserialize))]
 pub enum RightTab {
     #[default]
     Work,
     Diff,
     Approvals,
+    Editor,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Nav {
     pub screen: Screen,
+    pub temporary: bool,
+    pub temporary_serial: u64,
+    pub temporary_reference_memory: bool,
+    /// Chat selection remains bound while Work is on stage.
+    pub work_project_id: Option<String>,
+    pub chat_next_after: Option<String>,
+    pub chat_legacy_partial: bool,
     pub project_id: Option<String>,
     /// When `project_id` is `None`, distinguishes "无项目" from "全部".
     pub unassigned_only: bool,
@@ -134,17 +147,114 @@ pub struct Nav {
     pub work_scope_project_only: bool,
     /// Include archived projects and chats in sidebar lists.
     pub include_archived: bool,
+    pub chats_loading: bool,
+    pub projects_loading: bool,
+    pub chats_error: Option<String>,
+    pub projects_error: Option<String>,
     pub right_tab: RightTab,
 }
 
-/// Only these appearance choices persist locally. Effective OS preferences,
-/// navigation state and expanded conversation ids never enter the file.
+impl Nav {
+    pub fn work_project(&self) -> &Option<String> {
+        if self.work_scope_project_only { &self.work_project_id } else { &None }
+    }
+
+    pub fn sidebar_project(&self) -> Option<&str> {
+        if self.screen == Screen::Work { self.work_project().as_deref() } else { self.project_id.as_deref() }
+    }
+
+    pub fn project_kind(&self) -> crate::api::dto::ProjectKind {
+        if self.screen == Screen::Work {
+            crate::api::dto::ProjectKind::Work
+        } else {
+            crate::api::dto::ProjectKind::Chat
+        }
+    }
+}
+
+/// Device defaults only. OS overrides, navigation, conversation IDs and
+/// draft contents never enter the preference file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct DisplayPreferences {
     pub appearance: Appearance,
+    pub reply_size: ReplySize,
     pub reduce_motion: bool,
     pub reduce_transparency: bool,
+    /// Logical pixels. None keeps the default width, including legacy files.
+    pub sidebar_width: Option<u16>,
+    /// Preferred docked width. Narrow windows never overwrite this value.
+    pub right_panel_width: Option<u16>,
+    pub send_key: SendKey,
+    pub token_display: TokenDisplay,
+    /// Last explicit user choices, shared with Chat's spawn_work defaults.
+    /// Never persist an effective project ceiling or a historical task here.
+    pub work_execution_tier: OrchestrationProfileKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_permission_tier: Option<PermissionTier>,
+    // Save null explicitly when returning to automatic mode. The device
+    // preference writer merges fields and would otherwise retain old values.
+    pub work_fixed_execution_tier: Option<OrchestrationProfileKind>,
+    pub work_fixed_permission_tier: Option<PermissionTier>,
+}
+
+impl DisplayPreferences {
+    /// Only defaults for new drafts may fall back. Historical tasks keep their
+    /// real tier, and an explicit request for a locked tier must be rejected.
+    pub(crate) fn new_work_tier(tier: OrchestrationProfileKind) -> OrchestrationProfileKind {
+        match tier {
+            OrchestrationProfileKind::Pro => OrchestrationProfileKind::Standard,
+            available => available,
+        }
+    }
+
+    pub(crate) fn available_work_modes(mut self) -> Self {
+        self.work_execution_tier = Self::new_work_tier(self.work_execution_tier);
+        self.work_fixed_execution_tier = self.work_fixed_execution_tier.map(Self::new_work_tier);
+        self
+    }
+
+    pub fn work_permission(self) -> PermissionTier {
+        self.work_fixed_permission_tier.or(self.work_permission_tier).unwrap_or(PermissionTier::FullAccess)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendKey {
+    Enter,
+    #[default]
+    CtrlEnter,
+}
+
+impl SendKey {
+    pub fn enter_newline(self) -> bool {
+        self == Self::CtrlEnter
+    }
+
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::Enter => "Enter",
+            Self::CtrlEnter => "Ctrl + Enter",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenDisplay {
+    #[default]
+    Total,
+    Output,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplySize {
+    Small,
+    #[default]
+    Normal,
+    Large,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -167,11 +277,9 @@ pub struct Prefs {
     pub sidebar_collapsed: bool,
     pub right_collapsed: bool,
     pub compress_collapsed: bool,
-    /// Debug fixtures only. Real disclosures own their expansion state.
-    #[cfg(debug_assertions)]
+    /// Layout test fixtures only. Real disclosures own their expansion state.
+    #[cfg(test)]
     pub expanded_thinking: HashSet<String>,
-    /// Tool-call rows the user opened.
-    pub expanded_tool_calls: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -188,6 +296,33 @@ pub struct LiveTurn {
     pub active: bool,
 }
 
+/// A local, incomplete answer. Keep only already-broadcast text, including
+/// public reasoning deltas, and receipts for this branch until the next turn.
+#[derive(Debug, Clone)]
+pub struct StoppedReply {
+    pub turn_id: String,
+    pub reason: crate::api::dto::TurnAbortReason,
+    pub message: String,
+    pub reasoning: super::thinking::Reasoning,
+    pub tool_calls: Vec<ToolCallView>,
+}
+
+impl StoppedReply {
+    pub fn label(&self) -> &'static str {
+        use crate::api::dto::TurnAbortReason::*;
+        match self.reason {
+            Interrupted => "已停止生成",
+            GoalBlocked => "目标遇到阻碍，等待补充信息或处理依赖",
+            GoalStalled => "目标暂时没有新进展，已暂停执行",
+            MaxTurnsReached => "生成已停止，已达到回合上限",
+            BudgetExhausted => "生成已停止，预算已用尽",
+            VerificationFailed => "生成失败，未通过验证",
+            Denied => "生成已停止，请求未获批准",
+            Error => "生成失败，执行时发生错误",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ToolCallView {
     pub call_id: String,
@@ -202,6 +337,8 @@ pub struct ToolCallView {
 pub struct ChatView {
     /// Changes even when switching A → B → A or reselecting the same chat.
     pub generation: u64,
+    /// Advances when the visible page's immutable message bodies are replaced.
+    pub page_revision: u64,
     pub window_generation: u64,
     pub context_generation: u64,
     /// Lifecycle events can arrive before the HTTP acceptance response.
@@ -215,8 +352,15 @@ pub struct ChatView {
     pub outline: Vec<ChatOutlineItem>,
     pub outline_revision: u64,
     pub tree: Option<ChatTreeView>,
+    pub tree_generation: u64,
     branch_index: super::branches::BranchIndex,
     pub live: Option<LiveTurn>,
+    pub stopped: Option<StoppedReply>,
+    /// Keep disclosure state through the live → persisted handoff, only in
+    /// the current chat and branch.
+    pub expanded_tool_calls: HashSet<String>,
+    /// Turn-local page of a long, expanded activity list. No calls are discarded.
+    pub tool_pages: BTreeMap<String, usize>,
     // A tree GET may see a later turn before its TurnStarted is consumed.
     // An unsequenced ID is an activity hint only, never a delta owner.
     pub(super) provisional_turn: bool,
@@ -229,14 +373,37 @@ pub struct ChatView {
     /// Transient display data for assistant nodes in this branch only.
     pub recent_reasoning: super::thinking::RecentReasoning,
     /// L3 child-Work reports addressed to this chat (`work_notification`).
-    pub inbox: Vec<InboxNote>,
+    pub inbox: ReportInbox,
+}
+
+/// One verified page of work reports. Cursors are IDs, not offsets, so new
+/// arrivals cannot displace a report the user is reading on an older page.
+#[derive(Debug, Clone, Default)]
+pub struct ReportInbox {
+    pub notes: Vec<InboxNote>,
+    pub next: Option<String>,
+    pub previous: Vec<Option<String>>,
+    pub cursor: Option<String>,
+    pub refresh: bool,
+    pub error: Option<String>,
+    pub pending: Option<u64>,
+    pub source: Option<(u64, u64, u64)>,
+    pub hidden: bool,
+}
+
+impl ReportInbox {
+    pub fn invalidate(&mut self) {
+        self.refresh = true;
+        self.error = None;
+    }
 }
 
 /// A child Work reporting back to its parent chat.
 #[derive(Debug, Clone)]
 pub struct InboxNote {
+    pub id: String,
     pub work_id: String,
-    pub status: String,
+    pub status: &'static str,
     pub summary: String,
     pub at_ms: u64,
 }
@@ -253,9 +420,10 @@ impl ChatView {
 
     pub fn switch_branch(&mut self, branch_id: String) {
         if self.branch_id.as_ref() != Some(&branch_id) {
-            let inbox = std::mem::take(&mut self.inbox);
             self.select(self.chat_id.clone(), Some(branch_id));
-            self.inbox = inbox;
+        } else {
+            // Reverting a node can shrink the visible lineage in the same branch.
+            self.inbox = ReportInbox::default();
         }
         self.stale = true;
     }
@@ -270,11 +438,13 @@ impl ChatView {
     }
 
     pub fn replace_tree(&mut self, snapshot: super::branches::IndexedTree) {
+        self.tree_generation = self.context_generation;
         self.tree = Some(snapshot.tree);
         self.branch_index = snapshot.index;
     }
 
     pub fn forget_live(&mut self) {
+        self.stopped = None;
         let provisional = std::mem::take(&mut self.provisional_turn);
         if let Some(live) = self.live.take()
             && !provisional
@@ -286,6 +456,9 @@ impl ChatView {
 
     pub fn clear_transient_turns(&mut self) {
         self.live = None;
+        self.stopped = None;
+        self.expanded_tool_calls.clear();
+        self.tool_pages.clear();
         self.provisional_turn = false;
         self.recent_reasoning = Default::default();
         self.turn_generation = self.turn_generation.wrapping_add(1);
@@ -304,6 +477,10 @@ impl ChatView {
             && live.turn_id.as_deref() == turn
         {
             Some(&mut live.reasoning)
+        } else if let Some(stopped) = self.stopped.as_mut()
+            && Some(stopped.turn_id.as_str()) == turn
+        {
+            Some(&mut stopped.reasoning)
         } else {
             turn.and_then(|id| self.recent_reasoning.get_mut(id))
         };
@@ -329,6 +506,13 @@ impl ChatView {
     /// The tree can be newer than the recovery cut. Only a start at or
     /// before that cut proves which turn owns the following anonymous deltas.
     pub fn reconcile_recovery(&mut self, current: Option<&str>, start_seq: Option<u64>, latest: u64) {
+        // A refresh scheduled by an abort often sees an idle tree, and an
+        // older in-flight GET can still name that same turn as streaming.
+        if let Some(stopped) = &self.stopped
+            && current.is_none_or(|id| id == stopped.turn_id)
+        {
+            return;
+        }
         let start = start_seq.filter(|seq| *seq != 0);
         if let Some(future) = current
             && start.is_some_and(|seq| seq > latest)
@@ -381,6 +565,8 @@ pub struct AttachmentDraft {
     pub draft_id: u64,
     /// `None` until the upload returns an artifact id.
     pub artifact_id: Option<String>,
+    /// Temporary chats send local text with the message, never via the shared artifact store.
+    pub inline_text: Option<std::sync::Arc<str>>,
     pub name: String,
     pub mime: String,
     pub byte_len: u64,
@@ -395,7 +581,6 @@ pub struct Composer {
     pub annotations: Vec<InlineAnnotation>,
     pub attachments: Vec<AttachmentDraft>,
     pub effort: Option<ReasoningEffort>,
-    pub tier: OrchestrationProfileKind,
     // Idle and parked drafts pay only a pointer for the in-flight request.
     pub sending: Option<Box<Sending>>,
     pub branch_from: Option<String>,
@@ -454,6 +639,7 @@ pub struct MemoryView {
 #[derive(Debug, Clone, Default)]
 pub struct ModelsView {
     pub provider_write_pending: bool,
+    pub providers_ready: bool,
     pub bindings_ready: bool,
     pub providers: Vec<ModelProviderView>,
     pub bindings: Vec<ModelBinding>,
@@ -461,6 +647,30 @@ pub struct ModelsView {
     pub test_results: BTreeMap<String, ProviderTestResult>,
     pub loading: bool,
     pub error: Option<String>,
+}
+
+impl ModelsView {
+    /// Only an authoritative provider list can rule out the daemon's
+    /// single-provider fallback. An absent role binding is not a blocker.
+    pub fn needs_llm(&self) -> bool {
+        self.providers_ready
+            && !self.loading
+            && !self.provider_write_pending
+            && self.error.is_none()
+            && !self.providers.iter().any(|p| p.enabled && p.kind == ModelProviderKind::Llm)
+    }
+
+    pub fn submission_blocker(&self) -> Option<&'static str> {
+        if self.loading {
+            Some("正在读取模型，请稍候")
+        } else if self.provider_write_pending {
+            Some("正在保存模型，请稍候")
+        } else if self.needs_llm() {
+            Some("请先添加或启用语言模型，草稿已保留")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -583,6 +793,8 @@ pub struct AppState {
     pub draft_owner: Option<(String, String)>,
     pub saved_drafts: BTreeMap<(String, String), SavedDraft>,
     pub saved_edits: BTreeMap<(String, String, String), String>,
+    /// Work attachments belong to their project and optional parent chat.
+    pub work_attachments: BTreeMap<(Option<String>, Option<String>), Vec<AttachmentDraft>>,
     pub upload_queue: VecDeque<(u64, std::path::PathBuf)>,
     pub uploads_in_flight: usize,
     pub project_list_generation: u64,
@@ -593,6 +805,7 @@ pub struct AppState {
     pub approval_list_in_flight: bool,
     pub(super) approval_read: super::approvals::ApprovalRead,
     pub approval_list_failed: bool,
+    pub(super) approval_retry: Option<super::approvals::ApprovalRetry>,
     pub approval_writes: BTreeMap<String, super::approvals::ApprovalWrite>,
     pub lease_generation: u64,
     pub lease_operation: u64,
@@ -602,26 +815,23 @@ pub struct AppState {
     pub memory: MemoryView,
     pub models: ModelsView,
     pub panel_requests: super::panels::PanelRequests,
+    pub(crate) displays: super::show_in_panel::Inbox,
     pub nav: Nav,
     pub prefs: Prefs,
     pub banner: Option<String>,
     pub toasts: Vec<Toast>,
-    pub emergency_stop_pending: bool,
     pub reset_pending: bool,
     pub capture_pending: bool,
-    pub create_project_pending: bool,
-    pub create_project_daemon: Option<DaemonIdentity>,
-    pub pending_project_name: Option<String>,
-    /// Dev-only deterministic preview data for headless scenes. Never present
-    /// in release builds and never mixed with real daemon state.
-    #[cfg(debug_assertions)]
+    pub(crate) create_project_pending: Option<ChatRequest>,
+    /// Layout test fixtures never mix with real daemon state.
+    #[cfg(test)]
     pub preview: Option<Preview>,
     idem_counter: u64,
     next_toast_id: u64,
 }
 
-/// Fixed preview DTOs used only by `--scene shell` / `--scene chat-long`.
-#[cfg(debug_assertions)]
+/// Fixed DTOs available only to the test harness.
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub struct Preview {
     pub title: String,
@@ -635,8 +845,32 @@ pub struct Preview {
 }
 
 impl AppState {
+    /// Retire live data together at either identity boundary (discovery or
+    /// stream epoch). Drafts and uncertain submissions have separate owners.
+    pub(crate) fn clear_daemon_transients(&mut self) {
+        // A previous broker's cards and retry deadline cannot cross epochs.
+        // Keep POST ownership until the physical callback releases its lock.
+        self.retire_approval_requests();
+        self.approvals.clear();
+        self.chat.clear_transient_turns();
+        self.works.transcript = Default::default();
+        self.works.pending_start = None;
+        self.works.injections.forget_sent();
+        self.works.tool_receipts.clear();
+        self.works.plan.clear();
+        self.works.plan_explanation = None;
+        self.displays = Default::default();
+        self.works.command_events.clear();
+        self.works.progress.clear();
+        self.works.live_usage = None;
+    }
+
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            nav: Nav { unassigned_only: true, ..Nav::default() },
+            prefs: Prefs { right_collapsed: true, ..Prefs::default() },
+            ..Self::default()
+        }
     }
 
     pub fn client(&self) -> Option<&Client> {
@@ -645,10 +879,8 @@ impl AppState {
 
     pub fn create_project_busy(&self) -> bool {
         self.create_project_pending
-            && self
-                .create_project_daemon
-                .as_ref()
-                .is_some_and(|d| d.same_daemon(self))
+            .as_ref()
+            .is_some_and(|write| write.daemon.same_daemon(self))
     }
 
     pub fn chat_write_busy(&self, chat_id: &str, kind: ChatWrite) -> bool {
@@ -689,6 +921,8 @@ impl AppState {
 
     pub(crate) fn refresh_after_chat_write(&mut self, chat_id: &str) {
         if self.chat.chat_id.as_deref() != Some(chat_id) { return; }
+        // The HTTP acknowledgement can arrive before the tree's SSE update.
+        self.chat.inbox = ReportInbox::default();
         if self.conn.resync_in_flight {
             // Retire the earlier recovery snapshot without clearing the jump
             // target needed by the replacement group's refresh_request().
@@ -698,6 +932,8 @@ impl AppState {
     }
 
     pub fn forget_chat_writes(&mut self, chat_id: &str) {
+        self.displays.chats.remove(chat_id);
+        self.works.forget_chat_transcript(chat_id);
         self.works.injections.forget_chat(chat_id);
         self.chat_writes.retain(|(chat, _), _| chat != chat_id);
         self.revert_groups.remove(chat_id);
@@ -715,10 +951,24 @@ impl AppState {
     }
 
     pub fn pending_attachment(&mut self, id: u64) -> Option<&mut AttachmentDraft> {
+        self.attachment_mut(id).filter(|file| file.uploading)
+    }
+
+    pub(crate) fn attachments(&self) -> impl Iterator<Item = &AttachmentDraft> {
+        std::iter::once(&self.composer)
+            .chain(self.saved_drafts.values().map(|d| &d.composer))
+            .flat_map(|composer| composer.attachments.iter())
+            .chain(self.work_attachments.values().flatten())
+            .chain(self.works.injections.uploads())
+    }
+
+    pub fn attachment_mut(&mut self, id: u64) -> Option<&mut AttachmentDraft> {
         std::iter::once(&mut self.composer)
             .chain(self.saved_drafts.values_mut().map(|d| &mut d.composer))
             .flat_map(|composer| composer.attachments.iter_mut())
-            .find(|a| a.draft_id == id && a.uploading)
+            .chain(self.work_attachments.values_mut().flatten())
+            .chain(self.works.injections.uploads_mut())
+            .find(|a| a.draft_id == id)
     }
 
     pub fn toast(&mut self, kind: ToastKind, message: impl Into<String>) {
@@ -794,23 +1044,31 @@ impl AppState {
     }
 
     pub fn chat_title(&self) -> String {
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         if let Some(preview) = &self.preview {
             return preview.title.clone();
         }
+        if self.nav.temporary {
+            return "临时聊天".into();
+        }
         self.active_chat()
-            .map(|c| c.title.clone())
+            .map(|c| c.display_title().to_owned())
             .unwrap_or_else(|| "新对话".to_string())
     }
 
     pub fn selected_work(&self) -> Option<&WorkRecord> {
+        // An oversized detail may omit review state. A list row alone must
+        // never restore write access before a new detail has been validated.
+        if self.works.detail_too_large.is_some() {
+            return None;
+        }
         let id = self.works.selected.as_deref()?;
         self.works
             .detail
             .as_ref()
             .filter(|w| w.id == id)
             .or_else(|| self.works.list.iter().find(|w| w.id == id))
-            .filter(|w| self.work_in_scope(w))
+            .filter(|w| !w.compact && self.work_in_scope(w))
     }
 
     /// Replace one work record in place (list and detail).
@@ -836,13 +1094,10 @@ impl AppState {
         self.toasts.retain(|t| t.id != id);
     }
 
-    // ---- dev-preview aware accessors -------------------------------------------
-    //
-    // Views read through these so a headless scene can show deterministic data
-    // without touching real daemon state.
+    // Only layout tests can substitute the isolated fixture data below.
 
     pub fn visible_projects(&self) -> &[Project] {
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         if let Some(preview) = &self.preview {
             return &preview.projects;
         }
@@ -850,7 +1105,7 @@ impl AppState {
     }
 
     pub fn visible_chats(&self) -> &[Chat] {
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         if let Some(preview) = &self.preview {
             return &preview.chats;
         }
@@ -858,7 +1113,7 @@ impl AppState {
     }
 
     pub fn visible_nodes(&self) -> &[ChatNode] {
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         if let Some(preview) = &self.preview {
             return &preview.nodes;
         }
@@ -866,7 +1121,7 @@ impl AppState {
     }
 
     pub fn visible_outline(&self) -> &[ChatOutlineItem] {
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         if let Some(preview) = &self.preview {
             return &preview.outline;
         }
@@ -874,7 +1129,7 @@ impl AppState {
     }
 
     pub fn visible_live(&self) -> Option<&LiveTurn> {
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         if let Some(preview) = &self.preview {
             return preview.live.as_ref();
         }
@@ -882,7 +1137,7 @@ impl AppState {
     }
 
     pub fn visible_works(&self) -> &[WorkRecord] {
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         if let Some(preview) = &self.preview {
             return &preview.works;
         }
@@ -890,7 +1145,7 @@ impl AppState {
     }
 
     pub fn visible_approvals(&self) -> &[PendingApprovalView] {
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         if let Some(preview) = &self.preview {
             return &preview.approvals;
         }
@@ -898,7 +1153,7 @@ impl AppState {
     }
 
     pub fn has_chat_surface(&self) -> bool {
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         if self.preview.is_some() {
             return true;
         }
@@ -906,11 +1161,11 @@ impl AppState {
     }
 
     pub fn is_preview(&self) -> bool {
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         {
             self.preview.is_some()
         }
-        #[cfg(not(debug_assertions))]
+        #[cfg(not(test))]
         {
             false
         }

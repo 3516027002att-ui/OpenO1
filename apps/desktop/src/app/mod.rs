@@ -9,9 +9,12 @@ pub mod approvals;
 pub mod branches;
 pub mod command;
 pub mod events;
+pub mod model_choice;
 pub mod panels;
 pub mod recovery;
 pub mod replay;
+pub(crate) mod show_in_panel;
+pub(crate) mod sidebar_order;
 pub mod state;
 pub mod thinking;
 pub mod window;
@@ -19,6 +22,6 @@ pub mod work;
 
 pub use command::Command;
 pub use state::{
-    AppState, AttachmentDraft, ConnPhase, InboxNote, Nav, Prefs, RightTab, Screen, ToastKind,
+    AppState, AttachmentDraft, ConnPhase, RightTab, Screen, ToastKind,
     UiHint,
 };

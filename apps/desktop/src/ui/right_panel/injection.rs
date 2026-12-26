@@ -1,38 +1,198 @@
-//! Explicit Work attachments. Chat files are only a source for the picker.
+//! Users explicitly select uploaded files from the current Work or parent Chat draft.
 
 use std::collections::HashSet;
 
-use rune::{El, col, row, text, text_input};
+use rune::{El, auto_grow, col, el, row, text, text_input};
 
 use crate::api::dto::{WorkRecord, WorkStatus};
 use crate::app::Command;
-use crate::ui::{Root, adapter, motion, tokens, widgets};
+use crate::ui::{Root, adapter, icons, motion, tokens, widgets};
 
-fn file_row(name: &str, bytes: u64, artifact: &str, action: El) -> El {
+fn file_row(
+    root: &Root,
+    selection: u64,
+    id: u64,
+    name: &str,
+    status: &str,
+    failed: bool,
+    action: El,
+) -> El {
     let t = tokens::tokens();
-    let start = artifact.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
+    let mut label = col()
+        .min_w(0.0)
+        .grow(1.0)
+        .child(
+            text(name)
+                .font(tokens::caption())
+                .color(t.text)
+                .truncate_middle()
+                .help_when_truncated(name),
+        )
+        .child(
+            widgets::caption(status)
+                .color(if failed { t.error } else { t.text_secondary })
+                .truncate()
+                .help_when_truncated(status),
+        );
+    if root.ui.editor.contains(id) {
+        label = label
+            .role("button")
+            .key(format!("inject-open-{id}"))
+            .label(format!("打开 {name}"))
+            .focusable(true)
+            .radius(6.0)
+            .hover(t.press_overlay)
+            .on_press(move |root: &mut Root| {
+                if root.app.injection_target(selection) {
+                    crate::ui::editor::show(root, id);
+                }
+            });
+    }
     row()
         .w_full()
+        .min_w(0.0)
         .items_center()
         .gap(tokens::S1)
-        .child(
-            col()
-                .min_w(0.0)
-                .grow(1.0)
-                .child(text(name).font(tokens::caption()).color(t.text).truncate())
-                .child(widgets::caption(&format!(
-                    "{} · {}",
-                    tokens::human_bytes(bytes),
-                    &artifact[start..]
-                ))),
-        )
+        .child(label)
         .child(action)
 }
 
-fn send(root: &mut Root, selection: u64) {
+fn file_info(bytes: u64, artifact: &str) -> String {
+    let start = artifact.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
+    format!("{} · {}", tokens::human_bytes(bytes), &artifact[start..])
+}
+
+fn add_file(root: &Root, selection: u64, file: &crate::app::AttachmentDraft, artifact: &str) -> El {
+    let draft_id = file.draft_id;
+    let id = artifact.to_owned();
+    widgets::button("添加全文", widgets::Tone::Secondary, move |root| {
+        if root.ui.editor.settled(draft_id) {
+            root.app.add_injection_file(selection, draft_id, &id);
+        }
+    })
+    .key(format!("inject-add-{draft_id}"))
+    .label(format!("添加 {} 的全文", file.name))
+    .disabled(!root.ui.editor.settled(draft_id))
+}
+
+fn file_list(root: &Root, selection: u64, expanded: bool) -> El {
+    let app = &root.app;
+    let draft = &app.works.injections.active;
+    let mut list = col()
+        .key(format!("inject-files-{selection}"))
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .max_h(78.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .gap(5.0);
+    let mut seen = HashSet::new();
+    let mut selected = HashSet::new();
+    for file in &draft.files {
+        let id = file.selection_id;
+        seen.insert(file.artifact_id.as_str());
+        selected.insert(file.draft_id);
+        let remove = widgets::button("取消全文", widgets::Tone::Ghost, move |root| {
+            root.app.remove_injection_file(selection, id);
+        })
+        .key(format!("inject-unselect-{id}"))
+        .label(format!("取消发送 {} 的全文", file.name));
+        let status = format!("已选全文 · {}", file_info(file.byte_len, &file.artifact_id));
+        list = list.child(
+            file_row(
+                root,
+                selection,
+                file.draft_id,
+                &file.name,
+                &status,
+                false,
+                remove,
+            )
+            .key(format!("inject-selected-{id}")),
+        );
+    }
+    if !expanded {
+        return list;
+    }
+    for file in &draft.uploads {
+        let id = file.draft_id;
+        if selected.contains(&id) {
+            continue;
+        }
+        let mut actions = row().key("actions").gap(4.0).items_center();
+        let status = if let Some(error) = &file.error {
+            format!("失败 · {error}")
+        } else if let Some(artifact) = file.artifact_id.as_deref().filter(|_| !file.uploading) {
+            if seen.contains(artifact) {
+                "相同内容已选".to_owned()
+            } else {
+                actions = actions.child(add_file(root, selection, file, artifact));
+                file_info(file.byte_len, artifact)
+            }
+        } else {
+            "准备中…".to_owned()
+        };
+        actions = actions.child(
+            icons::button("x", &format!("移除附件 {}", file.name), move |root| {
+                root.app.remove_injection_upload(selection, id);
+            })
+            .key(format!("inject-remove-{id}")),
+        );
+        list = list.child(
+            file_row(
+                root,
+                selection,
+                id,
+                &file.name,
+                &status,
+                file.error.is_some(),
+                actions,
+            )
+            .key(format!("inject-upload-{id}")),
+        );
+    }
+    // A parent Chat or launch draft can supply an existing text upload. Never
+    // take ownership of it or display a second copy of a local candidate.
+    seen.extend(
+        draft
+            .uploads
+            .iter()
+            .filter_map(|f| f.artifact_id.as_deref()),
+    );
+    for (file, artifact) in app
+        .injection_uploads()
+        .filter(|(file, id)| file.mime.starts_with("text/") && seen.insert(*id))
+    {
+        let status = file_info(file.byte_len, artifact);
+        let add = add_file(root, selection, file, artifact);
+        list = list.child(
+            file_row(
+                root,
+                selection,
+                file.draft_id,
+                &file.name,
+                &status,
+                false,
+                add,
+            )
+            .key(format!("inject-upload-{}", file.draft_id)),
+        );
+    }
+    list
+}
+
+pub(in crate::ui) fn send(root: &mut Root, selection: u64) {
     if !root.app.injection_target(selection)
         || !root.app.injection_ready()
+        || !root.ui.editor.steering_ready(&root.app)
         || root.ui.inject_message.is_composing()
+        || root
+            .ui
+            .inject_notes
+            .values()
+            .any(rune::TextEdit::is_composing)
     {
         return;
     }
@@ -51,7 +211,7 @@ fn send(root: &mut Root, selection: u64) {
     adapter::dispatch(root, Command::InjectWork { work_id, req });
 }
 
-pub(super) fn view(root: &Root, work: &WorkRecord, selection: u64) -> El {
+pub(in crate::ui) fn view(root: &Root, work: &WorkRecord, selection: u64) -> El {
     let app = &root.app;
     let t = tokens::tokens();
     let editor = &root.ui.inject_message;
@@ -59,52 +219,112 @@ pub(super) fn view(root: &Root, work: &WorkRecord, selection: u64) -> El {
     let sending = app.injection_sending();
     let enabled = app.injection_ready()
         && app.client().is_some()
+        && root.ui.editor.steering_ready(app)
         && !editor.is_composing()
-        && (!editor.text.trim().is_empty() || !draft.files.is_empty());
+        && !root
+            .ui
+            .inject_notes
+            .values()
+            .any(rune::TextEdit::is_composing)
+        && (!editor.text.trim().is_empty()
+            || !draft.files.is_empty()
+            || draft.annotations.iter().any(|a| !a.note.trim().is_empty()));
+    let show_files = root.ui.workspace.files_for == Some(selection);
+    let conversation = crate::ui::workdesk::in_conversation(root);
+    let attached = !draft.files.is_empty();
+    let field = text_input(editor, tokens::body())
+        .key(format!("inject-message-{selection}"))
+        .label(crate::ui::composer::input_label(
+            root,
+            &format!("给任务「{}」补充指令", work.title),
+            "发送",
+        ))
+        .return_inserts_newline(root.app.prefs.display.send_key.enter_newline())
+        .placeholder("补充指令或调整方向…", t.text_tertiary)
+        .color(t.text)
+        .w_full()
+        .on_edit_opt(move |root: &mut Root| {
+            root.app
+                .injection_target(selection)
+                .then_some(&mut root.ui.inject_message)
+        })
+        .on_submit(move |root: &mut Root, _| send(root, selection));
+    let mut controls = row()
+        .key("inject-controls")
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(
+            icons::button("paperclip", "选择任务附件", move |root| {
+                if root.app.injection_target(selection) {
+                    root.ui.workspace.files_for = (!show_files).then_some(selection);
+                }
+            })
+            .key(format!("inject-choose-{selection}"))
+            .expanded(show_files)
+            .disabled(sending),
+        );
+    if attached || !draft.uploads.is_empty() {
+        let status = if attached {
+            format!("已选 {} 份全文", draft.files.len())
+        } else if draft.uploads.iter().any(|file| file.error.is_some()) {
+            "有附件失败".into()
+        } else if draft.uploads.iter().any(|file| file.uploading) {
+            "准备中…".into()
+        } else {
+            format!("{} 份待选", draft.uploads.len())
+        };
+        controls = controls.child(
+            widgets::caption(&status)
+                .key("inject-count")
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    if show_files && conversation && work.status == WorkStatus::Running {
+        controls = controls.child(
+            widgets::button_tx("选择文件", widgets::Tone::Ghost, move |root, tx| {
+                if root.app.injection_target(selection)
+                    && crate::ui::workdesk::in_conversation(root)
+                {
+                    crate::ui::editor::choose_work_files(root, tx);
+                }
+            })
+            .key(format!("inject-browse-{selection}"))
+            .help("添加文本附件。只发片段时，在编辑器中选中并追加即可。"),
+        );
+    }
+    controls = controls.child(el().key("inject-spacer").grow(1.0)).child(
+        widgets::button(
+            if sending {
+                "发送中…"
+            } else {
+                "发送指令"
+            },
+            widgets::Tone::Secondary,
+            move |root| send(root, selection),
+        )
+        .key("inject-send")
+        .help(crate::ui::composer::send_help(root, "发送指令"))
+        .disabled(!enabled),
+    );
     let mut pane = col()
         .key(format!("inject-{selection}"))
         .w_full()
-        .gap(tokens::S1)
-        .child(widgets::divider())
-        .child(widgets::kv("纠偏目标", &work.title))
-        .child(widgets::kv("Work ID", &work.id))
-        .child(
-            row()
-                .w_full()
-                .gap(tokens::S2)
-                .items_center()
-                .child(
-                    text_input(editor, tokens::caption())
-                        .key(format!("inject-message-{selection}"))
-                        .label("纠偏指令")
-                        .placeholder("中途纠偏…", t.text_tertiary)
-                        .color(t.text)
-                        .h(24.0)
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .on_edit_opt(move |root: &mut Root| {
-                            root.app
-                                .injection_target(selection)
-                                .then_some(&mut root.ui.inject_message)
-                        }),
-                )
-                .child(
-                    widgets::button(
-                        if sending { "发送中" } else { "发送纠偏" },
-                        widgets::Tone::Secondary,
-                        move |root| {
-                            if enabled {
-                                send(root, selection);
-                            }
-                        },
-                    )
-                    .disabled(!enabled),
-                ),
-        );
+        .gap(9.0)
+        .radius(16.0)
+        .fill(t.card)
+        .border(1.0, t.separator)
+        .padding(12.0)
+        .focus_within_ring(1.5, 0.0, t.iris_a);
+    if let Some(quotes) = crate::ui::annotations::work_list(root, true, 290.0) {
+        pane = pane.child(quotes);
+    }
+    pane = pane.child(auto_grow(field, 2, 6)).child(controls);
     if work.status != WorkStatus::Running {
-        pane = pane.child(widgets::caption("仅运行中的 Work 可接收纠偏"));
+        pane = pane.child(widgets::caption("仅运行中的 Work 可接收纠偏").key("inject-status"));
     } else if !sending && (!app.injection_ready() || app.client().is_none()) {
-        pane = pane.child(widgets::caption("连接恢复后可手动发送"));
+        pane = pane.child(widgets::caption("连接恢复后可手动发送").key("inject-status"));
     }
     if !editor.is_composing()
         && let Some(review) = app.injection_review(&editor.text)
@@ -112,62 +332,43 @@ pub(super) fn view(root: &Root, work: &WorkRecord, selection: u64) -> El {
         pane = pane.child(
             widgets::retry_review("已核对纠偏", review, move |root, shown| {
                 if root.app.injection_target(selection) && !root.ui.inject_message.is_composing() {
-                    root.app.acknowledge_injection(&root.ui.inject_message.text, shown);
+                    root.app
+                        .acknowledge_injection(&root.ui.inject_message.text, shown);
                 }
             })
             .key(format!("inject-review-{selection}")),
         );
     }
     if let Some(error) = &draft.error {
-        pane = pane.child(motion::failure_feedback(
-            text(error.clone())
-                .font(tokens::caption())
-                .color(t.error)
-                .wrap(),
-        ));
-    }
-    pane = pane
-        .child(widgets::caption(&format!(
-            "本次纠偏附件 · {} 个",
-            draft.files.len()
-        )))
-        .child(
-            text("提示：当前 Work 执行侧仅将 artifact_id 作为引用文本注入提示词，不会自动读取附件文件内容。")
-                .font(tokens::caption())
-                .color(t.warn)
-                .wrap(),
-        );
-    let mut seen = HashSet::new();
-    for file in &draft.files {
-        let id = file.selection_id;
-        seen.insert(file.artifact_id.as_str());
-        let remove = widgets::button("移除", widgets::Tone::Ghost, move |root| {
-            root.app.remove_injection_file(selection, id);
-        })
-        .label(format!("从本次纠偏移除 {}", file.name));
         pane = pane.child(
-            file_row(&file.name, file.byte_len, &file.artifact_id, remove)
-                .key(format!("inject-selected-{id}")),
+            motion::failure_feedback(
+                text(error.clone())
+                    .font(tokens::caption())
+                    .color(t.error)
+                    .wrap(),
+            )
+            .key("inject-error"),
         );
     }
-    let mut uploads = app
-        .injection_uploads()
-        .filter(|(_, id)| seen.insert(*id))
-        .peekable();
-    if uploads.peek().is_some() {
-        pane = pane.child(widgets::caption("从当前聊天添加 · 原附件保留"));
+    if conversation && let Some(progress) = crate::ui::editor::receiving(root) {
+        pane = pane.child(progress);
     }
-    for (file, artifact) in uploads {
-        let draft_id = file.draft_id;
-        let id = artifact.to_owned();
-        let add = widgets::button("添加", widgets::Tone::Secondary, move |root| {
-            root.app.add_injection_file(selection, draft_id, &id);
-        })
-        .label(format!("将 {} 添加到本次纠偏", file.name));
+    if show_files
+        && draft.uploads.is_empty()
+        && !attached
+        && app
+            .injection_uploads()
+            .all(|(f, _)| !f.mime.starts_with("text/"))
+    {
         pane = pane.child(
-            file_row(&file.name, file.byte_len, artifact, add)
-                .key(format!("inject-upload-{draft_id}")),
+            widgets::caption("可拖入文本文件，也可以从编辑器追加选区。")
+                .key("inject-hint")
+                .wrap(),
         );
+        return pane;
+    }
+    if attached || show_files {
+        pane = pane.child(file_list(root, selection, show_files));
     }
     pane
 }

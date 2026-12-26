@@ -1,21 +1,30 @@
 //! The pending queue and the desktop lease are authoritative global state.
 //! In particular an earlier GET must never undo a newer emergency stop.
-use crate::api::dto::{DesktopLeaseResponse, DesktopLeaseState, EmergencyStopRequest};
+use crate::api::dto::{DesktopLeaseResponse, DesktopLeaseState};
 use crate::api::{ApiError, Client};
 use crate::app::{AppState, Command, ConnPhase, ToastKind, UiHint, apply};
 use crate::features::{approvals, system};
 use crate::ui::Root;
+use crate::ui::settings_view::ServiceCheck;
+use std::time::{Duration, Instant};
 
-pub(super) fn poll(root: &mut Root) -> bool {
+pub(super) fn poll(root: &mut Root, tx: &mut rune::Tx) -> bool {
     let app = &root.app;
     if app.conn.phase != ConnPhase::Ready || app.conn.resync_pending.is_some()
         || app.client.is_none() || app.is_preview() {
         return false;
     }
-    let refresh_approvals = app.approvals_stale && !app.approval_list_in_flight;
-    let refresh_lease = app.lease_stale && !app.emergency_stop_pending && !app.reset_pending;
+    let mut pending = app.approval_read_delay(Instant::now());
+    let refresh_approvals = pending == Some(Duration::ZERO);
+    let refresh_lease = app.lease_stale && !app.reset_pending;
     if refresh_approvals {
         super::dispatch(root, Command::LoadApprovals);
+        // Failing to start the HTTP worker completes synchronously. Arrange
+        // its wake here too, since there will be no callback to request a poll.
+        pending = root.app.approval_read_delay(Instant::now());
+    }
+    if let Some(delay) = pending {
+        tx.wake_after(delay);
     }
     if refresh_lease {
         super::dispatch(root, Command::LoadLease);
@@ -25,11 +34,11 @@ pub(super) fn poll(root: &mut Root) -> bool {
 
 pub(super) fn retire_operations(root: &mut Root) {
     let app = &mut root.app;
-    if app.emergency_stop_pending || app.reset_pending {
+    if app.reset_pending {
         app.toast(ToastKind::Warning, "连接已断开，桌面控制请求的结果尚未确认");
     }
     app.lease_operation = app.lease_operation.wrapping_add(1);
-    app.emergency_stop_pending = false;
+
     app.reset_pending = false;
     root.ui.reset_ack = None;
 }
@@ -49,7 +58,7 @@ impl LeaseRead {
 
     fn current(&self, app: &AppState) -> bool {
         self.generation == app.lease_generation && self.request == app.lease_read_generation
-            && !app.emergency_stop_pending && !app.reset_pending && app.conn.resync_pending.is_none()
+            && !app.reset_pending && app.conn.resync_pending.is_none()
     }
 }
 
@@ -57,31 +66,30 @@ impl LeaseRead {
 struct LeaseWrite {
     generation: u64,
     operation: u64,
-    stop: bool,
 }
 
 impl LeaseWrite {
-    fn start(root: &mut Root, stop: bool) -> Option<Self> {
+    fn start(root: &mut Root) -> Option<Self> {
         let app = &mut root.app;
-        if !stop && (root.ui.reset_ack != Some(app.lease_generation)
+        if root.ui.reset_ack != Some(app.lease_generation)
             || !matches!(&app.lease, DesktopLeaseState::EmergencyStopped { stop_id, .. } if !stop_id.trim().is_empty())
             || app.conn.phase != ConnPhase::Ready || app.conn.resync_pending.is_some()
-            || app.emergency_stop_pending || app.reset_pending) {
+            || app.lease_stale || app.reset_pending {
             return None;
         }
         root.ui.reset_ack = None;
         app.lease_generation = app.lease_generation.wrapping_add(1);
         app.lease_operation = app.lease_operation.wrapping_add(1);
-        app.emergency_stop_pending = stop;
-        app.reset_pending = !stop;
-        Some(Self { generation: app.lease_generation, operation: app.lease_operation, stop })
+
+        app.reset_pending = true;
+        Some(Self { generation: app.lease_generation, operation: app.lease_operation })
     }
 
     fn finish(self, app: &mut AppState, result: Result<DesktopLeaseResponse, ApiError>) -> UiHint {
         if app.lease_operation != self.operation {
             return UiHint::None;
         }
-        app.emergency_stop_pending = false;
+
         app.reset_pending = false;
         if app.lease_generation != self.generation {
             // A newer SSE transition or snapshot won the race. Read back
@@ -95,8 +103,7 @@ impl LeaseWrite {
             return UiHint::Instant;
         }
         let result = result.and_then(|r| {
-            if matches!((self.stop, &r.lease),
-                (true, DesktopLeaseState::EmergencyStopped { .. }) | (false, DesktopLeaseState::Free)) {
+            if matches!(&r.lease, DesktopLeaseState::Free) {
                 Ok(r)
             } else {
                 Err(ApiError::Decode("桌面控制结果与请求不一致".into()))
@@ -105,12 +112,11 @@ impl LeaseWrite {
         if result.is_err() {
             app.lease_stale = true;
         }
-        if !self.stop && result.as_ref().is_err_and(|e| e.is_conflict() && e.code() == Some("emergency_stop_changed")) {
+        if result.as_ref().is_err_and(|e| e.is_conflict() && e.code() == Some("emergency_stop_changed")) {
             app.toast(ToastKind::Warning, "急停状态已变化，请重新检查后再复位");
             return UiHint::Instant;
         }
-        if self.stop { apply::emergency_stop(app, result) }
-        else { apply::reset_emergency_stop(app, result) }
+        apply::reset_emergency_stop(app, result)
     }
 }
 
@@ -118,19 +124,43 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
     use Command as C;
     match cmd {
         C::RefreshCapabilities => {
-            if root.app.conn.resync_pending.is_some() {
+            let check = ServiceCheck::current(root);
+            if root.app.conn.phase != ConnPhase::Ready || root.app.conn.resync_pending.is_some()
+                || root.ui.settings.service_check == Some(check) {
                 return;
             }
-            let daemon = root.app.conn.daemon_generation;
-            super::job(root, client, system::capabilities, move |app, res| {
-                if app.conn.daemon_generation != daemon {
-                    return UiHint::None;
-                }
-                apply::capabilities(app, res)
-            });
+            // One read-only refresh for both panels. A reconnect retires the
+            // indicator. Do not compete with a pending desktop lease refresh.
+            root.ui.settings.service_check = Some(check);
+            let read = LeaseRead {
+                generation: root.app.lease_generation,
+                request: root.app.lease_read_generation,
+            };
+            super::root_job(
+                root,
+                client,
+                |c| Ok((system::health(c)?, system::capabilities(c)?)),
+                move |root, res| {
+                    if ServiceCheck::current(root) != check {
+                        return UiHint::None;
+                    }
+                    root.ui.settings.service_check = None;
+                    root.ui.settings.service_failed = res.is_err().then_some(check);
+                    let Ok((health, capabilities)) = res else { return UiHint::None };
+                    let app = &mut root.app;
+                    app.health = Some(health);
+                    // A newer SSE transition, stop reset or authoritative GET
+                    // outranks the lease embedded in a capability snapshot.
+                    if !read.current(app) || app.lease_stale || capabilities.desktop_lease == app.lease {
+                        app.capabilities = Some(capabilities);
+                        return UiHint::None;
+                    }
+                    apply::capabilities(app, Ok(capabilities))
+                },
+            );
         }
         C::RefreshHealth | C::LoadLease => {
-            if root.app.emergency_stop_pending || root.app.reset_pending || root.app.conn.resync_pending.is_some() {
+            if root.app.reset_pending || root.app.conn.resync_pending.is_some() {
                 root.app.lease_stale = true;
                 return;
             }
@@ -147,16 +177,10 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                 });
             }
         }
-        C::EmergencyStop { reason, idem } => {
-            let Some(write) = LeaseWrite::start(root, true) else { return };
-            super::spawn_job(root, client,
-                move |c| system::emergency_stop(c, &EmergencyStopRequest { reason: Some(reason) }, &idem),
-                move |root, res| write.finish(&mut root.app, res));
-        }
         C::ResetEmergencyStop => {
             let DesktopLeaseState::EmergencyStopped { stop_id, .. } = &root.app.lease else { return };
             let expected_stop_id = stop_id.clone();
-            let Some(write) = LeaseWrite::start(root, false) else { return };
+            let Some(write) = LeaseWrite::start(root) else { return };
             super::spawn_job(root, client, move |client| system::reset_emergency_stop(client, &expected_stop_id),
                 move |root, res| write.finish(&mut root.app, res));
         }
@@ -191,39 +215,34 @@ mod tests {
     }
 
     #[test]
-    fn one_click_stop_supersedes_get_and_old_reset_ack_even_when_it_arrives_late() {
+    fn a_new_hotkey_stop_invalidates_the_old_read_ack_and_reset() {
         let mut root = Root::new();
         root.app.conn.phase = ConnPhase::Ready;
         let old = LeaseRead::new(&mut root.app);
-        let stop = LeaseWrite::start(&mut root, true).unwrap();
-        assert!(root.app.emergency_stop_pending && !old.current(&root.app));
-        stop.finish(&mut root.app, Ok(DesktopLeaseResponse { lease: stopped(1) }));
-        assert!(!root.app.emergency_stop_pending && !old.current(&root.app));
-        assert!(LeaseWrite::start(&mut root, false).is_none());
+        root.app.set_lease(stopped(1));
+        assert!(!old.current(&root.app));
+        assert!(LeaseWrite::start(&mut root).is_none());
         root.ui.reset_ack = Some(root.app.lease_generation);
         root.app.set_lease(stopped(2));
-        assert!(LeaseWrite::start(&mut root, false).is_none());
+        assert!(LeaseWrite::start(&mut root).is_none());
         root.ui.reset_ack = Some(root.app.lease_generation);
-        let reset = LeaseWrite::start(&mut root, false).unwrap();
-        let second = LeaseWrite::start(&mut root, true).unwrap();
+        let reset = LeaseWrite::start(&mut root).unwrap();
+        root.app.set_lease(stopped(3));
         reset.finish(&mut root.app, Ok(DesktopLeaseResponse { lease: DesktopLeaseState::Free }));
-        assert!(root.app.emergency_stop_pending && root.app.lease == stopped(2));
-        root.app.set_lease(stopped(4));
-        second.finish(&mut root.app, Ok(DesktopLeaseResponse { lease: stopped(3) }));
-        assert_eq!(root.app.lease, stopped(4));
-        assert!(root.app.lease_stale && !root.app.emergency_stop_pending);
+        assert_eq!(root.app.lease, stopped(3));
+        assert!(root.app.lease_stale && !root.app.reset_pending);
     }
 
     #[test]
-    fn missing_connection_or_worker_does_not_leave_stop_in_flight() {
+    fn failed_reset_keeps_the_stop_and_requires_a_fresh_lease() {
         let mut root = Root::new();
-        let stop = || Command::EmergencyStop { reason:"stop".into(), idem:"one".into() };
-        super::super::dispatch(&mut root, stop());
-        assert!(!root.app.emergency_stop_pending && !root.app.toasts.is_empty());
-        let write = LeaseWrite::start(&mut root, true).unwrap();
+        root.app.conn.phase = ConnPhase::Ready;
+        root.app.set_lease(stopped(1));
+        root.ui.reset_ack = Some(root.app.lease_generation);
+        let write = LeaseWrite::start(&mut root).unwrap();
         write.finish(&mut root.app, Err(ApiError::Invalid("无法启动后台请求".into())));
-        assert!(!root.app.emergency_stop_pending && root.app.lease_stale);
-        assert_eq!(root.app.lease, DesktopLeaseState::Free);
+        assert!(!root.app.reset_pending && root.app.lease_stale);
+        assert_eq!(root.app.lease, stopped(1));
     }
 
     fn queue(id: &str) -> ApprovalsListResponse {
@@ -245,7 +264,7 @@ mod tests {
         let generation = root.app.approvals_generation;
         // Unit tests have no installed Rune handle. spawn_job delivers the
         // local failure synchronously, before it can start any network I/O.
-        assert!(super::super::handle().is_none());
+        assert!(root.ui.handle.is_none());
         super::super::dispatch(&mut root, Command::ResolveApproval {
             approval_id: "pending".into(),
             req: ResolveApprovalRequest { decision: ReviewDecision::Denied, resolved_by: None },

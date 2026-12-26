@@ -13,6 +13,7 @@ type Owner = (Option<String>, Option<String>, String);
 
 #[derive(Clone, Debug)]
 pub struct SelectedFile {
+    pub draft_id: u64,
     pub selection_id: u64,
     pub artifact_id: String,
     pub name: String,
@@ -30,6 +31,10 @@ pub struct Attempt {
 
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
+    pub annotations: Vec<crate::api::dto::InlineAnnotation>,
+    // Dropping a file makes it available to this Work only. Sending its
+    // complete contents still requires an explicit selection in `files`.
+    pub uploads: Vec<AttachmentDraft>,
     pub files: Vec<SelectedFile>,
     pub pending: Option<PendingWrite>,
     pub error: Option<String>,
@@ -48,11 +53,11 @@ impl Draft {
 
     pub fn request(&self, text: &str) -> Option<WorkInjection> {
         let message = text.trim();
-        if message.is_empty() && self.files.is_empty() {
+        if message.is_empty() && self.files.is_empty() && !self.annotations.iter().any(|a| !a.note.trim().is_empty()) {
             return None;
         }
         Some(WorkInjection {
-            message: message.into(),
+            message: openo1_protocol::annotated_text(message, &self.annotations).into_owned(),
             artifact_ids: self.files.iter().map(|f| f.artifact_id.clone()).collect(),
             target_worker_id: None,
         })
@@ -64,6 +69,9 @@ pub struct Drafts {
     owner: Option<Owner>,
     pub active: Draft,
     parked: HashMap<Owner, (String, Draft)>,
+    // Kept only in this desktop process. The durable steering event has
+    // counts, never the message. Do not associate a different client's text.
+    accepted: HashMap<String, Vec<Accepted>>,
     // Navigation filters can differ for the same Work. Keep the last
     // unconfirmed POST with its actual target, independent of editor drafts.
     pub(crate) retries: HashMap<String, Arc<Attempt>>,
@@ -75,7 +83,63 @@ pub struct Drafts {
     discard_editor: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct Accepted {
+    pub at: u64,
+    pub operation: u64,
+    pub attempt: Arc<Attempt>,
+}
+
+impl std::fmt::Debug for Accepted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Accepted").field("at", &self.at).finish_non_exhaustive()
+    }
+}
+
 impl Drafts {
+    fn drafts_mut(&mut self) -> impl Iterator<Item = &mut Draft> {
+        std::iter::once(&mut self.active).chain(self.parked.values_mut().map(|(_, draft)| draft))
+    }
+
+    pub(crate) fn uploads_mut(&mut self) -> impl Iterator<Item = &mut AttachmentDraft> {
+        self.drafts_mut().flat_map(|draft| draft.uploads.iter_mut())
+    }
+
+    pub(crate) fn uploads(&self) -> impl Iterator<Item = &AttachmentDraft> {
+        std::iter::once(&self.active)
+            .chain(self.parked.values().map(|(_, draft)| draft))
+            .flat_map(|draft| draft.uploads.iter())
+    }
+
+    /// Revisions of an open editor replace the upload, but never silently
+    /// replace consent to send a particular version of its full text.
+    pub(crate) fn invalidate_file(&mut self, id: u64) -> bool {
+        let mut removed = false;
+        for draft in self.drafts_mut() {
+            let previous = draft.files.len();
+            draft.files.retain(|file| file.draft_id != id);
+            removed |= draft.files.len() != previous;
+        }
+        removed
+    }
+
+    pub(crate) fn forget_sent(&mut self) {
+        self.accepted.clear();
+    }
+
+    pub(crate) fn record(&mut self, work: &str, at: u64, operation: u64, attempt: &Arc<Attempt>) {
+        let entries = self.accepted.entry(work.to_owned()).or_default();
+        if entries.iter().rev().any(|entry| entry.attempt.key == attempt.key) {
+            return;
+        }
+        let index = entries.partition_point(|e| (e.at, e.operation) < (at, operation));
+        entries.insert(index, Accepted { at, operation, attempt: Arc::clone(attempt) });
+    }
+
+    pub(crate) fn sent(&self, work: &WorkRecord) -> &[Accepted] {
+        self.accepted.get(&work.id).map_or(&[], Vec::as_slice)
+    }
+
     pub(crate) fn retry(&self, work: &WorkRecord) -> Option<&Arc<Attempt>> {
         self.retries.get(&work.id).filter(|attempt| {
             attempt.project == work.project_id && attempt.parent == work.parent_chat_id
@@ -93,12 +157,17 @@ impl Drafts {
     }
 
     pub fn forget_chat(&mut self, chat: &str) {
+        self.accepted.retain(|_, entries| {
+            entries.retain(|e| e.attempt.parent.as_deref() != Some(chat));
+            !entries.is_empty()
+        });
         self.retries
             .retain(|_, attempt| attempt.parent.as_deref() != Some(chat));
         self.forget(|(_, owner, _)| owner.as_deref() == Some(chat));
     }
 
     pub fn forget_work(&mut self, work: &str) {
+        self.accepted.remove(work);
         self.retries.remove(work);
         self.forget(|(_, _, owner)| owner == work);
     }
@@ -137,7 +206,8 @@ impl Drafts {
         self.active.interrupt();
         let draft = std::mem::take(&mut self.active);
         if let Some(owner) = self.owner.take()
-            && (!text.is_empty() || !draft.files.is_empty())
+            && (!text.is_empty() || !draft.files.is_empty() || !draft.uploads.is_empty()
+                || !draft.annotations.is_empty())
         {
             self.parked.insert(owner, (text, draft));
         }
@@ -177,8 +247,8 @@ impl AppState {
 
     pub fn injection_bound(&self) -> bool {
         self.works.injections.bound(
-            self.nav.project_id.as_deref(),
-            self.chat.chat_id.as_deref(),
+            self.nav.work_project().as_deref(),
+            self.work_chat_filter(),
             self.works.selected.as_deref(),
         )
     }
@@ -200,6 +270,23 @@ impl AppState {
             && !self.injection_sending()
     }
 
+    /// A removed parent upload leaves its selected snapshot intact. If its
+    /// source still exists, only the exact uploaded version may be submitted.
+    pub(crate) fn injection_versions_current(&self) -> bool {
+        let files = &self.works.injections.active.files;
+        if files.is_empty() {
+            return true;
+        }
+        let selected: HashMap<_, _> = files.iter()
+            .map(|file| (file.draft_id, file.artifact_id.as_str()))
+            .collect();
+        self.attachments().all(|file| {
+            selected.get(&file.draft_id).is_none_or(|id| {
+                !file.uploading && file.error.is_none() && file.artifact_id.as_deref() == Some(*id)
+            })
+        })
+    }
+
     pub fn injection_review(&self, text: &str) -> Option<Review> {
         if !self.injection_ready() {
             return None;
@@ -207,7 +294,7 @@ impl AppState {
         let draft = &self.works.injections.active;
         let previous = self.works.injections.retry(self.selected_work()?)?;
         if previous.request.target_worker_id.is_some()
-            || previous.request.message != text.trim()
+            || openo1_protocol::annotated_text(text.trim(), &draft.annotations) != previous.request.message
             || !previous
                 .request
                 .artifact_ids
@@ -235,18 +322,23 @@ impl AppState {
         }
     }
 
-    /// Only a live, bound branch can offer Chat attachments. No Chat is
-    /// selected in the global Work view, even if a composer is still parked.
+    /// Use files from this Work draft. A bound parent Chat can also offer its
+    /// uploads, but never a parked Chat or the temporary inline buffer.
     pub fn injection_uploads(&self) -> impl Iterator<Item = (&AttachmentDraft, &str)> {
-        let available = self.injection_target(self.works.selection_generation())
+        let available = self.injection_target(self.works.selection_generation());
+        let chat_files = !self.nav.temporary && self.work_chat_filter().is_some()
             && self.draft_owner.as_ref().is_some_and(|(chat, branch)| {
                 !branch.is_empty()
                     && self.chat.chat_id.as_ref() == Some(chat)
                     && self.chat.branch_id.as_ref() == Some(branch)
             });
-        self.composer.attachments.iter().filter_map(move |file| {
+        let work_files = self.work_attachments.get(&self.work_draft_owner());
+        self.works.injections.active.uploads.iter()
+            .chain(work_files.into_iter().flatten())
+            .chain(self.composer.attachments.iter().filter(move |_| chat_files))
+            .filter_map(move |file| {
             let id = file.artifact_id.as_deref()?;
-            (available && !file.uploading && file.error.is_none() && !id.trim().is_empty())
+            (available && file.inline_text.is_none() && !file.uploading && file.error.is_none() && !id.trim().is_empty())
                 .then_some((file, id))
         })
     }
@@ -264,6 +356,7 @@ impl AppState {
         };
         let selection_id = self.next_operation();
         self.works.injections.active.files.push(SelectedFile {
+            draft_id,
             selection_id,
             artifact_id: artifact_id.to_owned(),
             name,
@@ -279,5 +372,18 @@ impl AppState {
                 .files
                 .retain(|f| f.selection_id != selection_id);
         }
+    }
+
+    pub fn remove_injection_upload(&mut self, selection: u64, id: u64) {
+        if !self.injection_target(selection) {
+            return;
+        }
+        let draft = &mut self.works.injections.active;
+        let Some(index) = draft.uploads.iter().position(|file| file.draft_id == id) else {
+            return;
+        };
+        draft.uploads.remove(index);
+        draft.files.retain(|file| file.draft_id != id);
+        self.upload_queue.retain(|(queued, _)| *queued != id);
     }
 }

@@ -13,6 +13,8 @@ name = "OpenO1"
 path = "src/main.rs"
 
 [dependencies]
+# Share the wire enum and model-specific reasoning rules without linking the runtime.
+openo1-protocol = { path = "../../crates/protocol" }
 # Rune UI framework, pinned to the compatibility baseline revision.
 # `segmenter-dictionaries` ships the ICU word dictionaries so Chinese/Japanese
 # text breaks correctly (the product is Chinese-first).
@@ -27,6 +29,14 @@ procwatch = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc923
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Verify temporary attachment boundaries without retaining file contents.
+blake3 = "1"
+ignore = "0.4"
+regex = "1"
+# Use the same parser as Rune Markdown to recover the selected fence language.
+pulldown-cmark = { version = "0.13", default-features = false }
+portable-pty = "0.9.0"
+vt100 = "0.18.1"
 
 # REST stays on the blocking loopback client. SSE uses the HTTP/1.1 protocol
 # library and an interruptible socket wait on the existing Rune worker.
@@ -40,10 +50,22 @@ log = { version = "0.4", features = ["max_level_info"] }
 # PNG encoding for local screen capture (pure Rust).
 png = "0.18"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
+tempfile = "3"
+webview2-com = "0.39.1"
+windows = { version = "0.62", features = [
+    "Win32_Foundation", "Win32_System_Com", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
     "Win32_System_Time",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -51,6 +73,9 @@ windows-sys = { version = "0.61", features = [
 [features]
 default = []
 perf = ["dep:rune-perf-monitor", "dep:procwatch"]
+# Only the guarded Rune developer loop opts into live code patches.
+dev-reload = []
+hot = ["dev-reload", "rune/hot"]
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
@@ -67,3 +92,15 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 # Strip debuginfo from third-party crates (rune/wgpu/naga/parley/winit/etc.).
 debug = 0
+
+# Separate artifacts from regular desktop builds. Keep the entry crate incremental.
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true
+
+[profile.rune-hot.package.png]
+opt-level = 3
+
+[profile.rune-hot.package.fdeflate]
+opt-level = 3

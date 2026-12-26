@@ -1,551 +1,179 @@
-//! Centre stage: chat header, find bar, inbox, virtualized message list, composer.
-//!
-//! Non-chat screens (memory centre, model pool, settings) replace the whole
-//! stage; the compression strip stays with the chat only.
+//! A single window navigation row owns the Chat and Work destinations.
+//! Keep the same editor mounted when the first message acquires a branch.
+mod entrance;
 
-use std::borrow::Cow;
-use std::hash::{Hash, Hasher};
+use rune::{El, TextStyle, col, el, row, text};
+use crate::app::{Command, Screen};
+use crate::ui::{Root, adapter, composer, compress, icons, memory_view, models_view,
+    motion, settings_view, shell, tokens, transcript, workdesk};
 
-use crate::api::dto::ChatNode;
-use crate::app::window::WindowRequest;
-
-use rune::{El, ScrollSpec, col, el, row, text, text_input};
-
-use crate::app::{Command, RightTab, Screen};
-use crate::ui::Root;
-use crate::ui::{
-    adapter, composer, memory_view, message, models_view, motion, settings_view, tokens, widgets,
-};
-
-pub fn view(root: &Root, narrow: bool) -> El {
-    match root.app.nav.screen {
-        Screen::Chat => chat_stage(root, narrow),
+pub fn view(root: &Root, width: f32, compact: bool, height: f32) -> El {
+    let t = tokens::tokens();
+    let body = match root.app.nav.screen {
+        Screen::Chat => chat(root, width, height, compact),
+        Screen::Work => workdesk::view(root, width, height),
         Screen::Memory => memory_view::view(root),
         Screen::Models => models_view::view(root),
         Screen::Settings => settings_view::view(root),
+    };
+    let mut stage = col().key("stage").w(width).min_w(0.0).h_full().min_h(0.0)
+        .fill(t.bg).clip_corners([0.0; 4])
+        .child(col().key("stage-content").w_full().min_h(0.0).grow(1.0).child(motion::page(body)));
+    if let Some(display) = crate::ui::editor::panels::pending(root) {
+        stage = stage.child(display);
     }
-    .min_w(tokens::STAGE_MIN_W)
-}
-
-fn chat_stage(root: &Root, narrow: bool) -> El {
-    let t = tokens::tokens();
-    let mut stage = col()
-        .key("stage")
-        .grow(1.0)
-        .min_h(0.0)
-        .h_full()
-        .fill(t.bg)
-        .child(header(root, narrow));
-
-    if root.ui.find_open && root.app.has_chat_surface() {
-        stage = stage.child(find_bar(root));
+    if let Some(questions) = crate::ui::questions::view(root, width, height) {
+        stage = stage.child(questions);
     }
-
-    if !root.app.has_chat_surface() {
-        stage = stage.child(col().key("stage-empty").grow(1.0).center().child(
-            widgets::empty_state("选择或新建一个会话", "左侧选择项目与会话，或直接开始新对话"),
-        ));
-    } else {
-        stage = stage.child(message_list(root));
-        if !root.app.chat.inbox.is_empty() {
-            stage = stage.child(inbox_tray(root, narrow));
-        }
-        if root.app.is_preview() || root.app.draft_owner.is_some() {
-            stage = stage.child(composer::view(root));
-        }
+    if let Some(popup) = workdesk::permissions::popup(root) {
+        stage = stage.child(popup);
     }
     stage
 }
 
-fn header(root: &Root, narrow: bool) -> El {
+fn chat(root: &Root, width: f32, height: f32, compact: bool) -> El {
+    let existing = root.app.has_chat_surface();
+    let rail = existing && !root.app.prefs.compress_collapsed;
+    let strip = if !rail { 0.0 } else if compact { tokens::COMPRESS_ICON_W } else { tokens::COMPRESS_W };
+    let available = width - strip;
+    let measure = if existing {
+        tokens::column_width(available)
+    } else {
+        (available - if available >= 600.0 { 72.0 } else { 40.0 }).clamp(1.0, tokens::WRITING_W)
+    };
+    let mut column = col().key("chat-column").w(available).min_w(0.0).h_full().min_h(0.0).pb(tokens::S4);
+    if existing {
+        column = column.child(transcript::view(root, available));
+    } else {
+        column = column.child(el().key("chat-intro-space").grow(1.0).min_h(0.0));
+        if !root.app.nav.temporary && entrance::show_intro(root, height) {
+            column = column.child(entrance::intro(measure).self_center());
+        }
+    }
+    if root.app.nav.temporary {
+        column = column.child(temporary_controls(root, measure).self_center());
+    }
+    column = column.child(composer::view(root, measure).self_center());
+    if !existing {
+        column = column.child(entrance::after_editor(root, measure).self_center())
+            .child(el().key("chat-intro-below").grow(1.4).min_h(0.0));
+    }
+    let mut body = row().key("chat-stage").w_full().grow(1.0).min_h(0.0).child(column);
+    if rail { body = body.child(compress::view(root, compact)); }
+    body
+}
+
+pub(super) fn context(root: &Root) -> El {
     let t = tokens::tokens();
-    let mut bar = row()
-        .key("stage-header")
-        .w_full()
-        .h(40.0)
-        .px(tokens::S3)
-        .gap(tokens::S2)
-        .items_center()
-        .child(
-            text(root.app.chat_title())
-                .key("stage-title")
-                .font(tokens::section())
-                .color(t.text)
-                .truncate()
-                .grow(1.0),
-        );
+    let screen = root.app.nav.screen;
+    let in_chat = screen == Screen::Chat && root.app.has_chat_surface();
+    let mut area = row().key("nav-context").min_w(0.0).grow(1.0).items_center().gap(4.0);
+    let label = match screen {
+        Screen::Chat if root.app.nav.temporary => Some("临时聊天".into()),
+        Screen::Chat if in_chat => Some(root.app.chat_title()),
+        Screen::Chat => root.app.nav.project_id.as_ref().and_then(|id|
+            root.app.visible_projects().iter().find(|p| &p.id == id).map(|p| p.name.clone())),
+        Screen::Work if workdesk::in_conversation(root) => root.app.selected_work()
+            .map(|w| w.title.trim()).filter(|s| !s.is_empty()).map(str::to_owned)
+            .or_else(|| Some("任务对话".into())),
+        Screen::Work => root.app.nav.work_project().as_ref().and_then(|id|
+            root.app.visible_projects().iter().find(|p| &p.id == id).map(|p| p.name.clone())) ,
+        Screen::Memory => Some("记忆".into()),
+        Screen::Models => Some("模型".into()),
+        Screen::Settings => Some("设置".into()),
+    };
+    if let Some(label) = label {
+        area = area.child(text(label.clone()).key("stage-title").font(tokens::body())
+            .color(t.text_secondary).min_w(0.0).shrink()
+            .truncate().help_when_truncated(label));
+    }
+    if in_chat {
+        area = area.child(branch_button(root));
+    }
+    area
+}
 
-    if let Some(branch) = root.app.chat.branch_id.clone() {
-        bar = bar.child(
-            el().key("stage-branch")
-                .role("button")
-                .label("查看会话分支树")
-                .focusable(true)
-                .h(22.0)
-                .px(tokens::S2)
-                .center()
-                .radius(tokens::RADIUS_PILL)
-                .fill(t.sidebar_bg)
-                .press(t.press_overlay)
-                .press_scale(motion::PRESS_SCALE)
-                .child(
-                    text(branch)
-                        .font(tokens::caption())
-                        .color(t.text_tertiary)
-                        .max_w(140.0)
-                        .truncate(),
-                )
-                .on_press(|root: &mut Root| {
-                    root.ui.tree_modal_open = !root.ui.tree_modal_open;
-                    if root.ui.tree_modal_open
-                        && let Some(chat_id) = root.app.chat.chat_id.clone()
-                    {
-                        adapter::dispatch(
-                            root,
-                            Command::LoadTree {
-                                chat_id,
-                                include_reverted: true,
-                            },
-                        );
+pub(super) fn branch_button(root: &Root) -> El {
+    icons::button("branch", "会话分支", open_tree)
+        .key("stage-branch").expanded(root.ui.tree_modal_open)
+}
+
+fn temporary_controls(root: &Root, width: f32) -> El {
+    use crate::ui::widgets;
+    let t = tokens::tokens();
+    let reference = root.app.nav.temporary_reference_memory;
+    let locked = adapter::temporary_memory_locked(root);
+    row().key("temporary-options").w(width).items_center().flex_wrap().gap(8.0).pb(10.0)
+        .child(icons::icon("clock", 16.0, t.text_secondary))
+        .child(text("临时聊天").font(tokens::body()).color(t.text))
+        .child(widgets::caption(adapter::temporary_blocker(root)
+            .unwrap_or("不保存到历史，不参与记忆整理")).min_w(0.0).grow(1.0).wrap())
+        .child(widgets::chip(if reference { "参考记忆" } else { "不参考记忆" }, reference, |root| {
+            if root.app.nav.temporary && !adapter::temporary_memory_locked(root) {
+                root.app.nav.temporary_reference_memory = !root.app.nav.temporary_reference_memory;
+            }
+        }).key("temporary-reference-memory").role("switch").checked(reference).disabled(locked)
+            .help(if locked { "本次临时聊天的记忆选择已锁定" } else { "发送第一条消息前可切换" }))
+        .child(icons::button("x", "结束临时聊天", shell::new_chat).key("end-temporary-chat"))
+}
+
+pub(super) fn mode_switch(root: &Root, tab: f32, compact: bool) -> El {
+    let t = tokens::tokens();
+    let screen = root.app.nav.screen;
+    let progress = root.ui.shell.mode_drag.unwrap_or(if screen == Screen::Work { 1.0 } else { 0.0 });
+    let mut nav = row().key("stage-mode-switcher").role("tablist").label("工作模式")
+        .items_center().size(tab * 2.0, 36.0).radius(18.0)
+        .fill(t.bg.mix(t.text, 0.055));
+    if matches!(screen, Screen::Chat | Screen::Work) || root.ui.shell.mode_drag.is_some() {
+        let mut pill = el().key("stage-mode-indicator").size(tab - 6.0, 30.0)
+            .pin(Some(3.0 + progress * tab), Some(3.0), None, None)
+            .radius(15.0).fill(t.card).border(1.0,t.separator).motion(motion::indicator());
+        if !tokens::display_preferences().reduced_transparency() {
+            pill = pill.shadow(1.0, 4.0, t.text.alpha(0.09));
+        }
+        nav = nav.child(pill);
+    }
+    for (key, page, glyph, label, help) in [
+        ("stage-mode-chat", Screen::Chat, "chat", "Chat", "对话   Ctrl + 1"),
+        ("stage-mode-work", Screen::Work, "layers", "Work", "后台任务   Ctrl + 2")
+    ] {
+        let selected = screen == page;
+        let color = if selected { t.accent_text } else { t.text_secondary };
+        let mut item = row().key(key).role("tab").label(label).help(help).checked(selected)
+            .focusable(true).size(tab, 36.0).center().gap(6.0).radius(18.0)
+            .hover(t.text.alpha(0.025)).press(t.press_overlay).press_scale(motion::PRESS_SCALE);
+        if !compact { item = item.child(icons::icon(glyph, 16.0, color)); }
+        nav = nav.child(item
+            .child(text(label).font(TextStyle::new(14.0, if selected { 590.0 } else { 460.0 }).lh(21.0))
+                .color(color))
+            .on_drag(move |root: &mut Root, drag, tx| {
+                use rune::Phase;
+                let start = if page == Screen::Work { 1.0 } else { 0.0 };
+                let position = (start + drag.dx / tab).clamp(0.0, 1.0);
+                match drag.phase {
+                    Phase::Down => {}
+                    Phase::Move if drag.dx.abs() >= 4.0 || root.ui.shell.mode_drag.is_some() => {
+                        root.ui.shell.mode_drag = Some(position);
+                        tx.instant();
                     }
-                }),
-        );
-    }
-    if root.app.chat.loading {
-        bar = bar.child(motion::status_text(
-            text("加载中…")
-                .key("stage-loading")
-                .font(tokens::caption())
-                .color(t.text_tertiary),
-        ));
-    }
-
-    // Chat / Work quick mode switch.
-    let work_open = root.app.nav.right_tab == RightTab::Work
-        && ((!narrow && !root.app.prefs.right_collapsed) || (narrow && root.ui.right_drawer_open));
-    bar = bar
-        .child(
-            widgets::chip("Chat", !work_open, move |root: &mut Root| {
-                root.app.nav.screen = Screen::Chat;
-                if narrow {
-                    root.ui.right_drawer_open = false;
-                } else {
-                    root.app.prefs.right_collapsed = true;
+                    Phase::Up => {
+                        let dragged = root.ui.shell.mode_drag.take().is_some();
+                        if !drag.cancelled() && dragged {
+                            shell::go(root, if position >= 0.5 { Screen::Work } else { Screen::Chat }, tx);
+                        }
+                        tx.animated();
+                    }
+                    _ => {}
                 }
             })
-            .key("stage-mode-chat")
-            .h(24.0)
-            .px(tokens::S2),
-        )
-        .child(
-            widgets::chip("Work", work_open, move |root: &mut Root| {
-                root.app.nav.right_tab = RightTab::Work;
-                if narrow {
-                    root.ui.right_drawer_open = true;
-                } else {
-                    root.app.prefs.right_collapsed = false;
-                }
-            })
-            .key("stage-mode-work")
-            .h(24.0)
-            .px(tokens::S2),
-        );
-
-    bar.child(
-        el().key("stage-navigation")
-            .role("button")
-            .label("压缩导航")
-            .focusable(true)
-            .h(24.0)
-            .px(tokens::S2)
-            .center()
-            .radius(tokens::RADIUS_SM)
-            .press(t.press_overlay)
-            .press_scale(motion::PRESS_SCALE)
-            .child(text("导航").font(tokens::caption()).color(t.text_secondary))
-            .on_press(|root: &mut Root| {
-                root.app.prefs.compress_collapsed = !root.app.prefs.compress_collapsed;
-            }),
-    )
-    .child(
-        el().key("stage-panel")
-            .role("button")
-            .label("右侧面板")
-            .focusable(true)
-            .h(24.0)
-            .px(tokens::S2)
-            .center()
-            .radius(tokens::RADIUS_SM)
-            .press(t.press_overlay)
-            .press_scale(motion::PRESS_SCALE)
-            .child(text("面板").font(tokens::caption()).color(t.text_secondary))
-            .on_press(move |root: &mut Root| crate::ui::shell::toggle_right(root, narrow)),
-    )
-}
-
-fn find_bar(root: &Root) -> El {
-    let t = tokens::tokens();
-    let needle = root.ui.find.text.trim().to_lowercase();
-    let matches: Vec<String> = if needle.is_empty() {
-        Vec::new()
-    } else {
-        root.app
-            .visible_nodes()
-            .iter()
-            .filter(|n| n.content_text.to_lowercase().contains(&needle))
-            .map(|n| n.id.clone())
-            .collect()
-    };
-    let count = matches.len();
-    let idx = if count == 0 {
-        0
-    } else {
-        root.ui.find_match_index % count
-    };
-    let status = if needle.is_empty() {
-        "输入关键词搜索已加载消息".to_string()
-    } else if count == 0 {
-        "0 条匹配".to_string()
-    } else {
-        format!("{} / {} 条匹配", idx + 1, count)
-    };
-    let prev_matches = matches.clone();
-    let next_matches = matches;
-    row()
-        .key("stage-find")
-        .w_full()
-        .px(tokens::S3)
-        .py(tokens::S1)
-        .gap(tokens::S2)
-        .items_center()
-        .fill(t.sidebar_bg)
-        .child(
-            text_input(&root.ui.find, tokens::caption())
-                .key("stage-find-input")
-                .label("查找消息")
-                .placeholder("在当前已加载消息中查找…", t.text_tertiary)
-                .color(t.text)
-                .h(24.0)
-                .px(tokens::S2)
-                .radius(tokens::RADIUS_SM)
-                .fill(t.card)
-                .grow(1.0)
-                .on_edit(|root: &mut Root| &mut root.ui.find)
-                .on_submit(move |root: &mut Root, _| {
-                    jump_find(root, 1);
-                }),
-        )
-        .child(
-            text(status)
-                .font(tokens::tabular(tokens::caption()))
-                .color(t.text_tertiary),
-        )
-        .child(widgets::button("上一个", widgets::Tone::Ghost, move |root| {
-            if !prev_matches.is_empty() {
-                let len = prev_matches.len();
-                root.ui.find_match_index = (root.ui.find_match_index + len - 1) % len;
-                root.app.chat.scroll_to_node = Some(prev_matches[root.ui.find_match_index].clone());
-            }
-        }))
-        .child(widgets::button("下一个", widgets::Tone::Ghost, move |root| {
-            if !next_matches.is_empty() {
-                let len = next_matches.len();
-                root.ui.find_match_index = (root.ui.find_match_index + 1) % len;
-                root.app.chat.scroll_to_node = Some(next_matches[root.ui.find_match_index].clone());
-            }
-        }))
-        .child(widgets::button("关闭", widgets::Tone::Ghost, |root| {
-            root.ui.find_open = false;
-            root.ui.find_match_index = 0;
-        }))
-}
-
-fn jump_find(root: &mut Root, delta: isize) {
-    let needle = root.ui.find.text.trim().to_lowercase();
-    if needle.is_empty() {
-        return;
+            .on_press(move |root: &mut Root, tx: &mut rune::Tx| shell::go(root, page, tx)));
     }
-    let matches: Vec<String> = root
-        .app
-        .visible_nodes()
-        .iter()
-        .filter(|n| n.content_text.to_lowercase().contains(&needle))
-        .map(|n| n.id.clone())
-        .collect();
-    if matches.is_empty() {
-        return;
-    }
-    let len = matches.len() as isize;
-    let next = (root.ui.find_match_index as isize + delta).rem_euclid(len) as usize;
-    root.ui.find_match_index = next;
-    root.app.chat.scroll_to_node = Some(matches[next].clone());
+    nav
 }
 
-fn inbox_tray(root: &Root, narrow: bool) -> El {
-    let t = tokens::tokens();
-    let mut box_el = col()
-        .key("chat-inbox")
-        .w_full()
-        .px(tokens::S3)
-        .py(tokens::S1)
-        .gap(tokens::S1)
-        .fill(t.sidebar_bg)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(tokens::S2)
-                .child(widgets::caption(&format!(
-                    "子 Work 汇报 · {} 条",
-                    root.app.chat.inbox.len()
-                )))
-                .child(el().grow(1.0))
-                .child(widgets::button("清空", widgets::Tone::Ghost, |root| {
-                    root.app.chat.inbox.clear();
-                })),
-        );
-    for note in root.app.chat.inbox.iter().rev().take(3) {
-        let work_id = note.work_id.clone();
-        let when = crate::platform::time::format_local(note.at_ms);
-        box_el = box_el.child(
-            row()
-                .key(format!("inbox-{}-{}", note.work_id, note.at_ms))
-                .w_full()
-                .gap(tokens::S2)
-                .items_center()
-                .child(
-                    text(format!("{} · {} · {}", when, note.status, note.summary))
-                        .font(tokens::caption())
-                        .color(t.text_secondary)
-                        .truncate()
-                        .grow(1.0),
-                )
-                .child(widgets::button("查看", widgets::Tone::Secondary, move |root| {
-                    if !root
-                        .app
-                        .visible_works()
-                        .iter()
-                        .any(|w| w.id == work_id && root.app.work_in_scope(w))
-                    {
-                        root.app.nav.work_scope_project_only = true;
-                    }
-                    root.app.nav.right_tab = RightTab::Work;
-                    if narrow {
-                        root.ui.right_drawer_open = true;
-                    } else {
-                        root.app.prefs.right_collapsed = false;
-                    }
-                    root.app.works.select(work_id.clone());
-                    root.bind_injection();
-                    adapter::dispatch(root, Command::LoadWork { work_id: work_id.clone() });
-                    adapter::dispatch(root, Command::LoadDiff { work_id: work_id.clone() });
-                })),
-        );
-    }
-    if root.app.chat.inbox.len() > 3 {
-        box_el = box_el.child(widgets::caption(&format!(
-            "另有 {} 条较早汇报",
-            root.app.chat.inbox.len() - 3
-        )));
-    }
-    box_el
-}
-
-#[derive(Clone, Copy)]
-enum Row {
-    MoreBefore,
-    Node(usize),
-    MoreAfter,
-    Live,
-}
-
-#[derive(Clone, Copy)]
-struct Rows {
-    before: usize,
-    nodes: usize,
-    after: bool,
-}
-
-impl Rows {
-    fn at(self, index: usize) -> Row {
-        if index < self.before {
-            Row::MoreBefore
-        } else if index < self.before + self.nodes {
-            Row::Node(index - self.before)
-        } else if self.after {
-            Row::MoreAfter
-        } else {
-            Row::Live
-        }
-    }
-}
-
-// The window can be replaced or reordered without changing its length.
-// Hash only its ordered IDs, so a text delta does not allocate a formatted
-// key for every row. Pager and live rows are part of the version below.
-struct NodeKeys<'a>(&'a [ChatNode]);
-
-impl Hash for NodeKeys<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        for node in self.0 {
-            node.id.hash(state);
-        }
-    }
-}
-
-fn message_list(root: &Root) -> El {
-    let t = tokens::tokens();
-    let prefs = tokens::display_preferences();
-    let rows = Rows {
-        before: usize::from(!root.app.is_preview() && root.app.chat.has_more_before),
-        nodes: root.app.visible_nodes().len(),
-        after: !root.app.is_preview() && root.app.chat.has_more_after,
-    };
-    let live = !rows.after && root.app.visible_live().is_some();
-    let count = rows.before + rows.nodes + usize::from(rows.after || live);
-
-    let list = col()
-        .key("messages")
-        .role("log")
-        .label("对话消息")
-        .w_full()
-        // Rune requires a growth stack on the element that carries virtual rows.
-        .growth(rune::GrowthSpec::default())
-        .whole_rows()
-        .virtual_rows(
-            count,
-            96.0,
-            move |root: &Root, index: usize| -> Cow<'_, str> {
-                // Keys come from stable node ids, never from indices.
-                match rows.at(index) {
-                    Row::Node(i) => Cow::Owned(
-                        root.app
-                            .visible_nodes()
-                            .get(i)
-                            .map(|n| format!("node-{}", n.id))
-                            .unwrap_or_else(|| format!("stale-{index}")),
-                    ),
-                    Row::MoreBefore => Cow::Borrowed("more-before"),
-                    Row::MoreAfter => Cow::Borrowed("more-after"),
-                    Row::Live => Cow::Borrowed("live"),
-                }
-            },
-            move |root: &Root, index: usize| -> El {
-                tokens::with_display_preferences(prefs, || build_row(root, rows.at(index)))
-            },
-        )
-        .virtual_rows_version((
-            rows.before,
-            rows.after,
-            live,
-            NodeKeys(root.app.visible_nodes()),
-        ))
-        .virtual_overscan(2.0, 1.75)
-        .on_visible_rows(|root: &mut Root, range| {
-            #[cfg(all(debug_assertions, feature = "perf"))]
-            crate::perf::record_visible_rows(root, range.clone());
-            adapter::visible_rows(root, range);
-            false
-        });
-
-    let container = col()
-        .key("messages-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: !rows.after,
-        })
-        .child(list);
-
-    if let Some(error) = &root.app.chat.error {
-        let has_nodes = !root.app.visible_nodes().is_empty();
-        // Keep recovery reachable without discarding the user's current reading position.
-        return col()
-            .grow(1.0)
-            .min_h(0.0)
-            .w_full()
-            .child(
-                row()
-                    .items_center()
-                    .gap(tokens::S2)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .max_h(56.0)
-                            .scroll(ScrollSpec {
-                                stick_bottom: false,
-                            })
-                            .child(widgets::banner(error, widgets::Tone::Danger)),
-                    )
-                    .child(widgets::button(
-                        if has_nodes {
-                            "重试当前位置"
-                        } else {
-                            "重新加载最新消息"
-                        },
-                        widgets::Tone::Primary,
-                        |root: &mut Root| {
-                            let req = if root.app.visible_nodes().is_empty() {
-                                root.app.chat.invalidate_window();
-                                WindowRequest::Latest
-                            } else {
-                                root.app
-                                    .chat
-                                    .refresh_request(root.ui.visible_message_rows.clone())
-                            };
-                            adapter::dispatch(root, Command::LoadNodeWindow(req));
-                        },
-                    )),
-            )
-            .child(container.fill(t.bg));
-    }
-    container.fill(t.bg)
-}
-
-fn build_row(root: &Root, entry: Row) -> El {
-    match entry {
-        Row::MoreBefore | Row::MoreAfter => {
-            let older = matches!(entry, Row::MoreBefore);
-            let label = if older {
-                "加载更早的消息"
-            } else {
-                "加载更新的消息"
-            };
-            let t = tokens::tokens();
-            row().w_full().center().padding(tokens::S2).child(
-                el().role("button")
-                    .label(label)
-                    .focusable(true)
-                    .h(26.0)
-                    .px(tokens::S3)
-                    .center()
-                    .radius(tokens::RADIUS_PILL)
-                    .fill(t.sidebar_bg)
-                    .press(t.press_overlay)
-                    .press_scale(motion::PRESS_SCALE)
-                    .child(text(label).font(tokens::caption()).color(t.text_secondary))
-                    .on_press(move |root: &mut Root| {
-                        let request = if older {
-                            WindowRequest::Older
-                        } else {
-                            WindowRequest::Newer
-                        };
-                        adapter::dispatch(root, Command::LoadNodeWindow(request));
-                    }),
-            )
-        }
-        Row::Node(index) => {
-            // The virtual list owns the stable node key, including on memo hits.
-            match root.app.visible_nodes().get(index) {
-                Some(node) => message::node_row(root, node).arrives_whole(),
-                None => el().key(format!("stale-{index}")).w_full().h(0.0),
-            }
-        }
-        Row::Live => match root.app.visible_live() {
-            Some(live) => message::live_row(root, live).streaming(true),
-            None => el().key("live-empty").w_full().h(0.0),
-        },
+fn open_tree(root: &mut Root) {
+    root.ui.tree_modal_open = true;
+    if workdesk::online(root) && let Some(chat_id) = root.app.chat.chat_id.clone() {
+        adapter::dispatch(root, Command::LoadTree { chat_id, include_reverted: true });
     }
 }

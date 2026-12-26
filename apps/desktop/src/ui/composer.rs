@@ -1,410 +1,396 @@
-//! Composer: pending quote annotations, attachments, the input field and the
-//! footer controls (model, effort, tier, send/stop).
+//! Shared composer for a project entrance and a selected Chat branch.
+//! The selection, attachment workers and pending writes live in the adapter.
+mod details;
+mod menus;
+mod usage;
 
-use rune::{El, SurfaceFit, auto_grow, col, el, row, text, text_input};
+pub(super) use usage::work_usage;
 
-use crate::api::dto::{OrchestrationProfileKind, ReasoningEffort};
-use crate::app::{Command, Screen};
-use crate::ui::Root;
-use crate::ui::{adapter, motion, tokens, widgets};
+use crate::app::panels::PanelWrite;
+use crate::app::state::ChatWrite;
+use crate::app::{Command, ConnPhase, ToastKind};
+use crate::ui::{Root, adapter, icons, models_view, motion, tokens};
+use crate::ui::slash::Field;
+use menus::Menu;
+use rune::{El, TextStyle, Tx, auto_grow, col, el, row, text, text_input};
 
-pub fn view(root: &Root) -> El {
-    let t = tokens::tokens();
-    let mut wrap = col()
-        .key("composer")
-        .w_full()
-        .padding(tokens::S3)
-        .gap(tokens::S2)
-        .fill(t.bg);
+pub(super) const INPUT: &str = "composer-input";
 
-    if let Some(chat_id) = root.app.chat.chat_id.as_ref()
-        && let Some(groups) = root.app.revert_groups.get(chat_id)
-        && let Some(last) = groups.last()
+pub(super) fn input_label(root: &Root, field: &str, action: &str) -> String {
+    let key = root.app.prefs.display.send_key;
+    let newline = if key.enter_newline() { "Enter" } else { "Shift + Enter" };
+    format!("{field}，按 {newline} 换行，{} {action}", key.shortcut())
+}
+
+pub(super) fn send_help(root: &Root, action: &str) -> String {
+    format!("{action}   {}", root.app.prefs.display.send_key.shortcut())
+}
+
+pub(super) fn effort_name(value: crate::api::dto::ReasoningEffort) -> &'static str {
+    use crate::api::dto::ReasoningEffort::*;
+    match value {
+        Off => "关闭",
+        Minimal => "最低",
+        Low => "低",
+        Medium => "中",
+        High => "高",
+        XHigh => "超高",
+        Max => "最高",
+    }
+}
+
+#[derive(Default)]
+pub struct ComposeUi {
+    menu: Option<Menu>,
+}
+
+impl ComposeUi {
+    pub fn dismiss(&mut self) -> bool {
+        self.menu.take().is_some()
+    }
+}
+
+fn online(root: &Root) -> bool {
+    root.app.conn.phase == ConnPhase::Ready
+        && root.app.conn.resync_pending.is_none()
+        && !root.app.conn.epoch_changed()
+        && root.app.client().is_some()
+        && !root.app.is_preview()
+}
+
+fn posting(root: &Root) -> bool {
+    adapter::first_turn_pending(root) || root.app.composer.sending.is_some()
+}
+
+fn has_message(root: &Root) -> bool {
+    !root.ui.composer.text.trim().is_empty()
+        || !root.app.composer.attachments.is_empty()
+        || !root.app.composer.annotations.is_empty()
+}
+
+fn send_blocker(root: &Root) -> Option<&'static str> {
+    if let Some(hint) = Field::Chat.issue(root) {
+        return Some(hint);
+    }
+    let app = &root.app;
+    let draft = &app.composer;
+    if !online(root) {
+        return Some(match app.conn.phase {
+            ConnPhase::Connecting | ConnPhase::Idle => "连接后即可发送",
+            ConnPhase::Unauthorized => "验证通过后即可发送",
+            ConnPhase::Ready if app.conn.resync_pending.is_some() => "同步完成后即可发送",
+            _ => "重新连接后即可发送",
+        });
+    }
+    if let Some(reason) = adapter::temporary_blocker(root) {
+        return Some(reason);
+    }
+    if crate::ui::shell::restoring_chat(root) {
+        return Some("正在恢复会话，请稍候");
+    }
+    if posting(root) {
+        return Some("正在发送，可以继续输入");
+    }
+    if app.visible_live().is_some_and(|live| live.active) {
+        return Some("回复结束后即可发送");
+    }
+    if app.panel_write_pending(&PanelWrite::Binding) {
+        return Some("正在更新模型");
+    }
+    if app.chat.chat_id.is_some() && app.draft_owner.is_none() {
+        return Some("请选择可用的会话分支");
+    }
+    if app
+        .chat
+        .chat_id
+        .as_deref()
+        .is_some_and(|id| app.tree_write_pending(id))
     {
-        let group_id = last.id.clone();
-        let chat_id = chat_id.clone();
-        let description = if groups.len() == 1 {
-            format!("已撤回 {} 条消息", last.count)
-        } else {
-            format!("最近撤回 {} 条消息，共 {} 次可撤销", last.count, groups.len())
-        };
-        let action = if root.app.tree_write_pending(&chat_id) {
-            text("正在更新会话…").font(tokens::caption()).color(t.text_tertiary)
-        } else {
-            widgets::button("撤销撤回", widgets::Tone::Secondary, move |root: &mut Root| {
-                adapter::dispatch(root, Command::UndoRevert {
-                    chat_id: chat_id.clone(), group_id: group_id.clone(),
-                });
-            })
-        };
-        wrap = wrap.child(row().key("composer-undo-revert").w_full().items_center().gap(tokens::S2)
-            .child(text(description).font(tokens::caption()).color(t.text_secondary).truncate().grow(1.0))
-            .child(action));
+        return Some("会话更新完成后即可发送");
     }
-    if let Some(parent) = root.app.composer.branch_from.as_deref() {
-        let preview = root.app.chat.node(parent).map(|n| n.preview_text.as_str())
-            .or_else(|| root.app.chat.outline.iter().find(|item| item.id == parent).map(|item| item.preview_text.as_str()))
-            .filter(|s| !s.trim().is_empty()).unwrap_or(parent);
-        let mut strip = row().key("composer-fork").w_full().items_center().gap(tokens::S2)
-            .child(text(format!("从这里分叉 · {}", preview.chars().take(42).collect::<String>()))
-                .font(tokens::caption()).color(t.text_secondary).truncate().grow(1.0));
-        if root.app.composer.sending.is_none() {
-            strip = strip.child(widgets::button("取消分叉", widgets::Tone::Ghost, adapter::cancel_fork));
-        }
-        wrap = wrap.child(strip);
+    if root.ui.editor.receiving(app) {
+        return Some("请等待文件识别完成，或取消拖入");
     }
-    let draft = &root.app.composer;
-    if let Some(pending) = root.ui.pending_quote.clone() {
-        let preview: String = pending.quote.chars().take(60).collect();
-        let node_id = pending.node_id.clone();
-        let quote_for_copy = pending.quote.clone();
-        wrap = wrap.child(
-            row()
-                .key("composer-pending-quote")
-                .w_full()
-                .padding(tokens::S2)
-                .gap(tokens::S2)
-                .items_center()
-                .radius(tokens::RADIUS_SM)
-                .fill(t.accent_soft)
-                .child(
-                    text(format!("已选中：“{preview}”"))
-                        .font(tokens::caption())
-                        .color(t.text)
-                        .truncate()
-                        .grow(1.0),
-                )
-                .child(widgets::button("加入批注", widgets::Tone::Primary, move |root| {
-                    if let Some(p) = root.ui.pending_quote.take() {
-                        if !root.app.composer.annotations.iter().any(|a| {
-                            a.target_node_id == node_id
-                                && a.quote == p.quote
-                                && a.start_offset == p.start_offset
-                                && a.end_offset == p.end_offset
-                        }) {
-                            let ann_id = root.app.next_idempotency_key();
-                            root.ui.annotation_notes.insert(ann_id.clone(), rune::TextEdit::new(""));
-                            root.app.composer.annotations.push(crate::api::dto::InlineAnnotation {
-                                id: ann_id,
-                                target_node_id: p.node_id,
-                                quote: p.quote,
-                                note: String::new(),
-                                start_offset: p.start_offset,
-                                end_offset: p.end_offset,
-                                source_file: None,
-                                source_line: None,
-                            });
-                        }
-                    }
-                }))
-                .child(
-                    el().role("button")
-                        .label("复制选区")
-                        .focusable(true)
-                        .h(26.0)
-                        .px(tokens::S2)
-                        .center()
-                        .radius(tokens::RADIUS_SM)
-                        .press(t.press_overlay)
-                        .press_scale(motion::PRESS_SCALE)
-                        .child(text("复制").font(tokens::caption()).color(t.text_secondary))
-                        .on_press(move |root: &mut Root, tx: &mut rune::Tx| {
-                            tx.copy(quote_for_copy.clone());
-                            root.ui.pending_quote = None;
-                        }),
-                )
-                .child(widgets::button("取消", widgets::Tone::Ghost, |root| {
-                    root.ui.pending_quote = None;
-                })),
-        );
+    if draft.attachments.iter().any(|file| file.uploading) {
+        return Some("附件上传完成后即可发送");
     }
-    if !draft.annotations.is_empty() || !draft.attachments.is_empty() {
-        // Keep the growing editor and send/stop controls outside this viewport.
-        let mut extras = col()
-            .key("composer-extras")
-            .w_full()
-            .max_h(104.0)
-            .min_h(0.0)
-            .gap(tokens::S2)
-            .scroll(rune::ScrollSpec { stick_bottom: false });
-        if !draft.annotations.is_empty() {
-            extras = extras.child(annotations(root));
-        }
-        if !draft.attachments.is_empty() {
-            extras = extras.child(attachments(root));
-        }
-        wrap = wrap.child(extras);
+    if draft.attachments.iter().any(|file| {
+        file.error.is_some()
+            || file.inline_text.is_none() && file
+                .artifact_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+    }) {
+        return Some("请移除或重新添加上传失败的附件");
     }
+    if root.ui.composer.is_composing()
+        || root
+            .ui
+            .annotation_notes
+            .values()
+            .any(rune::TextEdit::is_composing)
+    {
+        return Some("请先确认输入的文字");
+    }
+    if !has_message(root) {
+        return Some("输入消息或添加附件");
+    }
+    if adapter::send_review(root).is_some() {
+        return Some("请先核对上次请求的结果");
+    }
+    app.models.submission_blocker()
+}
 
-    let field = text_input(&root.ui.composer, tokens::body())
-        .key("composer-input")
-        .label("消息")
-        .placeholder(
-            "给 Agent 发消息…（Enter 发送，Shift + Enter 换行）",
-            t.text_tertiary,
-        )
+pub(super) fn send(root: &mut Root, tx: &mut Tx) {
+    if let Some(reason) = send_blocker(root) {
+        if has_message(root) && !posting(root) && !root.ui.composer.is_composing() {
+            root.app.toast(ToastKind::Info, reason);
+        }
+        return;
+    }
+    root.ui.compose.dismiss();
+    adapter::send_composer(root);
+    tx.focus(INPUT, false);
+}
+
+pub fn view(root: &Root, content_width: f32) -> El {
+    let t = tokens::tokens();
+    let entrance = !root.app.has_chat_surface();
+    let compact = content_width < 438.0;
+    let gutter = if compact { tokens::S2 } else if entrance { tokens::S4 } else { tokens::S3 };
+    let mut composer = col().key("composer").w(content_width).min_w(0.0).gap(6.0);
+    if let Some(status) = crate::ui::editor::receiving(root) {
+        composer = composer.child(status);
+    }
+    if let Some(details) = details::view(root, content_width) {
+        composer = composer.child(details);
+    }
+    let placeholder = if posting(root) {
+        "可以继续写下一条消息"
+    } else if root.app.composer.branch_from.is_some() {
+        "从这里开始新的分支"
+    } else if root.app.visible_live().is_some_and(|live| live.active) {
+        "写下后续问题"
+    } else if entrance && root.app.composer.attachments.is_empty() && root.app.composer.annotations.is_empty() {
+        "写下问题，或拖入文件…"
+    } else if root.app.composer.annotations.is_empty() {
+        "继续对话…"
+    } else {
+        "补充说明，或直接发送批注"
+    };
+    let style = if entrance { TextStyle::new(16.0, 400.0).lh(24.0) }
+        else { TextStyle::new(15.0, 400.0).lh(22.0) };
+    let input = text_input(&root.ui.composer, style)
+        .label(input_label(root, "消息", if root.app.composer.branch_from.is_some() { "分叉并发送" } else { "发送" }))
+        .return_inserts_newline(root.app.prefs.display.send_key.enter_newline())
+        .placeholder(placeholder, t.text_tertiary)
         .color(t.text)
         .w_full()
+        .min_w(0.0)
+        .no_focus_ring()
         .on_edit(|root: &mut Root| &mut root.ui.composer)
-        .on_submit(|root: &mut Root, _| adapter::send_composer(root));
-
-    wrap = wrap.child(
-        col()
-            .key("composer-field")
-            .w_full()
-            .padding(tokens::S2)
-            .radius(tokens::RADIUS_MD)
-            .fill(t.card)
-            .border(1.0, t.separator)
-            .child(auto_grow(field, 1, 8)),
-    );
-
-    if let Some(error) = root.app.composer.error.clone() {
-        wrap = wrap.child(motion::failure_feedback(
-            col()
-                .key("composer-error")
-                .w_full()
-                .max_h(56.0)
-                .min_h(0.0)
-                .scroll(rune::ScrollSpec { stick_bottom: false })
-                .child(widgets::banner(&error, widgets::Tone::Danger)),
-        ));
-    }
-
-    if let Some(review) = adapter::send_review(root) {
-        wrap = wrap.child(
-            widgets::retry_review("已核对会话", review, adapter::acknowledge_send)
-                .key("composer-review-send"),
-        );
-    }
-    wrap.child(footer(root))
-}
-
-fn annotations(root: &Root) -> El {
-    let t = tokens::tokens();
-    let mut list = col().key("composer-annotations").w_full().gap(tokens::S1);
-    for ann in &root.app.composer.annotations {
-        let quote: String = ann.quote.chars().take(48).collect();
-        let note_slot = root.ui.annotation_notes.get(&ann.id);
-        let edit_id = ann.id.clone();
-        let remove_id = ann.id.clone();
-        list = list.child(
-            row()
-                .key(format!("composer-ann-{}", ann.id))
-                .w_full()
-                .gap(tokens::S2)
-                .items_center()
-                .padding(tokens::S2)
-                .radius(tokens::RADIUS_SM)
-                .fill(t.sidebar_bg)
-                .child(
-                    text(format!("“{quote}…”"))
-                        .font(tokens::caption())
-                        .color(t.text_tertiary)
-                        .truncate()
-                        .max_w(260.0),
-                )
-                .child(match note_slot {
-                    Some(slot) => text_input(slot, tokens::caption())
-                        .key(format!("composer-ann-note-{}", ann.id))
-                        .label("备注")
-                        .placeholder("写一句备注…", t.text_tertiary)
-                        .color(t.text)
-                        .h(24.0)
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .on_edit(move |root: &mut Root| {
-                            root.ui.annotation_notes.entry(edit_id.clone()).or_default()
-                        }),
-                    None => el().grow(1.0),
-                })
-                .child(
-                    el().role("button")
-                        .label("移除备注")
-                        .focusable(true)
-                        .w(20.0)
-                        .h(20.0)
-                        .center()
-                        .radius(tokens::RADIUS_SM)
-                        .press(t.press_overlay)
-                        .press_scale(motion::PRESS_SCALE)
-                        .child(text("×").font(tokens::caption()).color(t.text_tertiary))
-                        .on_press(move |root: &mut Root| {
-                            root.app.composer.annotations.retain(|a| a.id != remove_id);
-                            root.ui.annotation_notes.remove(&remove_id);
-                        }),
-                ),
-        );
-    }
-    list
-}
-
-fn attachments(root: &Root) -> El {
-    let t = tokens::tokens();
-    let mut bar = row()
-        .key("composer-attachments")
+        .on_submit(send);
+    let input = Field::Chat.bind(root, input);
+    let field = col()
+        .key("composer-field")
         .w_full()
-        .gap(tokens::S2)
-        .flex_wrap();
-    for att in &root.app.composer.attachments {
-        let draft_id = att.draft_id;
-        let label = if att.uploading {
-            format!("{} · 上传中…", att.name)
-        } else if let Some(error) = &att.error {
-            format!("{} · {error}", att.name)
-        } else {
-            format!("{} · {}", att.name, tokens::human_bytes(att.byte_len))
-        };
-        let mut chip = row()
-                .key(format!("composer-att-{draft_id}"))
-                .h(26.0)
-                .px(tokens::S2)
-                .gap(tokens::S1)
-                .items_center()
-                .radius(tokens::RADIUS_PILL)
-                .fill(if att.error.is_some() {
-                    t.diff_del_bg
-                } else {
-                    t.sidebar_bg
-                });
-        if let Some(image) = att.artifact_id.as_ref().and_then(|id| root.ui.previews.get(id)) {
-            chip = chip.child(el().size(22.0, 22.0).radius(tokens::RADIUS_SM)
-                .pixels_fit(image.pixels(), SurfaceFit::Fit));
-        }
-        bar = bar.child(chip
-                .child(
-                    text(label.clone())
-                        .font(tokens::caption())
-                        .color(t.text_secondary)
-                        .max_w(280.0)
-                        .truncate_middle()
-                        .help_when_truncated(label),
-                )
-                .child(
-                    el().role("button")
-                        .label("移除附件")
-                        .focusable(true)
-                        .w(18.0)
-                        .h(18.0)
-                        .center()
-                        .radius(tokens::RADIUS_PILL)
-                        .press(t.press_overlay)
-                        .press_scale(motion::PRESS_SCALE)
-                        .child(text("×").font(tokens::caption()).color(t.text_tertiary))
-                        .on_press(move |root: &mut Root| {
-                            root.app.composer.attachments.retain(|a| a.draft_id != draft_id);
-                            root.app.upload_queue.retain(|(id,_)| *id != draft_id);
-                        }),
-                ),
-        );
+        .min_w(0.0)
+        .min_h(40.0)
+        .px(if compact { 6.0 } else { 5.0 })
+        .py(10.0)
+        .child(Field::Chat.with_badge(
+            root,
+            auto_grow(input, if entrance { 3 } else { 1 }, if compact { 5 } else { 7 })
+                .key("composer-viewport")
+                .motion(motion::container()),
+        ));
+    let mut paper = col()
+        .key("composer-surface")
+        .w_full()
+        .min_w(0.0)
+        .px(gutter)
+        .pt(if entrance { 12.0 } else { 6.0 })
+        .pb(if entrance { 14.0 } else { 10.0 })
+        .radius(tokens::RADIUS_COMPOSER)
+        .fill(t.card)
+        .border(1.0, t.card.mix(t.text, 0.15))
+        .focus_within_ring(1.0, 0.0, t.iris_a)
+        .focus_within_flat()
+        .motion(motion::container())
+        .child(field)
+        .child(footer(root, content_width - 2.0 * gutter - 2.0, compact));
+    if !tokens::display_preferences().reduced_transparency() {
+        paper = paper.shadow(5.0, 16.0, t.text.alpha(0.048));
     }
-    bar
+    composer = composer.child(paper);
+    if let Some(usage) = usage::chat_usage(root) {
+        composer = composer.child(usage);
+    }
+    if let Some(menu) = root.ui.compose.menu
+        && (menu != Menu::Effort || !needs_hidden_effort(root)) {
+        composer = composer.child(menus::popup(root, menu));
+    }
+    composer
 }
 
-fn footer(root: &Root) -> El {
+fn footer(root: &Root, width: f32, compact: bool) -> El {
     let t = tokens::tokens();
-    let streaming = root.app.visible_live().is_some_and(|live| live.active);
-
-    let model = root
-        .app
-        .visible_live()
-        .and_then(|l| l.model.clone())
-        .filter(|m| !m.trim().is_empty())
-        .or_else(|| {
-            root.app
-                .models
-                .bindings
-                .iter()
-                .find(|b| b.role == "chat")
-                .map(|b| b.model_id.clone())
-        })
-        .unwrap_or_else(|| "未绑定模型".into());
-
-    // Sending None preserves the Chat setting, even if it was previously High.
-    let effort_label = match root.app.composer.effort {
-        None => "思考：沿用会话",
-        Some(ReasoningEffort::Low) => "思考：低",
-        Some(ReasoningEffort::Medium) => "思考：中",
-        Some(ReasoningEffort::High) => "思考：高",
-    };
-    let tier_label = match root.app.composer.tier {
-        OrchestrationProfileKind::Standard => "执行：Standard",
-        OrchestrationProfileKind::Boost => "执行：Boost",
-        OrchestrationProfileKind::Pro => "执行：Pro",
-    };
-
-    let fork = root.app.composer.branch_from.is_some();
     let mut bar = row()
         .key("composer-footer")
         .w_full()
-        .flex_wrap()
-        .gap(tokens::S2)
+        .min_w(0.0)
+        .gap(4.0)
         .items_center()
-        .child(
-            el().key("composer-attach")
-                .role("button")
-                .label("添加附件")
-                .focusable(true)
-                .h(26.0)
-                .w(26.0)
-                .center()
-                .radius(tokens::RADIUS_PILL)
-                .fill(t.sidebar_bg)
-                .press(t.press_overlay)
-                .press_scale(motion::PRESS_SCALE)
-                .child(text("+").font(tokens::body()).color(t.text_secondary))
-                .on_press(|_root: &mut Root, tx: &mut rune::Tx| {
-                    let options = rune::FileDialogOptions {
-                        title: "选择附件".into(),
-                        ..Default::default()
-                    };
-                    tx.open_files(options, |root: &mut Root, result, _| {
-                        if let Ok(Some(paths)) = result {
-                            adapter::attach_files(root, &paths);
-                        } else if let Err(err) = result {
-                            root.app.toast(
-                                crate::app::ToastKind::Warning,
-                                format!("无法打开文件选择器：{err}"),
-                            );
-                        }
-                    });
-                }),
-        )
-        .child(widgets::chip(&model, false, |root: &mut Root| {
-            root.app.nav.screen = Screen::Models;
-        }).key("composer-model").max_w(156.0).help(model));
-    if fork {
-        bar = bar.child(widgets::caption("沿用会话的思考与执行设置").key("composer-fork-settings"));
+        .child(menus::trigger(root, Menu::Add, None, 28.0))
+        .child(el().w(1.0).h(16.0).fill(t.separator));
+    let status = if adapter::first_turn_pending(root) {
+        Some("正在创建对话")
+    } else if root.app.composer.sending.is_some() {
+        Some("正在发送")
+    } else if root.app.panel_write_pending(&PanelWrite::Binding) {
+        Some("正在更新模型")
+    } else if root.app.chat.chat_id.is_some()
+        && root.app.draft_owner.is_none()
+        && root.app.chat.loading
+    {
+        Some("正在读取分支")
     } else {
-        bar = bar.child(widgets::chip(effort_label, false, |root: &mut Root| {
-            root.app.composer.effort = match root.app.composer.effort {
-                None => Some(ReasoningEffort::Low),
-                Some(ReasoningEffort::Low) => Some(ReasoningEffort::Medium),
-                Some(ReasoningEffort::Medium) => Some(ReasoningEffort::High),
-                Some(ReasoningEffort::High) => None,
-            };
-        }).key("composer-effort"))
-        .child(widgets::chip(tier_label, false, |root: &mut Root| {
-            root.app.composer.tier = match root.app.composer.tier {
-                OrchestrationProfileKind::Standard => OrchestrationProfileKind::Boost,
-                OrchestrationProfileKind::Boost => OrchestrationProfileKind::Pro,
-                OrchestrationProfileKind::Pro => OrchestrationProfileKind::Standard,
-            };
-        }).key("composer-tier"));
+        None
+    };
+    let fork = root.app.composer.branch_from.is_some();
+    // Attachment, divider, send, spacer and gaps. The effort control
+    // switches to an icon when the full label would crowd the model.
+    let show_effort = !fork && !needs_hidden_effort(root);
+    let effort_width = if compact { 28.0 } else { 104.0 };
+    let reserved = 28.0 + 1.0 + 34.0 + 4.0 * 4.0 + if show_effort { effort_width + 4.0 } else { 0.0 };
+    let max_model =
+        (width - reserved - if status.is_some() { 80.0 } else { 0.0 }).clamp(34.0, 192.0);
+    let needs_setup = has_message(root)
+        && online(root)
+        && !posting(root)
+        && root.ui.compose.menu != Some(Menu::Model)
+        && root.app.models.needs_llm();
+    bar = bar.child(if needs_setup {
+        models_view::setup_button()
+    } else {
+        menus::trigger(root, Menu::Model, Some(menus::model_label(root)), max_model)
+    });
+    if show_effort {
+        let label = (!compact).then(|| menus::effort_label(root));
+        bar = bar.child(menus::trigger(root, Menu::Effort, label, effort_width));
     }
-    bar.child(el().key("composer-footer-spacer").grow(1.0))
-        .child(if streaming {
-            widgets::button("停止", widgets::Tone::Danger, |root: &mut Root| {
-                if let Some(chat_id) = root.app.chat.chat_id.clone() {
-                    adapter::dispatch(root, Command::Interrupt { chat_id });
-                }
-            }).key("composer-stop")
-        } else if root.app.composer.sending.is_some() {
-            widgets::caption("正在发送…").key("composer-sending")
+    if let Some(status) = status {
+        bar = bar.child(
+            text(status)
+                .key("composer-sending")
+                .role("status")
+                .font(tokens::caption())
+                .color(t.text_tertiary)
+                .min_w(0.0)
+                .shrink()
+                .truncate()
+                .grow(1.0),
+        );
+    } else {
+        bar = bar.child(el().key("composer-footer-spacer").min_w(0.0).grow(1.0));
+    }
+    bar.child(action(root))
+}
+
+fn needs_hidden_effort(root: &Root) -> bool {
+    let models = &root.app.models;
+    models.chat_choice().map_or(models.providers_ready, |choice| choice.capabilities().efforts.is_empty())
+}
+
+fn action(root: &Root) -> El {
+    let t = tokens::tokens();
+    let button = el()
+        .role("button")
+        .size(34.0, 34.0)
+        .center()
+        .radius(11.0)
+        .focus_ring(2.0, 2.0, t.iris_a)
+        .motion(motion::indicator());
+    if let Some(live) = root.app.visible_live().filter(|live| live.active) {
+        let pending = root.app.chat.chat_id.as_deref().is_some_and(|id| {
+            root.app
+                .chat_write_busy(id, ChatWrite::Interrupt(live.turn_id.clone()))
+        });
+        let turn_id = live.turn_id.clone().filter(|id| !id.trim().is_empty());
+        let supported = root.app.health.as_ref().is_some_and(|health| health.chat_interrupt_turn_id);
+        let enabled = online(root) && !pending && supported && turn_id.is_some();
+        let label = if pending {
+            "正在停止生成"
+        } else if !online(root) {
+            "恢复连接后可停止生成"
+        } else if !supported {
+            "请更新本机服务后再停止指定回合"
+        } else if turn_id.is_none() {
+            "正在确认当前回合"
         } else {
-            widgets::button(if fork { "分叉并发送" } else { "发送" }, widgets::Tone::Primary, |root: &mut Root| {
-                adapter::send_composer(root);
-            }).key(if fork { "composer-send-fork" } else { "composer-send" })
+            "停止生成"
+        };
+        let turn = root.app.chat.turn_generation;
+        let selection = root.app.chat.generation;
+        return button
+            .key("composer-stop")
+            .label(label)
+            .help(label)
+            .focusable(enabled)
+            .disabled(!enabled)
+            .fill(if enabled { t.text } else { t.text_tertiary })
+            .hover(t.text_secondary)
+            .press(t.press_overlay)
+            .press_scale(motion::PRESS_SCALE)
+            .child(el().size(10.0, 10.0).radius(2.0).fill(t.card))
+            .on_press(move |r: &mut Root| {
+                if enabled && online(r)
+                    && selection == r.app.chat.generation
+                    && turn == r.app.chat.turn_generation
+                    && r.app.chat.live.as_ref().is_some_and(|live| live.active)
+                    && let Some(chat_id) = r.app.chat.chat_id.clone()
+                {
+                    if let Some(turn_id) = turn_id.clone() {
+                        adapter::dispatch(r, Command::Interrupt { chat_id, turn_id });
+                    }
+                }
+            });
+    }
+    let blocked = send_blocker(root);
+    let fork = root.app.composer.branch_from.is_some();
+    let label = if fork {
+        "分叉并发送"
+    } else {
+        "发送消息"
+    };
+    let enabled = blocked.is_none();
+    let button = button
+        .key(if fork {
+            "composer-send-fork"
+        } else {
+            "composer-send"
         })
-        .fill(t.bg)
+        .label(label)
+        .help(blocked.map_or_else(|| send_help(root, label), str::to_owned))
+        .focusable(enabled)
+        .disabled(!enabled)
+        .fill(if enabled {
+            t.accent_text
+        } else {
+            t.card.mix(t.accent, 0.18)
+        })
+        .child(icons::icon(
+            if posting(root) { "clock" } else { "arrow-up" },
+            18.0,
+            if enabled { t.card } else { t.accent_text },
+        ));
+    if enabled {
+        button
+            .hover(t.text_secondary)
+            .press(t.press_overlay)
+            .press_scale(motion::PRESS_SCALE)
+            .on_press(send)
+    } else {
+        button
+    }
 }

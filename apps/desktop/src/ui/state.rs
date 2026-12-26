@@ -11,7 +11,7 @@ use std::sync::mpsc::Receiver;
 use rune::{Image, ImageCache, TextEdit};
 
 use crate::api::dto::{
-    MemoryLayer, ModelProviderKind, ModelProviderView, OrchestrationProfileKind, PermissionTier,
+    MemoryLayer, ModelProviderKind, ModelProviderView, PermissionTier,
     ReasoningEffort, StoredProviderDialect,
 };
 use crate::api::event_io::StreamStop;
@@ -24,13 +24,15 @@ impl super::Root {
             return false;
         }
         self.ui.inject_message.finish_composition();
+        super::annotations::park(&mut self.app.works.injections.active.annotations, &mut self.ui.inject_notes);
         let text = self.app.works.injections.switch(
-            self.app.nav.project_id.as_deref(),
-            self.app.chat.chat_id.as_deref(),
+            self.app.nav.work_project().as_deref(),
+            self.app.nav.work_parent(self.app.chat.chat_id.as_deref()),
             self.app.works.selected.as_deref(),
             std::mem::take(&mut self.ui.inject_message.text),
         );
         self.ui.inject_message = TextEdit::new(text);
+        super::annotations::restore(&self.app.works.injections.active.annotations, &mut self.ui.inject_notes);
         true
     }
 }
@@ -89,6 +91,14 @@ fn dropping_stream_releases_a_full_send_and_retires_the_reader() {
     assert!(weak.upgrade().is_none());
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeyRemoval {
+    #[default]
+    Keep,
+    Confirm,
+    Clear,
+}
+
 /// The public record fixes the edit target and preserves fields not shown in the form.
 /// A key is never populated from a response, including its masked hint.
 pub struct ProviderForm {
@@ -99,11 +109,15 @@ pub struct ProviderForm {
     pub models: TextEdit,
     pub default_model: TextEdit,
     pub key: TextEdit,
+    pub key_removal: KeyRemoval,
+    pub drop_headers_for: Option<String>,
+    pub search_post: bool,
+    pub query_param: TextEdit,
+    pub results_field: TextEdit,
     pub kind: ModelProviderKind,
     pub dialect: StoredProviderDialect,
     pub supports_vision: bool,
     pub supports_reasoning: bool,
-    pub supports_tools: bool,
     pub enabled: bool,
 }
 
@@ -117,11 +131,15 @@ impl Default for ProviderForm {
             models: TextEdit::new(""),
             default_model: TextEdit::new(""),
             key: TextEdit::new(""),
+            key_removal: KeyRemoval::Keep,
+            drop_headers_for: None,
+            search_post: false,
+            query_param: TextEdit::new("q"),
+            results_field: TextEdit::new("results"),
             kind: ModelProviderKind::Llm,
             dialect: StoredProviderDialect::OpenAiCompatible,
             supports_vision: false,
             supports_reasoning: true,
-            supports_tools: true,
             enabled: true,
         }
     }
@@ -131,10 +149,15 @@ impl Default for ProviderForm {
 /// the composer annotation queue (prevents normal Ctrl+C selection from polluting).
 #[derive(Debug, Clone)]
 pub struct PendingQuote {
+    pub daemon: u64,
     pub node_id: String,
     pub quote: String,
     pub start_offset: Option<u32>,
     pub end_offset: Option<u32>,
+    pub backward: bool,
+    pub screen: crate::app::Screen,
+    pub generation: u64,
+    pub work: Option<String>,
 }
 
 /// Lazy-fetched archive payload for OpenAI-imported historical reasoning blobs.
@@ -146,6 +169,23 @@ pub enum ImportedArchiveState {
 }
 
 pub struct UiState {
+    // Retained by Rune across patches, including callbacks from newly loaded code.
+    pub(crate) handle: Option<rune::AppHandle<super::Root>>,
+    #[cfg(windows)]
+    pub(crate) tray: Option<crate::tray::DesktopTray>,
+    #[cfg(windows)]
+    pub(crate) service_busy: bool,
+    pub(super) display_writer: Option<rune::task::Queue<super::adapter::display::Write>>,
+    pub settings: crate::ui::settings_view::SettingsUi,
+    pub workspace: crate::ui::workdesk::WorkUi,
+    pub(super) questions: super::adapter::questions::Queue,
+    pub editor: crate::ui::editor::Editor,
+    pub(super) inline_files: super::inline_files::Receipts,
+    pub first_turn: crate::ui::adapter::FirstTurn,
+    pub(crate) typing: crate::ui::adapter::Typing,
+    pub shell: crate::ui::shell::ShellUi,
+    pub compose: crate::ui::composer::ComposeUi,
+    pub(super) slash: Option<super::slash::Menu>,
     // Text buffers (Rune `TextEdit` handles).
     pub composer: TextEdit,
     pub edit_draft: TextEdit,
@@ -157,6 +197,11 @@ pub struct UiState {
     pub provider_form_generation: u64,
     /// Stable annotation ids survive removal or reordering of adjacent quotes.
     pub annotation_notes: HashMap<String, TextEdit>,
+    /// Only the active quote and review page, never a second copy of its text.
+    pub(super) expanded_quote: Option<(String, usize)>,
+    pub launch_quotes: Vec<crate::api::dto::InlineAnnotation>,
+    pub launch_notes: HashMap<String, TextEdit>,
+    pub inject_notes: HashMap<String, TextEdit>,
     /// Role-binding form fields.
     pub binding_role: TextEdit,
     pub binding_provider: TextEdit,
@@ -173,17 +218,14 @@ pub struct UiState {
     pub sidebar_menu_chat: Option<String>,
     pub sidebar_rename_draft: TextEdit,
     pub sidebar_confirm_delete: Option<String>,
-    pub new_project_options_open: bool,
+    pub(super) project_editor: super::sidebar::ProjectEditor,
+    pub new_project_instructions: TextEdit,
     pub new_project_workspace: TextEdit,
     pub new_project_permission: PermissionTier,
 
     // Work creation & worker steering.
-    pub new_work_open: bool,
     pub new_work_title: TextEdit,
     pub new_work_prompt: TextEdit,
-    pub new_work_tier: OrchestrationProfileKind,
-    pub new_work_budget: u64,
-    pub new_work_budget_unlimited: bool,
     pub worker_steer_target: Option<String>,
     pub worker_steer_draft: TextEdit,
 
@@ -243,9 +285,13 @@ pub struct UiState {
     /// requests and bounding in-flight image work.
     pub preview_loading: HashSet<String>,
     pub preview_failures: HashMap<String, PreviewFailure>,
+    pub reading: crate::ui::transcript::Reading,
     pub visible_message_rows: std::ops::Range<usize>,
     pub bound_project_id: Option<String>,
     pub bound_chat_id: Option<String>,
+    pub bound_work_project_only: bool,
+    pub bound_work_project_id: Option<String>,
+    pub bound_work_parent_id: Option<String>,
 
     // Event stream.
     pub stream: Option<StreamHandle>,
@@ -257,7 +303,6 @@ pub struct UiState {
     pub palette_open: bool,
     pub shortcuts_open: bool,
     /// Narrow-window drawer visibility is independent of the docked pane preference.
-    pub right_drawer_open: bool,
     pub find_open: bool,
     pub find_match_index: usize,
     pub tree_modal_open: bool,
@@ -287,6 +332,22 @@ impl Default for UiState {
 impl UiState {
     pub fn new() -> Self {
         Self {
+            handle: None,
+            #[cfg(windows)]
+            tray: None,
+            #[cfg(windows)]
+            service_busy: false,
+            display_writer: None,
+            settings: Default::default(),
+            workspace: Default::default(),
+            questions: Default::default(),
+            editor: Default::default(),
+            inline_files: Default::default(),
+            first_turn: Default::default(),
+            typing: Default::default(),
+            shell: Default::default(),
+            compose: Default::default(),
+            slash: None,
             composer: TextEdit::new(""),
             edit_draft: TextEdit::new(""),
             find: TextEdit::new(""),
@@ -296,6 +357,10 @@ impl UiState {
             provider_form: ProviderForm::default(),
             provider_form_generation: 0,
             annotation_notes: HashMap::new(),
+            expanded_quote: None,
+            launch_quotes: Vec::new(),
+            launch_notes: HashMap::new(),
+            inject_notes: HashMap::new(),
             binding_role: TextEdit::new("chat"),
             binding_provider: TextEdit::new(""),
             binding_model: TextEdit::new(""),
@@ -307,15 +372,12 @@ impl UiState {
             sidebar_menu_chat: None,
             sidebar_rename_draft: TextEdit::new(""),
             sidebar_confirm_delete: None,
-            new_project_options_open: false,
+            project_editor: Default::default(),
+            new_project_instructions: TextEdit::new(""),
             new_project_workspace: TextEdit::new(""),
-            new_project_permission: PermissionTier::Restricted,
-            new_work_open: false,
+            new_project_permission: PermissionTier::FullAccess,
             new_work_title: TextEdit::new(""),
             new_work_prompt: TextEdit::new(""),
-            new_work_tier: OrchestrationProfileKind::Standard,
-            new_work_budget: 200_000,
-            new_work_budget_unlimited: false,
             worker_steer_target: None,
             worker_steer_draft: TextEdit::new(""),
             collapsed_diff_files: HashSet::new(),
@@ -362,15 +424,18 @@ impl UiState {
             preview_wanted: Vec::new(),
             preview_loading: HashSet::new(),
             preview_failures: HashMap::new(),
+            reading: Default::default(),
             visible_message_rows: 0..0,
             bound_project_id: None,
             bound_chat_id: None,
+            bound_work_project_only: false,
+            bound_work_project_id: None,
+            bound_work_parent_id: None,
             stream: None,
             stream_readers: Vec::new(),
             file_drag: false,
             palette_open: false,
             shortcuts_open: false,
-            right_drawer_open: false,
             find_open: false,
             find_match_index: 0,
             tree_modal_open: false,

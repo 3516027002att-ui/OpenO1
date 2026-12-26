@@ -5,6 +5,7 @@
 #   .\OpenO1.ps1 -Build                # 启动前先在当前窗口完成增量构建
 #   .\OpenO1.ps1 -Release              # 使用 release 产物（缺失时自动构建 release）
 #   .\OpenO1.ps1 -ShowLogs             # 调试用：显示 openo1d 与桌面端控制台窗口
+#   .\OpenO1.ps1 -DaemonOnly           # 只确保守护进程已就绪，供开发启动器复用
 #   .\OpenO1.ps1 -DryRun               # 只打印将要执行的动作，不启动任何进程
 #
 # 桌面端不会自己拉起守护进程（FRONTEND_SPEC §3），所以由这里负责。
@@ -20,6 +21,7 @@ param(
     [switch]$Release,
     [switch]$Build,
     [switch]$ShowLogs,
+    [switch]$DaemonOnly,
     [switch]$DryRun
 )
 
@@ -76,14 +78,35 @@ function Test-LiveDaemon {
         if (-not $info.pid) { return $false }
         $proc = Get-Process -Id ([int]$info.pid) -ErrorAction SilentlyContinue
         if (-not $proc) { return $false }
-        return ($proc.ProcessName -match '^openo1d?$')
+        return ($proc.ProcessName -eq 'openo1d')
     } catch {
         return $false
     }
 }
 
+# Only classify stderr redirected by this launch. Never forward paths, log
+# lines or raw startup errors in the desktop environment.
+function Get-DaemonStartupIssue {
+    param([string]$ErrorLog, [datetime]$LaunchedUtc)
+    try {
+        $log = Get-Item -LiteralPath $ErrorLog -ErrorAction Stop
+        if ($log.LastWriteTimeUtc -ge $LaunchedUtc -and $log.Length -gt 0) {
+            $last = Get-Content -LiteralPath $ErrorLog -Encoding UTF8 -Tail 1 -ErrorAction Stop
+            if ($last -match '^openo1d error: failed to open storage in ') {
+                if ($last -match ': migration checksum mismatch at version [0-9]+ \([a-zA-Z0-9_]+\)$') {
+                    return 'migration'
+                }
+                return 'storage'
+            }
+        }
+    } catch {
+        # A missing or unreadable log cannot identify a particular cause.
+    }
+    return 'startup'
+}
+
 $daemonExe = Find-DaemonExe
-$desktopExe = Find-DesktopExe
+$desktopExe = if (-not $DaemonOnly) { Find-DesktopExe }
 $daemonAlive = Test-LiveDaemon -DiscoveryPath $daemonJson
 
 if ($DryRun) {
@@ -91,7 +114,7 @@ if ($DryRun) {
     Write-Output "[dry-run] OPENO1_HOME  = $env:OPENO1_HOME"
     Write-Output "[dry-run] daemon.json  = $daemonJson (exists: $(Test-Path -LiteralPath $daemonJson), live: $daemonAlive)"
     Write-Output "[dry-run] daemonExe    = $(if ($daemonExe) { $daemonExe } else { '<needs build>' })"
-    Write-Output "[dry-run] desktopExe   = $(if ($desktopExe) { $desktopExe } else { '<needs build>' })"
+    Write-Output "[dry-run] desktopExe   = $(if ($DaemonOnly) { '<skipped>' } elseif ($desktopExe) { $desktopExe } else { '<needs build>' })"
     Write-Output "[dry-run] logs         = $daemonOutLog / $daemonErrLog"
     Write-Output "[dry-run] noConsole    = $(-not $ShowLogs)"
     Write-Output "[dry-run] build        = $Build"
@@ -106,8 +129,8 @@ if (-not (Test-Path -LiteralPath $logDir)) {
     New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 }
 
-$needDaemonBuild = ($Build -or (-not $daemonExe))
-$needDesktopBuild = ($Build -or (-not $desktopExe))
+$needDaemonBuild = ($Build -or (-not $daemonExe -and -not $daemonAlive))
+$needDesktopBuild = (-not $DaemonOnly -and ($Build -or -not $desktopExe))
 if (($needDaemonBuild -or $needDesktopBuild) -and -not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Write-Error 'cargo not found. Install the Rust toolchain and put it on PATH.'
     exit 1
@@ -118,6 +141,7 @@ if ($needDaemonBuild) {
     if ($Release) { $dArgs += '--release' }
     Write-Output "[OpenO1] building daemon: cargo $($dArgs -join ' ')"
     & cargo @dArgs
+    if ($DaemonOnly -and $LASTEXITCODE -ne 0) { throw "openo1d build failed: $LASTEXITCODE" }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $daemonExe = Find-DaemonExe
 }
@@ -131,10 +155,11 @@ if ($needDesktopBuild) {
     $desktopExe = Find-DesktopExe
 }
 
+$startupIssue = $null
 if ($daemonAlive) {
     Write-Output "[OpenO1] reusing running daemon: $daemonJson"
 } else {
-    if (Test-Path -LiteralPath $daemonJson) {
+    if (-not $DaemonOnly -and (Test-Path -LiteralPath $daemonJson)) {
         Write-Output "[OpenO1] removing stale daemon.json: $daemonJson"
         Remove-Item -LiteralPath $daemonJson -Force -ErrorAction SilentlyContinue
     }
@@ -148,11 +173,34 @@ if ($daemonAlive) {
         $daemonStart['RedirectStandardOutput'] = $daemonOutLog
         $daemonStart['RedirectStandardError'] = $daemonErrLog
     }
-    Start-Process @daemonStart | Out-Null
-    for ($i = 0; $i -lt 80; $i++) {
-        if (Test-LiveDaemon -DiscoveryPath $daemonJson) { break }
-        Start-Sleep -Milliseconds 250
+    $launchedUtc = [DateTime]::UtcNow
+    try {
+        $startedDaemon = Start-Process @daemonStart -PassThru
+    } catch {
+        if ($DaemonOnly) { throw "openo1d 无法启动，请检查程序和数据目录的访问权限。" }
+        $startupIssue = 'startup'
     }
+    if (-not $startupIssue) {
+        for ($i = 0; $i -lt 80; $i++) {
+            if (Test-LiveDaemon -DiscoveryPath $daemonJson) { break }
+            if ($startedDaemon.HasExited) {
+                if (-not $ShowLogs -and -not $DaemonOnly) {
+                    $startedDaemon.WaitForExit() # Flush redirected output after exit.
+                    $startupIssue = Get-DaemonStartupIssue -ErrorLog $daemonErrLog -LaunchedUtc $launchedUtc
+                }
+                break
+            }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
+if ($DaemonOnly) {
+    # openo1d publishes discovery atomically after binding the listener and initializing the runtime.
+    if (-not (Test-LiveDaemon -DiscoveryPath $daemonJson)) {
+        throw "openo1d 未就绪，请检查 $daemonErrLog"
+    }
+    return
 }
 
 Write-Output "[OpenO1] starting desktop: $desktopExe"
@@ -166,5 +214,7 @@ if ($ShowLogs) {
     $psi.WorkingDirectory = $repo
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
+    $psi.EnvironmentVariables.Remove('OPENO1_STARTUP_ISSUE')
+    if ($startupIssue) { $psi.EnvironmentVariables['OPENO1_STARTUP_ISSUE'] = $startupIssue }
     [System.Diagnostics.Process]::Start($psi) | Out-Null
 }

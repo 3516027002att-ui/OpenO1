@@ -1,0 +1,189 @@
+diff --git a/packages/cli/src/build/link.rs b/packages/cli/src/build/link.rs
+index b9cf234..1004dd3 100644
+--- a/packages/cli/src/build/link.rs
++++ b/packages/cli/src/build/link.rs
+@@ -494,6 +494,13 @@ impl BuildRequest {
+             }
+
+             LinkerFlavor::Msvc => {
++                // The patch still calls native Windows APIs directly. Forward
++                // the import libraries selected by rustc (e.g. GDI, User32,
++                // synchronization), without pulling in the executable resources.
++                out_args.extend(original_args.iter().filter(|arg| {
++                    (arg.ends_with(".lib") && !arg.ends_with("resource.lib"))
++                        || arg.starts_with("/LIBPATH:")
++                }).cloned());
+                 out_args.extend([
+                     "shlwapi.lib".to_string(),
+                     "kernel32.lib".to_string(),
+@@ -1159,7 +1166,14 @@ impl BuildRequest {
+                 // has neither, so the process dies at load time with 0xC0000135 before any Rust
+                 // code runs. `/OPT:REF` discards exactly the sections nothing references, which
+                 // is what keeps them out of the import table while leaving live code untouched.
+-                args.push("/OPT:REF".to_string());
++                // OpenO1's thin builds still reference Rust generic instances
++                // that /OPT:REF trims from the initial executable and its PDB.
++                // Only retain them for this project's development binary.
++                if self.package().name.as_str() == "openo1-desktop" {
++                    args.push("/OPT:NOREF".to_string());
++                } else {
++                    args.push("/OPT:REF".to_string());
++                }
+             }
+             LinkerFlavor::WasmLld | LinkerFlavor::Unsupported => {}
+         }
+diff --git a/packages/cli/src/build/patch.rs b/packages/cli/src/build/patch.rs
+index 97a13c4..ef814f1 100644
+--- a/packages/cli/src/build/patch.rs
++++ b/packages/cli/src/build/patch.rs
+@@ -949,6 +949,11 @@ pub fn create_undefined_symbol_stub(
+     // for each symbol we either write the address directly (as a symbol) or create a PLT/GOT entry
+     let text_section = obj.section_id(StandardSection::Text);
+     for name in undefined_symbols {
++        // Every PE image has its own loader-assigned TLS slot. Resolving
++        // _tls_index against the host EXE breaks thread_local! in the DLL.
++        if triple.operating_system == OperatingSystem::Windows && name == "_tls_index" {
++            continue;
++        }
+         let Some(sym) = cache
+             .symbol_table
+             .get(name.as_str().trim_start_matches("__imp_"))
+diff --git a/packages/cli/src/rustcwrapper.rs b/packages/cli/src/rustcwrapper.rs
+index b2017cd..d71c26b 100644
+--- a/packages/cli/src/rustcwrapper.rs
++++ b/packages/cli/src/rustcwrapper.rs
+@@ -61,7 +61,20 @@ pub fn run_rustc() -> ExitCode {
+
+     let rustc_args = RustcArgs {
+         args: captured_args.clone(),
+-        envs: vars().collect::<_>(),
++        // The compiler inherits the shell normally. Only persist the inputs
++        // needed by the Windows compiler/linker replay, never the entire shell.
++        envs: vars()
++            .filter(|(key, _)| {
++                !cfg!(windows) || matches!(key.to_ascii_uppercase().as_str(),
++                    "PATH" | "PATHEXT" | "SYSTEMROOT" | "SYSTEMDRIVE" | "COMSPEC"
++                    | "USERPROFILE" | "APPDATA" | "LOCALAPPDATA" | "TEMP" | "TMP"
++                    | "LIB" | "LIBPATH" | "INCLUDE" | "RUSTUP_HOME" | "RUSTUP_TOOLCHAIN"
++                    | "RUSTUP_AUTO_INSTALL" | "CARGO_HOME" | "CARGO_MANIFEST_DIR"
++                    | "CARGO_MANIFEST_PATH" | "CARGO_BIN_NAME" | "CARGO_CRATE_NAME"
++                    | "CARGO_PKG_NAME" | "CARGO_PKG_VERSION" | "OUT_DIR"
++                )
++            })
++            .collect(),
+     };
+
+     // Always persist the captured rustc invocation, even for link steps.
+@@ -94,10 +107,29 @@ pub fn run_rustc() -> ExitCode {
+ }
+
+ fn write_rustc_args(args_dir: &PathBuf, rustc_args: &RustcArgs) {
++    // Cargo on Windows moves long rustc invocations to a temporary UTF-8
++    // response file (one argument per line). Read it before Cargo removes it.
++    // Linker response files have their own syntax and must stay untouched.
++    let response = match rustc_args.args.as_slice() {
++        [_, arg] if cfg!(windows) => arg.strip_prefix('@').and_then(|path| {
++            let name = std::path::Path::new(path).file_name()?.to_str()?;
++            name.starts_with("cargo-argfile.").then(|| {
++                std::fs::read_to_string(path).expect("read Cargo rustc response file")
++            })
++        }),
++        _ => None,
++    };
++    let expanded;
++    let args = if let Some(text) = &response {
++        expanded = text.lines().map(String::from).collect::<Vec<_>>();
++        &expanded
++    } else {
++        &rustc_args.args
++    };
++
+     // Extract the crate name from the args to use as the filename.
+     // Skip non-sensical args when a build is completely fresh (rustc is invoked with --crate-name ___)
+-    let crate_name = rustc_args
+-        .args
++    let crate_name = args
+         .iter()
+         .skip_while(|arg| *arg != "--crate-name")
+         .nth(1);
+@@ -107,16 +139,12 @@ fn write_rustc_args(args_dir: &PathBuf, rustc_args: &RustcArgs) {
+             std::fs::create_dir_all(args_dir)
+                 .expect("Failed to create args directory for rustc wrapper");
+
+-            let crate_type = rustc_args
+-                .args
++            let crate_type = args
+                 .iter()
+                 .skip_while(|arg| *arg != "--crate-type")
+                 .nth(1)
+                 .map(|s| s.as_str());
+
+-            let serialized_args =
+-                serde_json::to_string(rustc_args).expect("Failed to serialize rustc args");
+-
+             // Write args with an explicit target suffix: {crate_name}.lib.json or
+             // {crate_name}.bin.json. This avoids the ambiguity of a bare {crate_name}.json
+             // and ensures lib+bin crates don't overwrite each other.
+@@ -126,6 +154,16 @@ fn write_rustc_args(args_dir: &PathBuf, rustc_args: &RustcArgs) {
+                 _ => "bin", // proc-macro, cdylib, etc. — treat as bin
+             };
+
++            // Replaying the expanded argv would hit the same Windows limit.
++            // Keep the original file contents in the scoped capture directory.
++            let mut replay = rustc_args.clone();
++            if let Some(text) = &response {
++                let file = args_dir.join(format!("{crate_name}.{suffix}.rsp"));
++                std::fs::write(&file, text).expect("retain Cargo rustc response file");
++                replay.args[1] = format!("@{}", file.display());
++            }
++            let serialized_args =
++                serde_json::to_string(&replay).expect("Failed to serialize rustc args");
+             std::fs::write(
+                 args_dir.join(format!("{crate_name}.{suffix}.json")),
+                 &serialized_args,
+diff --git a/packages/cli/src/serve/mod.rs b/packages/cli/src/serve/mod.rs
+index b1c5613..67ef577 100644
+--- a/packages/cli/src/serve/mod.rs
++++ b/packages/cli/src/serve/mod.rs
+@@ -45,10 +45,18 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
+     let mut builder = AppServer::new(args).await?;
+     let mut devserver = WebServer::start(&builder)?;
+     let mut screen = Output::start(builder.interactive).await?;
++    // Rune owns the restart loop. With no TUI there is no 'o' shortcut to
++    // reopen a closed window, so finish this dev session on a normal exit.
++    let follow_window = !builder.interactive
++        && builder.client.build.executable_name() == "OpenO1"
++        && std::env::var_os("RUNE_DEV_GUARDED").is_some();
+
+     // This is our default splash screen. We might want to make this a fancier splash screen in the future
+     // Also, these commands might not be the most important, but it's all we've got enabled right now
+-    tracing::info!(
++    if follow_window {
++        tracing::info!("Building OpenO1. Close the desktop window or press Ctrl+C to stop.");
++    } else {
++        tracing::info!(
+         r#"-----------------------------------------------------------------
+                 Serving your app: {binname}! 🚀
+                 • Press {GLOW_STYLE}`ctrl+c`{GLOW_STYLE:#} to exit the server
+@@ -65,7 +73,8 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
+         } else {
+             String::new()
+         }
+-    );
++        );
++    }
+
+     builder.initialize();
+
+@@ -219,6 +228,11 @@ pub(crate) async fn serve_all(args: ServeArgs, tracer: &TraceController) -> Resu
+                         screen.push_stdio(bundle_format, msg, tracing::Level::ERROR);
+                     }
+                     BuilderUpdate::ProcessExited { status } => {
++                        if follow_window && status.success() {
++                            _ = builder.shutdown().await;
++                            _ = devserver.shutdown().await;
++                            return Ok(());
++                        }
+                         if status.success() {
+                             tracing::info!(
+                                 r#"Application [{bundle_format}] exited gracefully.

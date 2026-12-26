@@ -2,6 +2,7 @@
 //! and routing. An SSE request is an invalidation, never an actionable row.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use crate::api::ApiError;
 #[cfg(test)]
@@ -26,6 +27,14 @@ pub struct ApprovalWrite {
 // either budget invalidates this read instead of evicting a possible match.
 const MAX_TERMINAL_SCOPES: usize = 128;
 const MAX_SCOPE_BYTES: usize = 512;
+
+/// Set only after an unsuccessful pending-list GET. No timer runs while
+/// the broker snapshot is healthy, even if a decision is still outstanding.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ApprovalRetry {
+    at: Instant,
+    delay: Duration,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct ApprovalRead {
@@ -67,6 +76,42 @@ impl ApprovalRead {
 }
 
 impl AppState {
+    pub(super) fn approval_read_failed(&mut self, error: &ApiError) {
+        self.approval_list_failed = true;
+        // A GET can fail before the worker starts or while decoding a partial
+        // response. A permanent HTTP refusal or an oversized list needs action.
+        if error.is_retryable()
+            || error.status() == Some(408)
+            || matches!(error, ApiError::Decode(_) | ApiError::Invalid(_))
+        {
+            let delay = self.approval_retry.map_or(Duration::from_secs(1), |retry| {
+                (retry.delay * 2).min(Duration::from_secs(60))
+            });
+            self.approval_retry = Some(ApprovalRetry {
+                at: Instant::now() + delay,
+                delay,
+            });
+        } else {
+            self.approval_retry = None;
+        }
+    }
+
+    /// A fresh invalidation can preempt backoff. Manual refresh uses
+    /// begin_approval_read directly and shares the same single-flight guard.
+    pub(crate) fn approval_read_delay(&self, now: Instant) -> Option<Duration> {
+        if self.approval_list_in_flight
+            || self.conn.phase != ConnPhase::Ready
+            || self.conn.resync_pending.is_some()
+        {
+            return None;
+        }
+        if self.approvals_stale {
+            return Some(Duration::ZERO);
+        }
+        self.approval_retry
+            .map(|retry| retry.at.saturating_duration_since(now))
+    }
+
     pub(crate) fn begin_approval_read(&mut self) -> Option<u64> {
         if self.approval_list_in_flight
             || self.conn.resync_pending.is_some()
@@ -128,6 +173,7 @@ impl AppState {
         self.approval_read = ApprovalRead::default();
         self.approvals_stale = false;
         self.approval_list_failed = false;
+        self.approval_retry = None;
         self.approvals = list.approvals;
     }
 
@@ -142,6 +188,7 @@ impl AppState {
         self.approval_list_in_flight = false;
         self.approval_read = ApprovalRead::default();
         self.approval_list_failed = false;
+        self.approval_retry = None;
         // A resolution event can beat the POST receipt. Warn once for a
         // visible pending card, even if the stream repeatedly disconnects.
         let uncertain = self.approvals.iter().any(|row| {
@@ -694,6 +741,69 @@ mod tests {
         });
         assert!(app.approval_queue_ready());
         assert!(Decision::begin(&mut app, "second", ReviewDecision::Denied).is_none());
+    }
+
+    #[test]
+    fn failed_approval_get_recovers_without_another_event_or_replaying_a_decision() {
+        let mut app = ready();
+        let sent = Decision::begin(&mut app, "second", ReviewDecision::Denied).unwrap();
+        sent.finish(&mut app, Err(ApiError::Transport("lost receipt".into())));
+        assert_eq!(app.approval_read_delay(Instant::now()), Some(Duration::ZERO));
+        let notices = app.toasts.len();
+        for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
+            let request = app.begin_approval_read().unwrap();
+            assert_eq!(app.approval_read_delay(Instant::now()), None);
+            assert!(app.begin_approval_read().is_none());
+            app.finish_approval_read(request, Err(ApiError::Transport("timeout".into())));
+            let retry = app.approval_retry.unwrap();
+            assert_eq!(retry.delay, Duration::from_secs(seconds));
+            let before = retry.at - Duration::from_millis(1);
+            assert_eq!(app.approval_read_delay(before), Some(Duration::from_millis(1)));
+            assert_eq!(app.approval_read_delay(retry.at), Some(Duration::ZERO));
+            assert!(Decision::begin(&mut app, "second", ReviewDecision::Approved).is_none());
+            assert!(app.approval_writes.is_empty() && app.resolved_approvals.is_empty());
+            assert_eq!(app.toasts.len(), notices + 1);
+        }
+        let request = app.begin_approval_read().unwrap();
+        app.finish_approval_read(
+            request,
+            Ok(ApprovalsListResponse {
+                approvals: vec![row("first", "a", 1)],
+            }),
+        );
+        assert!(app.approval_queue_ready());
+        assert_eq!(app.approval_read_delay(Instant::now()), None);
+        assert_eq!(app.approvals, [row("first", "a", 1)]);
+        assert!(app.approval_writes.is_empty() && app.resolved_approvals.is_empty());
+    }
+
+    #[test]
+    fn approval_backoff_yields_to_events_and_cannot_cross_daemon_or_auth_boundaries() {
+        let mut app = ready();
+        let read = app.begin_approval_read().unwrap();
+        app.finish_approval_read(read, Err(ApiError::Decode("partial".into())));
+        let retry = app.approval_retry.unwrap();
+        app.conn.resync_pending = Some(2);
+        assert_eq!(app.approval_read_delay(retry.at), None);
+        app.conn.resync_pending = None;
+        app.conn.phase = ConnPhase::Offline;
+        assert_eq!(app.approval_read_delay(retry.at), None);
+        app.conn.phase = ConnPhase::Ready;
+        app.refresh_approvals();
+        assert_eq!(app.approval_read_delay(retry.at - retry.delay), Some(Duration::ZERO));
+        let old = app.begin_approval_read().unwrap();
+        app.clear_daemon_transients();
+        assert!(app.approval_retry.is_none() && app.approvals.is_empty());
+        let new = app.begin_approval_read().unwrap();
+        app.finish_approval_read(old, Err(ApiError::Transport("late".into())));
+        assert!(app.approval_retry.is_none() && app.approval_list_in_flight);
+        let http = |status| ApiError::Http { status, body: String::new() };
+        app.finish_approval_read(new, Err(http(503)));
+        assert_eq!(app.approval_retry.unwrap().delay, Duration::from_secs(1));
+        let manual = app.begin_approval_read().unwrap();
+        app.finish_approval_read(manual, Err(http(401)));
+        assert_eq!(app.conn.phase, ConnPhase::Unauthorized);
+        assert!(app.approval_retry.is_none() && !app.approval_queue_ready());
     }
 
     #[test]

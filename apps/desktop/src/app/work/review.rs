@@ -1,7 +1,9 @@
 //! Workspace review authorizes only the exact Diff the user inspected.
 
 use super::WorkView;
-use crate::api::dto::{ResumeWorkRequest, ReviewedCheckpoint, WorkRecord, WorkStatus};
+use crate::api::dto::{
+    OrchestrationProfileKind as Tier, ResumeWorkRequest, ReviewedCheckpoint, WorkRecord, WorkStatus,
+};
 use crate::app::{AppState, ConnPhase};
 
 impl WorkRecord {
@@ -45,7 +47,51 @@ pub(super) struct ReviewState {
     unsynced: bool,
 }
 
+/// A compact row or a Pro label alone cannot distinguish old workflows.
+/// Bind the positive detail hint to the specific checkpoint that was read.
+#[derive(Debug, Clone)]
+pub(super) struct WorkflowCheckpoint {
+    id: String,
+    seq: u64,
+    digest: Option<String>,
+    status: WorkStatus,
+}
+
+impl WorkflowCheckpoint {
+    fn matches(&self, work: &WorkRecord) -> bool {
+        self.id == work.id && self.seq == work.checkpoint_seq
+            && self.digest == work.checkpoint_sha256 && self.status == work.status
+    }
+}
+
 impl WorkView {
+    pub(crate) fn apply_detail(&mut self, work: WorkRecord, independent_workflow: bool) {
+        let verified = (independent_workflow && work.execution_tier == Tier::Pro && !work.compact)
+            .then(|| WorkflowCheckpoint {
+                id: work.id.clone(),
+                seq: work.checkpoint_seq,
+                digest: work.checkpoint_sha256.clone(),
+                status: work.status,
+            });
+        self.upsert(work);
+        // A fresher list reply can win the merge against this GET.
+        self.workflow = verified.filter(|v| self.detail.as_ref().is_some_and(|row| v.matches(row)));
+    }
+
+    pub(crate) fn resume_tier_locked(&self, work: &WorkRecord) -> bool {
+        work.execution_tier == Tier::Pro && (
+            self.selected.as_ref() != Some(&work.id)
+                || self.detail_failed || self.detail_loading || work.compact
+                || !self.workflow.as_ref().is_some_and(|v| v.matches(work))
+        )
+    }
+
+    pub(super) fn invalidate_workflow(&mut self) {
+        if self.workflow.take().is_some() {
+            self.refresh.request_detail();
+        }
+    }
+
     pub(super) fn review_state(&self) -> Option<ReviewState> {
         let row = self.detail.as_ref().or_else(|| {
             self.list
@@ -79,6 +125,7 @@ impl WorkView {
     }
 
     pub(super) fn review_state_changed(&mut self) {
+        self.invalidate_workflow();
         self.revoke_review();
         if self.pending_rollback.is_none() {
             self.dismiss_conflict();
@@ -118,6 +165,7 @@ impl WorkView {
     }
 
     pub(crate) fn review_refused(&mut self, required: bool) {
+        self.invalidate_workflow();
         self.revoke_review();
         if required && let Some(id) = &self.selected {
             self.review_hints.insert(id.clone());
@@ -180,6 +228,9 @@ impl WorkView {
         work: &WorkRecord,
         claim: Option<&ReviewedCheckpoint>,
     ) -> bool {
+        if work.compact {
+            return false;
+        }
         if !self.review_required(work) {
             return claim.is_none();
         }

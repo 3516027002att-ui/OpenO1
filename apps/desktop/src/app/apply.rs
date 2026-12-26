@@ -7,7 +7,7 @@
 use crate::api::dto::{
     ApprovalResolution, ApprovalsListResponse, ArtifactUploadResponse, CapabilitiesResponse,
     ChatDeleteResponse, ChatNodeMutationResult, ChatNodeWindow, ChatOutlineResponse, ChatResponse,
-    ChatRevertResult, ChatsResponse, DesktopLeaseResponse, DreamCancelResponse,
+    ChatRevertResult, DesktopLeaseResponse, DreamCancelResponse,
     DreamConfigEnvelope, DreamConfigResponse, DreamRunsResponse, DreamTriggerResponse,
     HealthResponse, MemoriesResponse, MemoryDeleteResponse, MemoryMeshResponse, MemoryResponse,
     ModelBindingDeleteResponse, ModelBindingsResponse, ModelProviderDeleteResponse,
@@ -16,9 +16,10 @@ use crate::api::dto::{
     ProjectsResponse, ProviderTestResult, RecallResponse, SendMessageResponse, SettingsResponse,
     ThinkingThreadEntriesResponse, ThinkingThreadsResponse, UndoRevertResult, WorkDetailResponse,
     WorkDiffSummary, WorkInjectResponse, WorkResponse, WorkRollbackOutcome, WorkerControlResponse,
-    WorksResponse,
 };
-use crate::api::error::ApiError;
+#[cfg(test)]
+use crate::api::dto::WorksResponse;
+use crate::api::error::{ApiError, ConnectionIssue};
 use crate::app::state::{AppState, ConnPhase, LiveTurn, ToastKind, UiHint};
 use crate::features::memory::ThreadPatch;
 use crate::features::system::Connected;
@@ -26,7 +27,7 @@ use crate::features::system::Connected;
 fn fail(state: &mut AppState, what: &str, err: &ApiError) {
     if err.is_unauthorized() {
         state.conn.phase = ConnPhase::Unauthorized;
-        state.conn.last_error = Some("令牌失效（401），请重启守护进程".into());
+        state.conn.last_error = Some(ConnectionIssue::Unauthorized);
     }
     state.toast(ToastKind::Error, format!("{what}：{}", err.user_message()));
 }
@@ -39,6 +40,7 @@ pub fn connect(state: &mut AppState, res: Result<Connected, ApiError>, lease_gen
             let previous = state.client.as_ref().or(state.disconnected_client.as_ref());
             if previous.is_none_or(|previous| !previous.same_daemon(&c.client)) {
                 state.conn.daemon_generation = state.conn.daemon_generation.wrapping_add(1);
+                state.clear_daemon_transients();
             }
             state.disconnected_client = None;
             state.conn.phase = ConnPhase::Ready;
@@ -46,7 +48,7 @@ pub fn connect(state: &mut AppState, res: Result<Connected, ApiError>, lease_gen
             state.conn.daemon_version = Some(c.health.daemon_version.clone());
             state.conn.last_error = None;
             state.conn.latest_seq = c.health.latest_event_seq;
-            if state.lease_generation == lease_generation && !state.emergency_stop_pending && !state.reset_pending {
+            if state.lease_generation == lease_generation && !state.reset_pending {
                 state.set_lease(c.capabilities.desktop_lease.clone());
             }
             state.health = Some(c.health);
@@ -63,7 +65,22 @@ pub fn connect(state: &mut AppState, res: Result<Connected, ApiError>, lease_gen
             } else {
                 ConnPhase::Offline
             };
-            state.conn.last_error = Some(e.user_message());
+            let conn = &mut state.conn;
+            let mut issue = e.connection_issue();
+            // Show a launcher failure only during the initial missing-file
+            // retries (1 + 2 + 4 + 8 seconds). A later disconnection has a
+            // different cause, even if daemon.json has disappeared again.
+            if issue == ConnectionIssue::Missing
+                && conn.daemon_generation == 0
+                && conn.reconnect_attempts < 4
+            {
+                issue = match conn.last_error {
+                    None => crate::api::discovery::startup_issue().unwrap_or(issue),
+                    Some(hint @ (ConnectionIssue::Startup | ConnectionIssue::Storage | ConnectionIssue::Migration)) => hint,
+                    _ => issue,
+                };
+            }
+            conn.last_error = Some(issue);
             UiHint::None
         }
     }
@@ -111,22 +128,6 @@ pub fn lease(state: &mut AppState, res: Result<DesktopLeaseResponse, ApiError>) 
     }
 }
 
-/// The daemon's answer is presented immediately; no animation gate.
-pub fn emergency_stop(state: &mut AppState, res: Result<DesktopLeaseResponse, ApiError>) -> UiHint {
-    state.emergency_stop_pending = false;
-    match res {
-        Ok(r) => {
-            state.set_lease(r.lease);
-            state.toast(ToastKind::Warning, "急停已生效");
-            UiHint::None
-        }
-        Err(e) => {
-            fail(state, "急停提交失败", &e);
-            UiHint::None
-        }
-    }
-}
-
 pub fn reset_emergency_stop(
     state: &mut AppState,
     res: Result<DesktopLeaseResponse, ApiError>,
@@ -146,21 +147,11 @@ pub fn reset_emergency_stop(
 
 // ---- projects & chats --------------------------------------------------------------
 
-pub fn projects(
-    state: &mut AppState,
-    res: Result<ProjectsResponse, ApiError>,
-    select_default: bool,
-) -> UiHint {
+pub fn projects(state: &mut AppState, res: Result<ProjectsResponse, ApiError>) -> UiHint {
     match res {
         Ok(r) => {
+            // Opening a project is always an explicit navigation action.
             state.projects = r.projects;
-            if select_default
-                && state.nav.project_id.is_none()
-                && !state.nav.unassigned_only
-                && state.chat.chat_id.is_none()
-            {
-                state.nav.project_id = state.projects.first().map(|p| p.id.clone());
-            }
             UiHint::Instant
         }
         Err(e) => {
@@ -175,8 +166,13 @@ pub fn project_created(state: &mut AppState, res: Result<ProjectResponse, ApiErr
         Ok(r) => {
             state.projects.retain(|p| p.id != r.project.id);
             state.projects.push(r.project.clone());
-            state.nav.project_id = Some(r.project.id);
-            state.nav.unassigned_only = false;
+            if r.project.project_kind == crate::api::dto::ProjectKind::Work {
+                state.nav.work_project_id = Some(r.project.id);
+                state.nav.work_scope_project_only = true;
+            } else {
+                state.nav.project_id = Some(r.project.id);
+                state.nav.unassigned_only = false;
+            }
             state.toast(ToastKind::Success, "项目已创建");
             UiHint::Animated
         }
@@ -210,9 +206,12 @@ pub fn project_deleted(
     match res {
         Ok(r) => {
             state.projects.retain(|p| p.id != r.id);
+            if state.nav.work_project_id.as_deref() == Some(r.id.as_str()) {
+                state.nav.work_project_id = None;
+            }
             if state.nav.project_id.as_deref() == Some(r.id.as_str()) {
                 state.nav.project_id = None;
-                state.nav.unassigned_only = false;
+                state.nav.unassigned_only = true;
                 state.chat.select(None, None);
             }
             state.toast(ToastKind::Success, "项目已删除");
@@ -294,10 +293,21 @@ pub fn project_memory_deleted(
     }
 }
 
-pub fn chats(state: &mut AppState, res: Result<ChatsResponse, ApiError>) -> UiHint {
+pub fn chats(state: &mut AppState, res: Result<crate::features::chat::ChatPage, ApiError>) -> UiHint {
     match res {
         Ok(r) => {
-            state.chats = r.chats;
+            let selected = state.chat.chat_id.as_deref();
+            let mut chats = r.chats;
+            state.nav.chat_next_after = r.next_after_id;
+            state.nav.chat_legacy_partial = r.legacy_partial;
+            if let Some(id) = selected
+                && !chats.iter().any(|c| c.id == id)
+                && let Some(index) = state.chats.iter().position(|c| c.id == id)
+            {
+                chats.push(state.chats.swap_remove(index));
+                super::sidebar_order::order(&mut chats);
+            }
+            state.chats = chats;
             UiHint::Instant
         }
         Err(e) => {
@@ -312,6 +322,7 @@ pub fn chat_created(state: &mut AppState, res: Result<ChatResponse, ApiError>) -
         Ok(r) => {
             state.chats.retain(|c| c.id != r.chat.id);
             state.chats.push(r.chat.clone());
+            super::sidebar_order::order(&mut state.chats);
             state.chat.select(Some(r.chat.id), Some(r.chat.active_branch_id));
             state.chat.stale = true;
             UiHint::Animated
@@ -587,20 +598,53 @@ pub fn upload(
 
 // ---- works, diff, rollback ---------------------------------------------------------
 
+pub fn work_page(state: &mut AppState, result: Result<crate::features::works::WorkPage, ApiError>) -> UiHint {
+    install_works(state, result, false)
+}
+
+pub fn more_works(state: &mut AppState, result: Result<crate::features::works::WorkPage, ApiError>) -> UiHint {
+    install_works(state, result, true)
+}
+
+#[cfg(test)]
 pub fn works(state: &mut AppState, res: Result<WorksResponse, ApiError>) -> UiHint {
+    work_page(state, res.map(|rows| crate::features::works::WorkPage {
+        rows, next_after_id: None, compact: false, reduced: false,
+    }))
+}
+
+fn install_works(
+    state: &mut AppState,
+    res: Result<crate::features::works::WorkPage, ApiError>,
+    append: bool,
+) -> UiHint {
     state.works.loading = false;
+    let res = res.and_then(|response| {
+        if response.rows.works.iter().any(|w| !state.work_in_scope(w)) {
+            Err(ApiError::Invalid("Work 列表所属项目或会话不匹配".into()))
+        } else {
+            Ok(response)
+        }
+    });
     match res {
-        Ok(r) => {
-            if r.works.iter().any(|w| !state.work_in_scope(w)) {
-                return works(state, Err(ApiError::Invalid("Work 列表所属项目或会话不匹配".into())));
+        Ok(page) => {
+            if append {
+                state.works.append_page(page.rows.works, page.next_after_id);
+            } else {
+                state.works.first_page(page.rows.works, page.next_after_id, state.conn.resync_pending.is_some());
             }
-            state.works.replace_list(r.works, state.conn.resync_pending.is_some());
+            state.works.list_reduced = page.reduced;
             state.works.error = None;
             UiHint::Instant
         }
         Err(e) => {
             state.works.error = Some(e.user_message());
-            state.works.refresh.completed(&[], crate::app::state::now_ms());
+            if !append {
+                state.works.refresh.completed(&[], crate::app::state::now_ms());
+            } else if e.status() == Some(400) {
+                state.works.reset_cursor();
+                state.works.refresh.changed();
+            }
             fail(state, "Work 列表加载失败", &e);
             UiHint::None
         }
@@ -615,12 +659,19 @@ pub fn work_detail(state: &mut AppState, res: Result<WorkDetailResponse, ApiErro
             && state.work_in_scope(&r.work) =>
         {
             state.works.detail_failed = false;
+            if state.works.detail_too_large.take().is_some() || state.selected_work().is_none() {
+                state.works.refresh.request_diff();
+            }
             // Global approvals are owned by the pending queue and its SSE
             // events. A slower detail snapshot cannot resurrect a decision.
-            state.upsert_work(r.work);
+            state.works.apply_detail(r.work, r.independent_workflow == Some(true));
             UiHint::None
         }
         Ok(_) => UiHint::None,
+        Err(ApiError::ResponseTooLarge { limit }) => {
+            state.works.discard_oversized_detail(limit);
+            UiHint::Instant
+        }
         Err(e) => {
             fail(state, "Work 详情加载失败", &e);
             UiHint::None
@@ -649,17 +700,17 @@ pub fn work_injected(state: &mut AppState, res: Result<WorkInjectResponse, ApiEr
         Ok(r) if state.works.selected.as_ref() != Some(&r.work_id) => UiHint::None,
         Ok(r) => {
             state.toast(
-                ToastKind::Success,
+                if r.accepted { ToastKind::Info } else { ToastKind::Error },
                 if r.accepted {
-                    "已注入"
+                    "补充指令已入队"
                 } else {
-                    "注入未被接受"
+                    "本次补充指令未被接受"
                 },
             );
             UiHint::None
         }
         Err(e) => {
-            fail(state, "注入失败", &e);
+            fail(state, "补充指令发送失败", &e);
             UiHint::None
         }
     }
@@ -673,17 +724,17 @@ pub fn worker_controlled(
         Ok(r) if state.works.selected.as_ref() != Some(&r.work_id) => UiHint::None,
         Ok(r) => {
             state.toast(
-                ToastKind::Success,
+                if r.applied { ToastKind::Info } else { ToastKind::Error },
                 if r.applied {
-                    "已应用到 Worker"
+                    "执行者操作已入队"
                 } else {
-                    "未应用"
+                    "执行者操作未被接受"
                 },
             );
             UiHint::None
         }
         Err(e) => {
-            fail(state, "Worker 控制失败", &e);
+            fail(state, "执行者操作失败", &e);
             UiHint::None
         }
     }
@@ -768,6 +819,10 @@ pub fn rollback(state: &mut AppState, res: Result<WorkRollbackOutcome, ApiError>
                     ToastKind::Warning,
                     "回滚被 CAS 冲突阻止：文件已被其他改动覆盖",
                 );
+            } else if let Some(reason) = e.workspace_refusal() {
+                state.works.revoke_review();
+                state.works.refresh.changed();
+                state.toast(ToastKind::Warning, reason);
             } else if e.is_conflict() && matches!(e.code(),
                 Some("work_checkpoint_changed" | "work_rollback_conflicts_changed" | "work_workspace_review_required"))
             {
@@ -791,8 +846,13 @@ pub fn approvals(state: &mut AppState, res: Result<ApprovalsListResponse, ApiErr
             UiHint::None
         }
         Err(e) => {
-            state.approval_list_failed = true;
-            fail(state, "审批队列加载失败", &e);
+            let retrying = state.approval_retry.is_some();
+            state.approval_read_failed(&e);
+            if state.approval_retry.is_none() {
+                fail(state, "审批队列加载失败", &e);
+            } else if !retrying {
+                state.toast(ToastKind::Warning, "审批队列加载失败，将自动重试。也可手动刷新。");
+            }
             UiHint::None
         }
     }
@@ -828,9 +888,22 @@ pub fn approval_resolved(
 
 pub fn providers(state: &mut AppState, res: Result<ModelProvidersResponse, ApiError>) -> UiHint {
     state.models.loading = false;
+    state.models.providers_ready = res.is_ok();
     match res {
         Ok(r) => {
-            state.models.providers = r.providers;
+            if state.models.providers != r.providers {
+                // A second client can edit an endpoint during a test. Retire
+                // both in-flight and completed checks for changed records only.
+                let current = r.providers.iter().map(|p| (p.id.as_str(), p))
+                    .collect::<std::collections::HashMap<_, _>>();
+                for old in std::mem::take(&mut state.models.providers) {
+                    if current.get(old.id.as_str()).copied() != Some(&old) {
+                        state.models.test_results.remove(&old.id);
+                        state.invalidate_panel_read(&crate::app::panels::PanelRead::ProviderTest(old.id));
+                    }
+                }
+                state.models.providers = r.providers;
+            }
             state.models.error = None;
             UiHint::Instant
         }
@@ -886,24 +959,56 @@ pub fn provider_deleted(
 }
 
 pub fn provider_test(state: &mut AppState, res: Result<ProviderTestResult, ApiError>) -> UiHint {
+    use crate::api::dto::ModelProviderKind::{ImageGen, Llm, Search};
     match res {
-        Ok(r) => {
-            state
-                .models
-                .test_results
-                .insert(r.provider_id.clone(), r.clone());
+        Ok(mut r) => {
+            // Upstream messages can include request URLs, credentials and response bodies.
+            // Only store and display locally constructed feedback.
+            let label = match (r.kind, r.ok) {
+                (ImageGen, true) => "配置有效，已检查地址格式和启用状态，未生成图片",
+                (ImageGen, false) => "配置无效，请检查接口地址并启用供应商",
+                (Search, true) if r.message.ends_with(" returned 0 result(s)") => {
+                    "搜索请求成功，未返回结果，请核对结果字段"
+                }
+                (Search, true) => "搜索请求成功",
+                (Llm, true) => "连接成功",
+                (_, false) => {
+                    let detail = r.message.to_ascii_lowercase();
+                    if detail.contains("401") || detail.contains("403") {
+                        "请求被拒绝，请检查密钥和访问权限"
+                    } else if detail.contains("429") {
+                        "请求受限，请检查额度或稍后重试"
+                    } else if detail.contains("timeout") || detail.contains("timed out") {
+                        "请求超时，请检查网络和接口地址"
+                    } else if r.kind == Search {
+                        "搜索失败，请检查地址、密钥和返回格式"
+                    } else {
+                        "连接失败，请检查地址、密钥和模型 ID"
+                    }
+                }
+            };
+            r.message = if r.kind == ImageGen {
+                label.to_owned()
+            } else {
+                format!("{label} · {} ms", r.latency_ms)
+            };
             state.toast(
                 if r.ok {
                     ToastKind::Success
                 } else {
                     ToastKind::Warning
                 },
-                format!("连通性测试：{}", r.message),
+                r.message.clone(),
             );
+            state.models.test_results.insert(r.provider_id.clone(), r);
             UiHint::None
         }
         Err(e) => {
-            fail(state, "连通性测试失败", &e);
+            if e.is_unauthorized() {
+                state.conn.phase = ConnPhase::Unauthorized;
+                state.conn.last_error = Some(ConnectionIssue::Unauthorized);
+            }
+            state.toast(ToastKind::Warning, "未能完成供应商检查，请检查连接和配置");
             UiHint::None
         }
     }

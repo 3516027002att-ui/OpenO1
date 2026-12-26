@@ -80,3 +80,11 @@ pub fn delete_memory(
         &[("expected_version", expected_version.to_string())],
     )
 }
+
+pub fn chat_memories(client: &Client, project: &str) -> Result<crate::api::dto::ChatProjectMemoriesResponse, ApiError> {
+    client.get(&format!("/v1/projects/{project}/chat-memories"), &[])
+}
+
+pub fn forget_chat_memory(client: &Client, project: &str, memory: &str) -> Result<serde_json::Value, ApiError> {
+    client.delete(&format!("/v1/projects/{project}/chat-memories/{memory}"), &[])
+}

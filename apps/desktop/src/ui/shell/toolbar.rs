@@ -1,0 +1,559 @@
+//! Window commands and preferences share keyboard-accessible menu rows.
+use super::{
+    Layout, Root, Screen, go, new_chat, new_work, open_approvals, toggle_find, toggle_right,
+    toggle_sidebar, travel,
+};
+use crate::app::ConnPhase;
+use crate::ui::{icons, motion, sidebar, tokens, widgets};
+use rune::{Color, El, Tx, col, el, row, text};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Menu {
+    App,
+    Scope,
+    Preferences,
+}
+
+impl Menu {
+    fn title(self) -> &'static str {
+        match self {
+            Self::App => "OpenO1 菜单",
+            Self::Scope => "筛选与归档",
+            Self::Preferences => "偏好设置",
+        }
+    }
+}
+
+fn toggle(root: &mut Root, menu: Menu) {
+    root.ui.shell.menu = (root.ui.shell.menu != Some(menu)).then_some(menu);
+}
+
+pub(crate) fn preferences_menu(root: &mut Root) {
+    toggle(root, Menu::Preferences);
+}
+
+pub(crate) fn scope_menu(root: &mut Root) {
+    toggle(root, Menu::Scope);
+}
+
+fn brand(root: &Root, width: f32, layout: Layout, inset: f32) -> El {
+    let t = tokens::tokens();
+    let open = root.ui.shell.menu == Some(Menu::App);
+    let mut app = row()
+        .key("menu-App")
+        .role("button")
+        .label("OpenO1 菜单")
+        .help("OpenO1 菜单")
+        .has_popup(rune::HasPopup::Menu)
+        .expanded(open)
+        .focusable(true)
+        .items_center()
+        .h(36.0)
+        .px(7.0)
+        .gap(8.0)
+        .radius(9.0)
+        .hover(t.text.alpha(0.045))
+        .press(t.press_overlay)
+        .press_scale(motion::PRESS_SCALE)
+        .child(icons::icon("openo1", 28.0, t.accent_text))
+        .on_press(|root: &mut Root| toggle(root, Menu::App));
+    if layout.left > 0.0 {
+        app = app
+            .child(
+                text("OpenO1")
+                    .font(rune::TextStyle::new(18.0, 640.0).lh(26.0))
+                    .color(t.text),
+            )
+            .child(icons::icon("chevron-down", 12.0, t.text_tertiary));
+    }
+    row()
+        .w(width)
+        .h_full()
+        .items_center()
+        .fill(if layout.left > 0.0 {
+            t.sidebar_bg
+        } else {
+            t.bg
+        })
+        .pl(inset + 11.0)
+        .pr(12.0)
+        .child(app)
+        .child(el().grow(1.0))
+        .child(
+            icons::button(
+                "panel-left",
+                if layout.left > 0.0 {
+                    "收起侧栏"
+                } else {
+                    "展开侧栏"
+                },
+                move |root| toggle_sidebar(root, layout.drawer),
+            )
+            .key("chrome-sidebar")
+            .expanded(layout.left > 0.0),
+        )
+}
+
+pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) -> El {
+    let t = tokens::tokens();
+    let total = layout.left + layout.stage + layout.panel;
+    // Size the two sides of the switcher independently. Caption buttons,
+    // history, a long conversation title and badges must never move the tabs.
+    let leading = if layout.left > 0.0 {
+        layout.left
+    } else {
+        98.0 + insets.leading
+    };
+    let center = layout.left + layout.stage * 0.5;
+    let end = total - insets.trailing - 12.0;
+    let compact = center - leading < 236.0 || end - center < 242.0;
+    let tab = if compact { 66.0 } else { 88.0 };
+    let before = (center - leading - tab).max(0.0);
+    let after = (end - center - tab).max(0.0);
+    let history = &root.ui.shell.history;
+    let epoch = root.app.conn.daemon_generation;
+    let has_history = history.can_travel(false, epoch) || history.can_travel(true, epoch);
+    let mut left = row()
+        .key("chrome-leading")
+        .w(before)
+        .min_w(0.0)
+        .items_center()
+        .pl(if compact { 6.0 } else { 16.0 })
+        .pr(4.0)
+        .gap(if compact { 2.0 } else { 5.0 });
+    if has_history {
+        for (forward, name, label) in [
+            (false, "chevron-left", "后退"),
+            (true, "chevron-right", "前进"),
+        ] {
+            let enabled = history.can_travel(forward, epoch);
+            let button = icons::control(name, label, enabled).key(if forward {
+                "nav-forward"
+            } else {
+                "nav-back"
+            });
+            left = left.child(if enabled {
+                button.on_press(move |root: &mut Root, tx: &mut Tx| travel(root, forward, tx))
+            } else {
+                button
+            });
+        }
+    }
+    let branch_on_right = before < if has_history { 112.0 } else { 50.0 };
+    if !branch_on_right {
+        left = left.child(crate::ui::stage::context(root));
+    }
+    let closed = root.app.prefs.right_collapsed;
+    let in_chat = root.app.nav.screen == Screen::Chat && root.app.has_chat_surface();
+    let mut right = row()
+        .key("chrome-trailing")
+        .w(after)
+        .min_w(0.0)
+        .items_center()
+        .gap(4.0)
+        .child(el().grow(1.0).min_w(0.0));
+    let mut space = after - 42.0;
+    if layout.left == 0.0 {
+        space -= 64.0;
+    }
+    if in_chat {
+        if branch_on_right {
+            right = right.child(crate::ui::stage::branch_button(root));
+            space -= 32.0;
+        }
+        if root.app.prefs.compress_collapsed {
+            right = right.child(
+                icons::button("chevron-left", "展开压缩导航", |root| {
+                    root.app.prefs.compress_collapsed = false
+                })
+                .key("stage-navigation"),
+            );
+            space -= 32.0;
+        }
+        if space >= 36.0 && (space >= 68.0 || root.app.visible_approvals().is_empty()) {
+            right = right.child(
+                icons::button("search", "在对话内查找", toggle_find)
+                    .key("stage-find")
+                    .expanded(root.ui.find_open),
+            );
+            space -= 32.0;
+        }
+    }
+    let approvals = root.app.visible_approvals().len();
+    let failed = root.app.approval_list_failed && root.app.conn.phase == ConnPhase::Ready;
+    if approvals > 0 || failed {
+        let label = if failed {
+            "审批待核对".to_owned()
+        } else {
+            format!("待审批  {approvals}")
+        };
+        let full = space >= 110.0 && approvals < 1000;
+        let button = if full {
+            widgets::button_tx(&label, widgets::Tone::Ghost, open_approvals).h(28.0)
+        } else {
+            row()
+                .role("button")
+                .label(&label)
+                .focusable(true)
+                .size(28.0, 28.0)
+                .radius(8.0)
+                .center()
+                .hover(t.warn.alpha(0.2))
+                .press(t.press_overlay)
+                .press_scale(motion::PRESS_SCALE)
+                .child(icons::icon("verify", 17.0, t.warn))
+                .on_press(open_approvals)
+        }
+        .key("chrome-approvals")
+        .help(&label)
+        .fill(t.bg.mix(t.warn, 0.12));
+        if space >= 32.0 {
+            right = right.child(button);
+            space -= if full { 110.0 } else { 32.0 };
+        } else {
+            // Caption buttons can take the entire trailing edge. Let the
+            // leading title shrink instead of moving the centered switcher.
+            left = left.child(button);
+        }
+    }
+    if layout.left == 0.0 {
+        right = right
+            .child(if root.app.nav.screen == Screen::Work {
+                icons::control("compose", "新建任务", true)
+                    .key("chrome-compose")
+                    .on_press(new_work)
+            } else {
+                icons::button("compose", "新对话", new_chat).key("chrome-compose")
+            })
+            .child(
+                icons::button("settings", "偏好设置", preferences_menu).key("chrome-preferences"),
+            );
+    }
+    let label = if closed {
+        "打开工作面板"
+    } else {
+        "关闭工作面板"
+    };
+    let mut panel = row()
+        .key("stage-panel")
+        .role("button")
+        .focusable(true)
+        .expanded(!closed)
+        .label(label)
+        .help(format!("{label}   Ctrl + \\"))
+        .items_center()
+        .h(32.0)
+        .px(8.0)
+        .gap(7.0)
+        .radius(8.0)
+        .hover(t.text.alpha(0.055))
+        .press(t.press_overlay)
+        .press_scale(motion::PRESS_SCALE)
+        .fill(if closed {
+            Color::TRANSPARENT
+        } else {
+            t.accent_soft
+        })
+        .child(icons::icon(
+            "panel-right",
+            17.0,
+            if closed {
+                t.text_secondary
+            } else {
+                t.accent_text
+            },
+        ))
+        .on_press(toggle_right);
+    if closed && space >= 68.0 {
+        panel = panel.child(
+            text("工作面板")
+                .font(rune::TextStyle::new(13.0, 450.0))
+                .color(t.text_secondary),
+        );
+    }
+    let nav = row()
+        .key("stage-header")
+        .h_full()
+        .items_center()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(left)
+        .child(crate::ui::stage::mode_switch(root, tab, compact))
+        .child(right.child(panel));
+    row()
+        .key("chrome")
+        .w_full()
+        .h(tokens::CHROME_H)
+        .window_drag()
+        .pr(insets.trailing + 12.0)
+        .items_center()
+        .fill(t.bg)
+        .child(brand(root, leading, layout, insets.leading))
+        .child(nav)
+}
+
+fn item(
+    icon: &'static str,
+    label: &'static str,
+    shortcut: &'static str,
+    action: impl Fn(&mut Root, &mut Tx) + 'static,
+) -> El {
+    let t = tokens::tokens();
+    row()
+        .role("menuitem")
+        .label(label)
+        .focusable(true)
+        .w_full()
+        .h(32.0)
+        .radius(8.0)
+        .px(10.0)
+        .items_center()
+        .gap(10.0)
+        .hover(t.sidebar_bg)
+        .press(t.press_overlay)
+        .press_scale(motion::PRESS_SCALE)
+        .child(icons::icon(icon, 16.0, t.text_secondary))
+        .child(text(label).font(tokens::body()).color(t.text).grow(1.0))
+        .child(widgets::caption(shortcut))
+        .on_press(move |root: &mut Root, tx: &mut Tx| {
+            root.ui.shell.menu = None;
+            action(root, tx);
+        })
+}
+
+pub(super) fn popup(
+    root: &Root,
+    menu: Menu,
+    layout: Layout,
+    insets: rune::ChromeInsets,
+    height: f32,
+) -> El {
+    let t = tokens::tokens();
+    let mut popup = col()
+        .key(format!("popup-{menu:?}"))
+        .role("menu")
+        .label(menu.title())
+        .w(220.0)
+        .padding(6.0)
+        .gap(1.0)
+        .radius(12.0)
+        .fill(t.card)
+        .border(1.0, t.separator)
+        .hit()
+        .raise()
+        .modal(true, |root: &mut Root| root.ui.shell.menu = None);
+    if !tokens::display_preferences().reduced_transparency() {
+        popup = popup.shadow(5.0, 20.0, t.text.alpha(0.09));
+    }
+    popup = match menu {
+        Menu::Preferences if layout.left > 0.0 => popup.pin(Some(10.0), None, None, Some(52.0)),
+        Menu::Preferences => popup.pin(
+            None,
+            Some(tokens::CHROME_H),
+            Some(insets.trailing + 10.0),
+            None,
+        ),
+        Menu::Scope => popup
+            .anchored_fit("sidebar-filter", rune::Side::Bottom, rune::Align::End, 4.0)
+            .focus_return("sidebar-filter"),
+        Menu::App => popup
+            .max_h((height - tokens::CHROME_H - 8.0).max(0.0))
+            .min_h(0.0)
+            .pin(
+                Some(insets.leading + 12.0),
+                Some(tokens::CHROME_H - 3.0),
+                None,
+                None,
+            )
+            .focus_return("menu-App"),
+    };
+    let mut rows = Vec::with_capacity(19);
+    match menu {
+        Menu::App => {
+            let work = root.app.nav.screen == Screen::Work;
+            rows.push(item(
+                "compose",
+                "新对话",
+                if work { "" } else { "Ctrl + N" },
+                |root, _| new_chat(root),
+            ));
+            rows.push(item(
+                "clock",
+                if root.app.nav.temporary {
+                    "结束临时聊天"
+                } else {
+                    "临时聊天"
+                },
+                "",
+                |root, _| super::temporary_chat(root),
+            ));
+            rows.push(item(
+                "layers",
+                "新建任务",
+                if work { "Ctrl + N" } else { "" },
+                new_work,
+            ));
+            rows.push(item("folder-plus", "新建项目", "", sidebar::new_project));
+            rows.push(widgets::divider());
+            rows.push(item(
+                "search",
+                if work { "查找任务" } else { "查找会话" },
+                "Ctrl + K",
+                sidebar::search,
+            ));
+            if root.app.nav.screen == Screen::Chat {
+                if root.app.has_chat_surface() {
+                    rows.push(item("search", "对话内查找", "Ctrl + F", |root, _| {
+                        toggle_find(root)
+                    }));
+                }
+                rows.push(item("capture", "截图", "", |root, _| {
+                    root.ui.screenshot_menu_open = true
+                }));
+            }
+            rows.push(widgets::divider());
+            rows.push(item(
+                "panel-left",
+                "切换侧栏",
+                "Ctrl + B",
+                move |root, _| toggle_sidebar(root, layout.drawer),
+            ));
+            rows.push(item(
+                "panel-right",
+                "切换工作面板",
+                "Ctrl + \\",
+                |root, _| toggle_right(root),
+            ));
+            rows.push(item("keyboard", "键盘快捷键", "?", |root, _| {
+                root.ui.shortcuts_open = true
+            }));
+            rows.push(item("settings", "设置", "Ctrl + ,", |root, tx| {
+                go(root, Screen::Settings, tx)
+            }));
+            #[cfg(windows)]
+            if crate::tray::available(root) {
+                use crate::tray;
+                let busy = root.ui.service_busy;
+                rows.push(widgets::divider());
+                rows.push(item("service", "服务状态", "", tray::status));
+                rows.push(
+                    item("refresh-cw", "重启本机服务", "", tray::restart)
+                        .disabled(busy),
+                );
+                rows.push(
+                    item("hide-to-tray", "隐藏到托盘", "Alt + F4", |root, _| {
+                        tray::hide(root);
+                    })
+                    .help("单击托盘图标或再次启动 OpenO1 即可恢复窗口"),
+                );
+                rows.push(
+                    item("x", "仅退出桌面端", "", |root, _| {
+                        if !root.ui.service_busy && let Some(handle) = &root.ui.handle {
+                            handle.request_quit();
+                        }
+                    })
+                    .help("保留本机服务和正在运行的任务")
+                    .disabled(busy),
+                );
+                rows.push(
+                    item("power", "完全退出", "", tray::quit)
+                        .help("关闭桌面应用并停止本机服务")
+                        .disabled(busy),
+                );
+            }
+        }
+        Menu::Scope => {
+            if root.app.nav.screen == Screen::Work {
+                let selected = root.app.nav.sidebar_project().is_none()
+                    && root.app.work_chat_filter().is_none();
+                rows.push(
+                    item(
+                        if selected { "check" } else { "work" },
+                        "全部任务",
+                        "",
+                        |root, _| super::select_work_scope(root, None, true),
+                    )
+                    .key("scope-all-works")
+                    .checked(selected),
+                );
+            } else {
+                for (label, key, unassigned) in [
+                    ("未归入项目的聊天", "scope-unassigned", true),
+                    ("全部会话", "scope-all", false),
+                ] {
+                    let selected = root.app.nav.project_id.is_none()
+                        && root.app.nav.unassigned_only == unassigned;
+                    rows.push(
+                        item(
+                            if selected { "check" } else { "chat" },
+                            label,
+                            "",
+                            move |root, _| super::select_scope(root, None, unassigned),
+                        )
+                        .key(key)
+                        .checked(selected),
+                    );
+                }
+            }
+            rows.push(widgets::divider());
+            rows.push(
+                item(
+                    "archive",
+                    if root.app.nav.include_archived {
+                        "隐藏已归档"
+                    } else {
+                        "显示已归档"
+                    },
+                    "",
+                    |root, _| sidebar::toggle_archived(root),
+                )
+                .key("scope-archived")
+                .checked(root.app.nav.include_archived),
+            );
+        }
+        Menu::Preferences => {
+            for (name, label, page, key) in [
+                ("memory", "记忆", Screen::Memory, "screen-memory"),
+                ("model", "模型", Screen::Models, "screen-models"),
+                ("settings", "设置", Screen::Settings, "screen-settings"),
+            ] {
+                rows.push(
+                    item(
+                        name,
+                        label,
+                        if page == Screen::Settings {
+                            "Ctrl + ,"
+                        } else {
+                            ""
+                        },
+                        move |root, tx| go(root, page, tx),
+                    )
+                    .key(key)
+                    .checked(root.app.nav.screen == page),
+                );
+            }
+        }
+    }
+    let entries = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, entry)| motion::popover_item(entry, i));
+    if menu == Menu::App {
+        let mut list = col()
+            .key("app-menu-actions")
+            .w_full()
+            .min_h(0.0)
+            .shrink()
+            .gap(1.0)
+            .scroll(rune::ScrollSpec { stick_bottom: false });
+        for entry in entries {
+            list = list.child(entry);
+        }
+        popup = popup.child(list);
+    } else {
+        for entry in entries {
+            popup = popup.child(entry);
+        }
+    }
+    motion::popover(popup)
+}

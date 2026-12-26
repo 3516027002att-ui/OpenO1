@@ -2,7 +2,7 @@
 //! include it in diagnostics, or rebuild it from historical REST responses.
 use std::collections::{HashMap, VecDeque};
 
-const TURN_BYTES: usize = 256 * 1024;
+const TURN_BYTES: usize = openo1_protocol::event::REASONING_DISPLAY_BYTES;
 const RECENT_BYTES: usize = 1024 * 1024;
 const RECENT_TURNS: usize = 32;
 
@@ -10,6 +10,8 @@ const RECENT_TURNS: usize = 32;
 pub struct Reasoning {
     text: String,
     chars: usize,
+    visible: bool,
+    separate: bool,
     pub incomplete: bool,
     truncated: bool,
     pub expanded: bool,
@@ -32,7 +34,25 @@ impl Reasoning {
         }
     }
 
+    pub fn end_step(&mut self) {
+        self.separate = self.visible;
+    }
+
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
+
     pub fn append(&mut self, delta: &str) {
+        if self.truncated || delta.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.separate) {
+            self.push("\n\n");
+        }
+        self.push(delta);
+    }
+
+    fn push(&mut self, delta: &str) {
         if self.truncated {
             return;
         }
@@ -51,6 +71,7 @@ impl Reasoning {
                 .clamp(64, TURN_BYTES);
             self.text.reserve_exact(target - self.text.len());
         }
+        self.visible |= !part.trim().is_empty();
         self.chars += part.chars().count();
         self.text.push_str(part);
     }
@@ -67,7 +88,7 @@ impl Reasoning {
         if self.truncated {
             Some("思考过程不完整（已达到显示上限）")
         } else if self.incomplete {
-            Some("思考过程不完整（连接中断）")
+            Some("仅收到部分思考内容")
         } else {
             None
         }
@@ -96,7 +117,7 @@ pub struct RecentReasoning {
 impl RecentReasoning {
     pub fn remember(&mut self, turn: String, reasoning: Reasoning, awaiting_terminal: bool) {
         self.awaiting_terminal = false;
-        if turn.is_empty() || (!reasoning.incomplete && reasoning.text.trim().is_empty()) {
+        if turn.is_empty() || (!reasoning.incomplete && !reasoning.visible()) {
             return;
         }
         // A late duplicate lifecycle event cannot replace a known disclosure.

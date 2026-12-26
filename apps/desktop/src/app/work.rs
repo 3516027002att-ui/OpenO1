@@ -1,6 +1,6 @@
 //! Work selection and request ordering stay independent of Rune and HTTP.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::api::dto::{
     PlanItemArg, TokenUsage, WorkDiffSummary, WorkRecord, WorkRollbackOutcome,
@@ -8,6 +8,8 @@ use crate::api::dto::{
 use crate::app::AppState;
 
 pub mod injection;
+pub(crate) mod transcript;
+pub(crate) mod progress;
 mod refresh;
 mod receipts;
 mod review;
@@ -39,32 +41,75 @@ pub struct WorkerEntry {
     pub summary: Option<String>,
 }
 
+/// Only public completions observed for the selection. Worker call IDs can
+/// collide, so use the ordered event sequence, not the model's call ID.
+#[derive(Debug, Clone)]
+pub struct WorkToolReceipt {
+    pub seq: u64,
+    pub name: String,
+    pub success: bool,
+    pub duration_ms: u64,
+    pub output_preview: String,
+    pub expanded: bool,
+}
+
+pub use openo1_protocol::{WorkCommandEvent as CommandEvent, is_shell_command as is_shell};
+
+// The daemon owns history. Keep only a screenful of fallback receipts while
+// disconnected or talking to a legacy host, even for indefinitely long runs.
+pub(crate) const COMMAND_PAGE: usize = 64;
+
+#[derive(Default, Debug, Clone)]
+pub struct CommandTail {
+    pub events: VecDeque<CommandEvent>,
+    pub clipped: bool,
+}
+
+impl CommandTail {
+    pub fn push(&mut self, event: CommandEvent) {
+        if self.events.len() >= COMMAND_PAGE {
+            self.events.pop_front();
+            self.clipped = true;
+        }
+        self.events.push_back(event);
+    }
+
+    pub fn clear(&mut self) {
+        self.events.clear();
+        self.clipped = false;
+    }
+}
+
+/// A Chat may stay open while the inspector shows all tasks in a project.
+/// Keep the selection and the optional HTTP parent filter independent.
+pub(crate) fn parent_filter(chat: Option<&str>, project_only: bool) -> Option<&str> {
+    chat.filter(|_| !project_only)
+}
+
+impl crate::app::state::Nav {
+    // Callers taking a mutable borrow of WorkView can still compute the
+    // same scope as the HTTP request from disjoint navigation fields.
+    pub(crate) fn work_parent<'a>(&self, chat_id: Option<&'a str>) -> Option<&'a str> {
+        parent_filter(chat_id, self.work_scope_project_only || self.temporary)
+    }
+}
+
 impl AppState {
     pub fn work_chat_filter(&self) -> Option<&str> {
-        if self.nav.work_scope_project_only {
-            None
-        } else {
-            self.chat.chat_id.as_deref()
-        }
+        self.nav.work_parent(self.chat.chat_id.as_deref())
+    }
+
+    pub fn work_draft_owner(&self) -> (Option<String>, Option<String>) {
+        (self.nav.work_project().clone(), self.work_chat_filter().map(str::to_owned))
     }
 
     pub fn work_in_scope(&self, work: &WorkRecord) -> bool {
-        let project = if self.nav.work_scope_project_only && self.nav.project_id.is_none() {
-            None
-        } else {
-            self.nav.project_id.as_deref()
-        };
-        work_belongs(work, project, self.work_chat_filter())
+        work_belongs(work, self.nav.work_project().as_deref(), self.work_chat_filter())
     }
 
     pub fn load_works_command(&self) -> crate::app::Command {
-        let project_id = if self.nav.work_scope_project_only && self.nav.project_id.is_none() {
-            None
-        } else {
-            self.nav.project_id.clone()
-        };
         crate::app::Command::LoadWorks {
-            project_id,
+            project_id: self.nav.work_project().clone(),
             parent_chat_id: self.work_chat_filter().map(str::to_owned),
         }
     }
@@ -85,9 +130,14 @@ pub struct WorkView {
     start_generation: u64,
     rollback_generation: u64,
     reviewed: Option<crate::api::dto::ReviewedCheckpoint>,
+    workflow: Option<review::WorkflowCheckpoint>,
     review_hints: HashSet<String>,
     phase_times: HashMap<String, u64>,
     pub list: Vec<WorkRecord>,
+    pub list_reduced: bool,
+    pub next_after_id: Option<String>,
+    extended: bool,
+    pub detail_too_large: Option<u64>,
     pub selected: Option<String>,
     pub detail: Option<WorkRecord>,
     pub detail_loading: bool,
@@ -96,12 +146,18 @@ pub struct WorkView {
     pub diff_loading: bool,
     pub diff_error: Option<String>,
     pub live_usage: Option<TokenUsage>,
+    pub(crate) transcript: transcript::Live,
+    pub(crate) pending_start: Option<transcript::PendingStart>,
+    pub(crate) progress: progress::ProgressCache,
     pub conflict: Option<RollbackPrompt>,
     pending_rollback: Option<std::sync::Arc<receipts::Submission>>,
     notices: HashMap<String, Vec<RollbackNotice>>,
     pub last_rollback: Option<WorkRollbackOutcome>,
     pub plan: Vec<PlanItemArg>,
+    pub plan_explanation: Option<String>,
     pub evidence: Vec<String>,
+    pub tool_receipts: VecDeque<WorkToolReceipt>,
+    pub command_events: CommandTail,
     pub workers: BTreeMap<String, WorkerEntry>,
     pub loading: bool,
     pub error: Option<String>,
@@ -120,7 +176,8 @@ pub enum Request {
 }
 
 /// A single-use callback may update only the selection that started it.
-/// A list belongs to the Chat regardless of which row is currently open.
+/// A list belongs to the actual project and optional parent filter. A hidden
+/// temporary Chat is never a Work parent, even if it has a selected ID.
 #[derive(Debug)]
 pub struct WorkTicket {
     kind: Request,
@@ -136,8 +193,8 @@ impl WorkTicket {
     pub fn current(&self, state: &AppState) -> bool {
         let view = &state.works;
         state.conn.resync_pending.is_none()
-            && state.nav.project_id == self.project_id
-            && state.chat.chat_id == self.chat_id
+            && *state.nav.work_project() == self.project_id
+            && state.work_chat_filter() == self.chat_id.as_deref()
             && state.nav.work_scope_project_only == self.work_scope_project_only
             && self.generation == view.generation(self.kind)
             && (self.kind == Request::List
@@ -155,14 +212,27 @@ impl WorkTicket {
 }
 
 impl WorkView {
+    pub fn observe_tool(&mut self, receipt: WorkToolReceipt) {
+        // This is a short, local tail, never an estimate of the total count.
+        const MAX_RECEIPTS: usize = 8;
+        if self.tool_receipts.len() == MAX_RECEIPTS {
+            self.tool_receipts.pop_front();
+        }
+        self.tool_receipts.push_back(receipt);
+    }
+
     pub fn selection_generation(&self) -> u64 {
         self.selection
     }
 
     pub fn clear_for_chat(&mut self) {
         self.injections.active.interrupt();
+        self.transcript.park();
         *self = Self {
             injections: std::mem::take(&mut self.injections),
+            transcript: std::mem::take(&mut self.transcript),
+            // Independent of selection. Lookup checks the Work, project and parent.
+            progress: std::mem::take(&mut self.progress),
             writes: std::mem::take(&mut self.writes),
             review_hints: std::mem::take(&mut self.review_hints),
             notices: std::mem::take(&mut self.notices),
@@ -184,11 +254,17 @@ impl WorkView {
         {
             self.phase_times.remove(old_id);
         }
+        if !self.transcript.for_task(&work_id) {
+            self.transcript = Default::default();
+        }
         self.selected = Some(work_id);
+        self.progress.restore(self.list.iter().find(|w| self.selected.as_ref() == Some(&w.id)));
         self.reviewed = None;
+        self.workflow = None;
         self.detail = None;
         self.detail_loading = false;
         self.detail_failed = false;
+        self.detail_too_large = None;
         self.diff = None;
         self.diff_loading = false;
         self.diff_error = None;
@@ -197,7 +273,10 @@ impl WorkView {
         self.refresh.forget_diff();
         self.last_rollback = None;
         self.plan.clear();
+        self.plan_explanation = None;
         self.evidence.clear();
+        self.tool_receipts.clear();
+        self.command_events.clear();
         self.workers.clear();
         self.dismiss_conflict();
     }
@@ -205,6 +284,9 @@ impl WorkView {
     /// A recovery barrier invalidates callbacks, including a pending force
     /// confirmation, even if the selected Work ID has not changed.
     pub fn invalidate_requests(&mut self) {
+        self.workflow = None;
+        self.transcript.interrupt();
+        self.pending_start = None;
         self.injections.active.interrupt();
         self.selection = self.selection.wrapping_add(1);
         self.list_generation = self.list_generation.wrapping_add(1);
@@ -217,6 +299,32 @@ impl WorkView {
         self.revoke_review();
         self.diff = None;
         self.dismiss_conflict();
+    }
+
+    pub fn discard_oversized_detail(&mut self, limit: u64) {
+        self.workflow = None;
+        self.transcript = Default::default();
+        self.detail_too_large = Some(limit);
+        self.detail = None;
+        self.control_generation = self.control_generation.wrapping_add(1);
+        self.workers.clear();
+        self.plan.clear();
+        self.plan_explanation = None;
+        self.evidence.clear();
+        self.tool_receipts.clear();
+        self.command_events.clear();
+        self.live_usage = None;
+        self.diff_error = None;
+        self.last_rollback = None;
+        self.detail_loading = false;
+        self.detail_failed = true;
+        self.diff_generation = self.diff_generation.wrapping_add(1);
+        self.diff_loading = false;
+        self.diff = None;
+        self.revoke_review();
+        self.dismiss_conflict();
+        self.refresh.forget_diff();
+        self.refresh.forget_detail();
     }
 
     pub fn dismiss_conflict(&mut self) {
@@ -246,6 +354,23 @@ impl WorkView {
         work_id: Option<&str>,
     ) -> Option<WorkTicket> {
         self.begin_scoped(kind, project_id, chat_id, false, work_id)
+    }
+
+    /// A continuation must not displace a list refresh or consume queued SSE
+    /// changes. The shared generation also invalidates it on scope changes.
+    pub(crate) fn begin_more(
+        &mut self,
+        project_id: Option<&str>,
+        chat_id: Option<&str>,
+        project_only: bool,
+    ) -> Option<WorkTicket> {
+        if self.loading || self.next_after_id.is_none() {
+            return None;
+        }
+        self.list_generation = self.list_generation.wrapping_add(1);
+        self.loading = true;
+        self.error = None;
+        Some(self.ticket_scoped(Request::List, project_id, chat_id, project_only))
     }
 
     pub fn begin_scoped(
@@ -328,7 +453,7 @@ impl WorkView {
         WorkTicket {
             kind,
             project_id: project_id.map(str::to_owned),
-            chat_id: chat_id.map(str::to_owned),
+            chat_id: parent_filter(chat_id, work_scope_project_only).map(str::to_owned),
             work_scope_project_only,
             selection: self.selection,
             generation: self.generation(kind),
@@ -370,7 +495,24 @@ impl WorkView {
         row: &mut WorkRecord,
         incoming: WorkRecord,
     ) {
-        if incoming.updated_at_ms < row.updated_at_ms {
+        if incoming.permission_revision < row.permission_revision
+            || (incoming.permission_revision == row.permission_revision
+                && incoming.updated_at_ms < row.updated_at_ms)
+        {
+            return;
+        }
+        if incoming.compact && !row.compact
+                && incoming.updated_at_ms == row.updated_at_ms
+                && incoming.status == row.status
+                && incoming.phase == row.phase
+                && incoming.checkpoint_seq == row.checkpoint_seq
+                && incoming.checkpoint_sha256 == row.checkpoint_sha256
+                && incoming.permission_tier == row.permission_tier
+                && incoming.max_permission_tier == row.max_permission_tier
+                && incoming.permission_revision == row.permission_revision
+        {
+            // Sidebar preferences are independent of execution timestamps.
+            row.pinned = incoming.pinned;
             return;
         }
         let mut next = incoming;
@@ -385,60 +527,138 @@ impl WorkView {
         *row = next;
     }
 
+    pub(crate) fn first_page(
+        &mut self,
+        list: Vec<WorkRecord>,
+        next_after_id: Option<String>,
+        recovering: bool,
+    ) {
+        // Keep the tail on background refresh only if it still overlaps the
+        // new head. A gap requires a fresh cursor rather than skipped rows.
+        self.extended = self.extended && !recovering && next_after_id.as_ref()
+            .is_some_and(|id| self.list.iter().any(|row| &row.id == id));
+        if !self.extended {
+            self.next_after_id = next_after_id;
+        }
+        self.replace_list(list, recovering);
+    }
+
+    pub(crate) fn append_page(&mut self, rows: Vec<WorkRecord>, next_after_id: Option<String>) {
+        // Existing rows may have been updated via SSE, an independent detail
+        // request, or a write. Never replace them with an older list snapshot.
+        // Index only the incoming page to keep scratch space O(page size).
+        let mut new_ids: HashSet<_> = rows.iter().map(|row| row.id.clone()).collect();
+        for row in &self.list {
+            new_ids.remove(&row.id);
+        }
+        self.list.extend(rows.into_iter().filter(|row| new_ids.remove(&row.id)));
+        super::sidebar_order::order(&mut self.list);
+        self.next_after_id = next_after_id;
+        self.extended = true;
+    }
+
+    pub(crate) fn pinned(&mut self, id: &str, pinned: bool) {
+        if let Some(detail) = self.detail.as_mut().filter(|w| w.id == id) {
+            detail.pinned = pinned;
+        }
+        let retained = super::sidebar_order::repin(&mut self.list, &mut self.next_after_id, id, pinned);
+        if self.loading || !retained {
+            // A list read begun before PATCH can otherwise revert the pin.
+            self.list_generation = self.list_generation.wrapping_add(1);
+            self.loading = false;
+            self.refresh.changed();
+        }
+    }
+
+    pub(crate) fn reset_cursor(&mut self) {
+        self.next_after_id = None;
+        self.extended = false;
+    }
+
     pub fn replace_list(&mut self, mut list: Vec<WorkRecord>, recovering: bool) {
         let prior = self.review_state();
         if recovering {
             self.revoke_review();
+            self.workflow = None;
             self.phase_times.clear();
+            self.progress.clear();
             self.detail = None;
             self.diff = None;
             self.last_rollback = None;
             self.live_usage = None;
             self.plan.clear();
+            self.plan_explanation = None;
             self.evidence.clear();
+            self.tool_receipts.clear();
+            self.command_events.clear();
             self.workers.clear();
         } else {
-            let mut prior: HashMap<_, _> = std::mem::take(&mut self.list)
-                .into_iter()
-                .map(|row| (row.id.clone(), row))
-                .collect();
-            let mut found = false;
-            for item in &mut list {
-                if let Some(old) = prior.remove(&item.id) {
-                    let next = std::mem::replace(item, old);
-                    Self::merge_record(&mut self.phase_times, item, next);
-                }
-                if self.selected.as_ref() == Some(&item.id) {
-                    found = true;
-                    self.detail = Some(item.clone());
+            // Index only the new head. Retain any previously paged tail in
+            // its existing order without cloning full records or result JSON.
+            let mut head = list.iter().enumerate()
+                .map(|(i, row)| (row.id.clone(), i)).collect::<HashMap<_, _>>();
+            let old = std::mem::take(&mut self.list);
+            for row in old {
+                if let Some(index) = head.remove(&row.id) {
+                    let item = &mut list[index];
+                    let incoming = std::mem::replace(item, row);
+                    Self::merge_record(&mut self.phase_times, item, incoming);
+                } else if self.extended {
+                    list.push(row);
+                } else if self.selected.as_ref() != Some(&row.id) {
+                    self.phase_times.remove(&row.id);
                 }
             }
-            // GET /works is capped. An older selection can fall off the
-            // returned page precisely when new child Works are created.
             if let Some(id) = self.selected.as_deref() {
-                self.refresh.listed(id, found);
-            }
-            for removed in prior.keys() {
-                if self.selected.as_ref() != Some(removed) {
-                    self.phase_times.remove(removed);
+                let row = list.iter().find(|item| item.id == id);
+                self.refresh.listed(id, row.is_some_and(|item| !item.compact));
+                if let Some(item) = row.filter(|_| self.detail_too_large.is_none()) {
+                    if !item.compact {
+                        self.detail = Some(item.clone());
+                    } else if self.detail.as_ref().is_some_and(|detail| {
+                        detail.updated_at_ms < item.updated_at_ms || detail.status != item.status
+                            || detail.phase != item.phase || detail.checkpoint_seq != item.checkpoint_seq
+                            || detail.checkpoint_sha256 != item.checkpoint_sha256
+                            || detail.permission_tier != item.permission_tier
+                            || detail.max_permission_tier != item.max_permission_tier
+                            || detail.permission_revision != item.permission_revision
+                    }) {
+                        self.detail = None;
+                        self.refresh.request_detail();
+                    }
                 }
             }
         }
         self.refresh.completed(&list, crate::app::state::now_ms());
         self.list = list;
+        self.progress.restore(self.detail.as_ref());
+        if let Some(work) = &self.detail {
+            self.transcript.reconcile(work);
+        }
         self.check_review_state(prior);
     }
 
-    pub fn upsert(&mut self, work: WorkRecord) {
+    pub fn upsert(&mut self, mut work: WorkRecord) {
         let prior = (self.selected.as_ref() == Some(&work.id)).then(|| self.review_state()).flatten();
         let row = if let Some(row) = self.list.iter_mut().find(|row| row.id == work.id) {
+            // A detail or execution reply can predate a pin receipt. Only
+            // list snapshots and validated pin writes change its placement.
+            work.pinned = row.pinned;
             Self::merge_record(&mut self.phase_times, row, work);
             row
         } else {
             self.list.push(work);
             self.list.last_mut().expect("a Work was just appended")
         };
-        if self.selected.as_ref() == Some(&row.id) {
+        if self.selected.as_ref() == Some(&row.id) && self.detail_too_large.is_none() {
+            if row.compact {
+                // A newer summary overtook this detail request. Fetch again
+                // without turning the incomplete row into a writable detail.
+                self.refresh.request_detail();
+                return;
+            }
+            self.progress.restore(Some(row));
+            self.transcript.reconcile(row);
             self.detail = Some(row.clone());
             self.check_review_state(prior);
         }
@@ -465,6 +685,29 @@ mod tests {
             "created_at_ms": 1, "updated_at_ms": updated_at_ms
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn sidebar_contract_unpinning_a_cursor_keeps_all_rows_and_archive_groups() {
+        let mut view = WorkView::default();
+        let mut early = row("early", 2);
+        let mut last = row("cursor", 1);
+        early.pinned = true;
+        last.pinned = true;
+        view.first_page(vec![early, last], Some("cursor".into()), false);
+        view.pinned("cursor", false);
+        assert_eq!(view.next_after_id.as_deref(), Some("early"));
+        let mut archived = row("archived", 9);
+        archived.archived = true;
+        archived.pinned = true;
+        view.append_page(vec![row("new", 5), row("cursor", 1), archived], None);
+        let ids = |v: &WorkView| v.list.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&view), ["early", "new", "cursor", "archived"]);
+        view.pinned("early", false);
+        assert_eq!(ids(&view), ["new", "early", "cursor", "archived"]);
+        view.pinned("cursor", true);
+        view.upsert(row("cursor", 1));
+        assert!(view.list[0].pinned && view.list[0].id == "cursor");
     }
 
     fn selected() -> AppState {
@@ -577,6 +820,7 @@ mod tests {
             Ok(WorkDetailResponse {
                 work: row("A", 11),
                 pending_approvals: vec![approval],
+                independent_workflow: None,
             }),
         );
         assert!(state.approvals.is_empty());
@@ -597,6 +841,7 @@ mod tests {
             Ok(WorkDetailResponse {
                 work: row("B", 66),
                 pending_approvals: vec![],
+                independent_workflow: None,
             }),
         );
         assert_eq!(state.works.list.len(), 1);

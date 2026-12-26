@@ -137,7 +137,11 @@ impl ChatView {
         self.total_in_lineage = page.total_in_lineage;
         self.has_more_before = page.has_more_before;
         self.has_more_after = page.has_more_after;
+        self.page_revision = self.page_revision.wrapping_add(1);
         self.nodes = page.nodes;
+        if self.stopped.as_ref().is_some_and(|s| self.contains_reply(&s.turn_id)) {
+            self.stopped = None;
+        }
         if self.live.as_ref().and_then(|live| live.turn_id.as_deref())
             .is_some_and(|turn| self.contains_reply(turn))
         {

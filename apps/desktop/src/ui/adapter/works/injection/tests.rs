@@ -14,7 +14,7 @@ fn select(root: &mut Root, chat: Option<&str>, work: &str) -> u64 {
     root.app.works.select(work.into());
     root.app.upsert_work(
         serde_json::from_value(json!({
-            "id": work, "project_id": root.app.nav.project_id, "parent_chat_id": chat,
+            "id": work, "project_id": root.app.nav.work_project(), "parent_chat_id": chat,
             "title": work, "prompt": "",
             "execution_tier": "standard", "budget_mode": {"mode":"unlimited"},
             "status": "running", "phase": "active", "callback_policy": "report_on_complete",
@@ -40,6 +40,7 @@ fn setup() -> (Root, u64) {
         .map(|(i, id)| AttachmentDraft {
             draft_id: i as u64,
             artifact_id: (!id.is_empty()).then(|| id.into()),
+            inline_text: None,
             name: "同名.png".into(),
             byte_len: 8,
             mime: "image/png".into(),
@@ -84,6 +85,55 @@ fn unauthorized() -> Result<WorkInjectResponse, ApiError> {
         status: 401,
         body: String::new(),
     })
+}
+
+#[test]
+fn temporary_close_preserves_project_steering_and_in_flight_change() {
+    for project_only in [false, true] {
+        let mut root = Root::new();
+        root.app.conn.phase = ConnPhase::Ready;
+        root.app.nav.work_scope_project_only = project_only;
+        root.app.nav.work_project_id = Some("p".into());
+        root.app.nav.temporary = true;
+        crate::ui::adapter::sync_selection(&mut root);
+        select(&mut root, None, "A");
+        root.app.chat.select(Some("private".into()), Some("main".into()));
+        crate::ui::adapter::sync_selection(&mut root);
+        root.ui.inject_message = TextEdit::new("继续整理");
+        let steering = submit(&mut root).unwrap();
+        let change = root.app.begin_change("A", &Change::Cancel).unwrap();
+        crate::ui::adapter::end_temporary(&mut root);
+        assert!(root.app.injection_sending() && root.app.work_busy("A"));
+        assert!(root.app.settle_work_write(&change));
+        assert!(!root.app.work_busy("A"));
+        settle(&mut root, &steering, accepted());
+        assert!(!root.app.injection_sending());
+        assert!(root.ui.inject_message.text.is_empty());
+        assert_eq!(root.app.works.selected.as_deref(), Some("A"));
+    }
+}
+
+#[test]
+fn work_project_sources_and_receipts_are_independent_of_chat_project() {
+    let (mut root, _) = setup();
+    root.app.nav.project_id = Some("chat_project".into());
+    root.app.nav.work_project_id = Some("work_project".into());
+    root.app.nav.work_scope_project_only = true;
+    root.app.works.clear_for_chat();
+    let selection = select(&mut root, Some("chat"), "A");
+    assert_eq!(root.app.injection_uploads().count(), 0);
+    let mut uploaded = root.app.composer.attachments[0].clone();
+    uploaded.artifact_id = Some("work_file".into());
+    uploaded.draft_id = 100;
+    let owner = root.app.work_draft_owner();
+    root.app.work_attachments.insert(owner, vec![uploaded]);
+    root.app.add_injection_file(selection, 100, "work_file");
+    let request = submit(&mut root).unwrap();
+    assert_eq!(request.attempt.request.artifact_ids, ["work_file"]);
+    settle(&mut root, &request, accepted());
+    assert!(root.app.works.injections.active.files.is_empty());
+    assert_eq!(root.app.injection_uploads().count(), 1);
+    assert_eq!(root.app.composer.attachments.len(), 7);
 }
 
 #[test]
@@ -447,7 +497,8 @@ fn a_live_post_blocks_the_same_work_across_views_but_never_blocks_cancel() {
         (Some("project"), Some("chat")),
         (None, None),
     ] {
-        root.app.nav.project_id = project.map(str::to_owned);
+        root.app.nav.work_project_id = project.map(str::to_owned);
+        root.app.nav.work_scope_project_only = project.is_some();
         select(&mut root, chat, "A");
         assert!(root.app.selected_work().is_some());
         assert!(root.app.injection_sending());

@@ -38,6 +38,10 @@ pub struct PanelRequests {
 }
 
 impl AppState {
+    pub fn panel_write_pending(&self, key: &PanelWrite) -> bool {
+        self.panel_requests.writes.get(key).is_some_and(|stamp| stamp.current(&self.conn))
+    }
+
     fn panel_request(&mut self) -> PendingWrite {
         PendingWrite {
             operation: self.next_operation(),

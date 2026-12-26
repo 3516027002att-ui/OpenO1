@@ -5,7 +5,7 @@
 //! type and no HTTP detail crosses this boundary.
 
 use crate::api::dto::{
-    CreateChat, CreateMemory, CreateProject, CreateProjectMemory, DreamConfig, EditNodeRequest,
+    CreateMemory, CreateProject, CreateProjectMemory, DreamConfig, EditNodeRequest,
     MemoryLayer, MemoryStatus, PatchThinkingThreadRequest, PutModelBindingsRequest, RecallRequest,
     ResolveApprovalRequest, ResumeWorkRequest, RevertNodeRequest, RollbackWorkRequest,
     StartWorkRequest, UpdateChat, UpdateMemoryPatch, UpdateProject, UpdateProjectMemory,
@@ -19,11 +19,6 @@ pub enum Command {
     RefreshHealth,
     RefreshCapabilities,
     LoadLease,
-    /// Safety-critical: submitted immediately, no confirmation, no animation wait.
-    EmergencyStop {
-        reason: String,
-        idem: String,
-    },
     ResetEmergencyStop,
 
     // ---- projects & chats ----------------------------------------------------------
@@ -62,10 +57,6 @@ pub enum Command {
         project_id: Option<String>,
         include_archived: bool,
     },
-    CreateChat {
-        req: CreateChat,
-        idem: String,
-    },
     UpdateChat {
         chat_id: String,
         req: UpdateChat,
@@ -87,6 +78,7 @@ pub enum Command {
     // ---- chat turn & tree mutations ------------------------------------------------
     Interrupt {
         chat_id: String,
+        turn_id: String,
     },
     EditNode {
         chat_id: String,
@@ -137,10 +129,13 @@ pub enum Command {
     },
     StartWork {
         req: StartWorkRequest,
-        idem: String,
     },
     CancelWork {
         work_id: String,
+    },
+    PinWork {
+        work_id: String,
+        pinned: bool,
     },
     ResumeWork {
         work_id: String,

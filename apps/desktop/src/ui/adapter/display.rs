@@ -2,7 +2,7 @@
 //! the UI keeps just the newest selection, never one job per click.
 
 use std::ops::ControlFlow;
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 use rune::{QuitCleanup, Tx, task};
 
@@ -15,7 +15,7 @@ pub fn load(root: &mut Root) {
     if root.app.is_preview() {
         return;
     }
-    let Some(handle) = super::handle() else {
+    let Some(handle) = root.ui.handle.clone() else {
         return;
     };
     root.app.prefs.display_loading = true;
@@ -27,10 +27,16 @@ pub fn load(root: &mut Root) {
             }
             root.app.prefs.display_loading = false;
             match result {
-                Ok(prefs) => root.app.prefs.display = prefs,
+                Ok(prefs) => {
+                    root.app.prefs.display = prefs;
+                    let editor = &root.ui.project_editor;
+                    if editor.id.is_none() && !editor.permission_edited {
+                        root.ui.new_project_permission = editor.initial_permission(prefs.work_permission());
+                    }
+                }
                 Err(_) => root
                     .app
-                    .toast(ToastKind::Warning, "无法读取本机显示偏好，已使用默认值"),
+                    .toast(ToastKind::Warning, "无法读取本机偏好，已使用默认值"),
             }
             tx.instant();
         });
@@ -38,42 +44,37 @@ pub fn load(root: &mut Root) {
     .is_err()
     {
         root.app.prefs.display_loading = false;
-        root.app.toast(ToastKind::Warning, "未能加载本机显示偏好");
+        root.app.toast(ToastKind::Warning, "未能加载本机偏好");
     }
 }
 
-enum Write {
+pub(in crate::ui) enum Write {
     Save(DisplayPreferences),
-    Finish(Option<DisplayPreferences>, QuitCleanup),
+    Finish(Option<DisplayPreferences>, Arc<QuitCleanup>),
 }
 
-fn writer() -> &'static task::Queue<Write> {
-    static QUEUE: OnceLock<task::Queue<Write>> = OnceLock::new();
-    QUEUE.get_or_init(|| {
-        task::queue("openo1-display-save", |job| {
-            match job {
-                Write::Save(prefs) => {
-                    let failed = display::save(prefs).is_err();
-                    if let Some(handle) = super::handle() {
-                        handle.update(move |root, _| {
-                            root.app.prefs.display_saving = None;
-                            if root.app.prefs.display != prefs {
-                                save(root);
-                            } else {
-                                root.app.prefs.display_unsaved = failed;
-                            }
-                        });
+fn writer(handle: rune::AppHandle<Root>) -> task::Queue<Write> {
+    task::queue("openo1-display-save", move |job| {
+        match job {
+            Write::Save(prefs) => {
+                let failed = display::save(prefs).is_err();
+                handle.update(move |root, _| {
+                    root.app.prefs.display_saving = None;
+                    if root.app.prefs.display != prefs {
+                        save(root);
+                    } else {
+                        root.app.prefs.display_unsaved = failed;
                     }
-                }
-                Write::Finish(latest, cleanup) => {
-                    if let Some(prefs) = latest {
-                        let _ = display::save(prefs);
-                    }
-                    cleanup.finish();
-                }
+                });
             }
-            ControlFlow::Continue(())
-        })
+            Write::Finish(latest, cleanup) => {
+                if let Some(prefs) = latest {
+                    let _ = display::save(prefs);
+                }
+                drop(cleanup);
+            }
+        }
+        ControlFlow::Continue(())
     })
 }
 
@@ -85,18 +86,38 @@ pub fn save(root: &mut Root) {
     if prefs.display_saving.is_some() {
         return;
     }
-    prefs.display_unsaved = writer().send(Write::Save(prefs.display)).is_err();
+    let Some(handle) = &root.ui.handle else {
+        return;
+    };
+    let queue = root
+        .ui
+        .display_writer
+        .get_or_insert_with(|| writer(handle.clone()));
+    prefs.display_unsaved = queue.send(Write::Save(prefs.display)).is_err();
     if !prefs.display_unsaved {
         prefs.display_saving = Some(prefs.display);
     }
 }
 
-/// Queue the latest choice behind any in-flight write, without requiring a
-/// final UI callback. Dropping the token also releases Rune's shutdown barrier.
+/// The last queue to release the shared token completes Rune's shutdown
+/// barrier. A slow HTTP cleanup cannot hold up local preferences.
 pub fn flush(root: &mut Root, cleanup: QuitCleanup, _tx: &mut Tx) {
+    let cleanup = Arc::new(cleanup);
+    super::first_turn::flush(root, &cleanup);
+    crate::ui::editor::flush_preview(root, &cleanup);
+    crate::ui::editor::flush_drafts(root, &cleanup);
     let prefs = &root.app.prefs;
-    if let Some(pending) = prefs.display_saving {
-        let latest = (prefs.display != pending).then_some(prefs.display);
-        let _ = writer().send(Write::Finish(latest, cleanup));
+    if prefs.display_saving.is_some()
+        && let Some(handle) = &root.ui.handle
+    {
+        let latest = prefs
+            .display_saving
+            .filter(|p| *p != prefs.display)
+            .map(|_| prefs.display);
+        let queue = root
+            .ui
+            .display_writer
+            .get_or_insert_with(|| writer(handle.clone()));
+        let _ = queue.send(Write::Finish(latest, cleanup));
     }
 }

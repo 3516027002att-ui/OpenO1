@@ -2,29 +2,178 @@
 
 use crate::api::Client;
 use crate::api::dto::{
-    ResumeWorkRequest, RollbackWorkRequest, StartWorkRequest, WorkDetailResponse, WorkDiffSummary,
+    ResumeWorkRequest, RollbackWorkRequest, SetWorkPermission, StartWorkRequest, WorkDetailResponse, WorkDiffSummary,
     WorkInjectResponse, WorkInjection, WorkResponse, WorkRollbackOutcome, WorkerControlAction,
-    WorkerControlResponse, WorksResponse,
+    WorkerControlResponse, WorksResponse, WorkHistoryEvent, WorkHistoryKind, WorkHistoryPage,
 };
 use crate::api::error::ApiError;
+
+/// A smaller page is still a complete, independently validated snapshot.
+#[derive(serde::Deserialize)]
+pub struct WorkPage {
+    #[serde(flatten)]
+    pub rows: WorksResponse,
+    #[serde(default)]
+    pub next_after_id: Option<String>,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(skip)]
+    pub reduced: bool,
+}
 
 pub fn list(
     client: &Client,
     project_id: Option<&str>,
     parent_chat_id: Option<&str>,
-) -> Result<WorksResponse, ApiError> {
-    let mut query: Vec<(&str, String)> = Vec::new();
+    after_id: Option<&str>,
+) -> Result<WorkPage, ApiError> {
+    let mut query = vec![("compact", "true".to_owned())];
+    if let Some(id) = after_id {
+        query.push(("after_id", id.to_owned()));
+    }
     if let Some(p) = project_id {
         query.push(("project_id", p.to_string()));
     }
     if let Some(c) = parent_chat_id {
         query.push(("parent_chat_id", c.to_string()));
     }
-    client.get("/v1/works", &query)
+    // Never relax the desktop byte budget or retry transport/identity errors.
+    let mut limit = 100;
+    loop {
+        query.push(("limit", limit.to_string()));
+        match client.get::<WorkPage>("/v1/works", &query) {
+            Err(ApiError::ResponseTooLarge { .. }) if limit > 1 => {
+                query.pop();
+                limit /= 2;
+            }
+            result => {
+                let mut page = result?;
+                let rows = &mut page.rows.works;
+                let mut seen = std::collections::HashSet::with_capacity(rows.len());
+                if rows.iter().any(|row| row.id.trim().is_empty() || !seen.insert(row.id.as_str())
+                    || Some(row.id.as_str()) == after_id)
+                    || page.next_after_id.as_ref().is_some_and(|next| {
+                        rows.last().is_none_or(|last| &last.id != next)
+                    })
+                {
+                    return Err(ApiError::Invalid("任务列表游标异常，请刷新。".into()));
+                }
+                for row in rows {
+                    row.compact = page.compact;
+                }
+                page.reduced = limit < 100;
+                return Ok(page);
+            }
+        }
+    }
 }
 
 pub fn get(client: &Client, work_id: &str) -> Result<WorkDetailResponse, ApiError> {
     client.get(&format!("/v1/works/{work_id}"), &[])
+}
+
+pub fn set_permission(
+    client: &Client,
+    work_id: &str,
+    request: &SetWorkPermission,
+) -> Result<WorkResponse, ApiError> {
+    let reply: WorkResponse = client.patch_json(
+        &format!("/v1/works/{work_id}/permissions"),
+        &[],
+        request,
+    )?;
+    let work = &reply.work;
+    if work.id != work_id
+        || work.permission_tier != Some(request.permission_tier)
+        || work.max_permission_tier < work.permission_tier
+        || work.permission_revision.is_none_or(|r| r <= request.expected_permission_revision)
+    {
+        return Err(ApiError::Decode("无法确认权限变更，请核对任务。".into()));
+    }
+    Ok(reply)
+}
+
+pub fn pin(client: &Client, work_id: &str, pinned: bool) -> Result<(), ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Receipt {
+        id: String,
+        pinned: bool,
+    }
+    let result = client.patch_json::<_, Receipt>(
+        &format!("/v1/works/{work_id}"),
+        &[],
+        &serde_json::json!({ "pinned": pinned }),
+    );
+    match result {
+        Ok(r) if r.id == work_id && r.pinned == pinned => Ok(()),
+        Ok(_) => Err(ApiError::Invalid("任务置顶回执不匹配".into())),
+        Err(err) if err.status() == Some(405) => Err(ApiError::Invalid(
+            "请更新并重启本机服务后再置顶任务。".into(),
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+/// Newest page or events strictly before a previously returned durable seq.
+pub fn history(client: &Client, work_id: &str, before: Option<u64>) -> Result<WorkHistoryPage, ApiError> {
+    let mut query = Vec::new();
+    if let Some(bound) = before {
+        query.push(("before", bound.to_string()));
+    }
+    let mut limit = 64;
+    loop {
+        query.push(("limit", limit.to_string()));
+        let page = match client.get::<WorkHistoryPage>(&format!("/v1/works/{work_id}/history"), &query) {
+            Err(ApiError::ResponseTooLarge { .. }) if limit > 1 => {
+                limit /= 2;
+                query.pop();
+                continue;
+            }
+            result => result?,
+        };
+        if page.work_id != work_id || page.events.len() > limit
+            || page.events.iter().any(|e| !valid_history_event(e, before))
+            || page.events.windows(2).any(|p| p[0].seq >= p[1].seq)
+            || page.next_before.is_some_and(|next| next <= 1 || page.events.first().is_none_or(|e| e.seq != next))
+        {
+            return Err(ApiError::Invalid("任务历史与当前任务或分页位置不一致。".into()));
+        }
+        return Ok(page);
+    }
+}
+
+fn valid_history_event(e: &WorkHistoryEvent, before: Option<u64>) -> bool {
+    if e.seq == 0 || before.is_some_and(|b| e.seq >= b)
+        || e.worker_id.as_deref().is_some_and(|id| id.trim().is_empty())
+    {
+        return false;
+    }
+    match &e.kind {
+        WorkHistoryKind::AgentMessage { message } => e.worker_id.is_none() && !message.trim().is_empty(),
+        WorkHistoryKind::Worker { .. } => e.worker_id.is_some(),
+        WorkHistoryKind::ToolCall { name, .. } => !name.trim().is_empty(),
+        WorkHistoryKind::Plan { completed, total } => completed <= total,
+        WorkHistoryKind::Steering { status, count } => *count > 0 && matches!(status.as_str(), "delivered" | "undelivered"),
+        _ => true,
+    }
+}
+
+/// A REST cursor identifies a durable event. Never substitute an SSE cursor.
+pub fn commands(client: &Client, work_id: &str, before: Option<u64>) -> Result<openo1_protocol::WorkCommandPage, ApiError> {
+    let limit = crate::app::work::COMMAND_PAGE;
+    let mut query = vec![("limit", limit.to_string())];
+    if let Some(bound) = before {
+        query.push(("before", bound.to_string()));
+    }
+    let page:openo1_protocol::WorkCommandPage = client.get(&format!("/v1/works/{work_id}/commands"), &query)?;
+    if page.work_id != work_id || page.events.len() > limit
+        || page.events.iter().any(|e| e.seq == 0 || before.is_some_and(|b| e.seq >= b) || !openo1_protocol::is_shell_command(&e.name))
+        || page.events.windows(2).any(|p| p[0].seq >= p[1].seq)
+        || page.next_before.is_some_and(|next| next <= 1 || page.events.first().is_none_or(|e| next != e.seq))
+    {
+        return Err(ApiError::Invalid("命令记录与当前任务或翻页位置不一致。".into()));
+    }
+    Ok(page)
 }
 
 pub fn start(
@@ -32,6 +181,9 @@ pub fn start(
     req: &StartWorkRequest,
     idem: &str,
 ) -> Result<WorkResponse, ApiError> {
+    if req.execution_tier == Some(crate::api::dto::OrchestrationProfileKind::Pro) {
+        return Err(ApiError::Invalid("Pro 已锁定，请选择 Standard 或 Boost。".into()));
+    }
     client.post_json("/v1/works", &[], req, Some(idem))
 }
 

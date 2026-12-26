@@ -10,7 +10,7 @@
 //!   cursor back to the adapter, which re-fetches REST snapshots first.
 
 use crate::api::dto::{DaemonEventEnvelope, EventMsg};
-use crate::app::state::{AppState, ConnPhase, LiveTurn, ToastKind, ToolCallView};
+use crate::app::state::{AppState, ConnPhase, LiveTurn, StoppedReply, ToastKind, ToolCallView};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EventOutcome {
@@ -44,10 +44,11 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
         state.chat.stale = true;
         if state.conn.resync_replaces_transients() {
             // Do not display an old daemon's reply while recovery is retrying.
-            state.chat.clear_transient_turns();
+            state.clear_daemon_transients();
         } else {
             // Reasoning is live-only: whatever we missed cannot be replayed.
             state.chat.mark_stream_interrupted();
+            state.works.transcript.resync();
         }
         state.toast(ToastKind::Warning, format!("需要重新同步：{reason}"));
         return EventOutcome {
@@ -80,14 +81,15 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
     let active_chat = state.chat.chat_id.as_deref();
     let for_active_chat = active_chat.is_some() && scope.chat_id.as_deref() == active_chat;
     // Keep the subscription global and advance its cursor even for other projects.
-    let for_work_project = state.nav.project_id.is_none() || scope.project_id == state.nav.project_id;
+    let for_work_project = state.nav.work_project().is_none() || scope.project_id == *state.nav.work_project();
 
     match event {
         // ---- global control events ------------------------------------------------
         EventMsg::ResyncRequired { .. } => unreachable!("handled before ordinary event ordering"),
+        EventMsg::PanelRequested { title, content } => state.queue_panel(scope, title, content),
         EventMsg::ShutdownComplete => {
             state.conn.phase = ConnPhase::Offline;
-            state.conn.last_error = Some("守护进程已关闭".into());
+            state.conn.last_error = Some(crate::api::error::ConnectionIssue::Missing);
         }
         EventMsg::DesktopLeaseChanged { state: lease } => {
             state.set_lease(lease);
@@ -134,30 +136,21 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
         }
         EventMsg::Warning { message } => state.toast(ToastKind::Warning, message),
         EventMsg::Error { message } => state.toast(ToastKind::Error, message),
-        EventMsg::WorkNotification {
-            work_id,
-            chat_id,
-            status,
-            summary,
-        } => {
+        EventMsg::WorkNotification { work_id, chat_id, .. } => {
             let matches_scope = for_work_project && scope.work_id.as_ref() == Some(&work_id)
                 && scope.chat_id.as_ref() == Some(&chat_id);
             if matches_scope && (active_chat.is_none() || for_active_chat) {
                 state.works.persisted(&work_id);
             }
             if matches_scope && for_active_chat {
-                state.chat.inbox.push(crate::app::state::InboxNote {
-                    work_id,
-                    status,
-                    summary,
-                    at_ms: ts_ms,
-                });
-                state.chat.stale = true;
+                // The event has no branch or notification ID. Fetch the
+                // committed, branch-filtered inbox before showing its text.
+                state.chat.inbox.invalidate();
             }
         }
 
-        // A stored Work report updates the Chat tree even though its envelope
-        // includes a Work ID. The preceding AgentMessage is not a Chat turn.
+        // Older services included the first Work ID on a Chat report.
+        // Only the node update, never its legacy copy, refreshes the Chat.
         update @ EventMsg::ChatNodeUpdated { .. }
             if for_active_chat && (scope.work_id.is_none() || for_work_project) => {
             apply_chat_event(state, update);
@@ -166,8 +159,24 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
         // never open, append to, or complete the parent's live Chat turn.
         other => {
             if let Some(wid) = scope.work_id.as_deref() {
-                if for_work_project && !wid.is_empty() && (active_chat.is_none() || for_active_chat) {
-                    apply_work_event(state, wid, ts_ms, other);
+                // Dispatch can beat the creation response. Keep its latest
+                // public status independently of which row is open.
+                if !wid.is_empty() {
+                    state.works.progress.observe(&scope, wid, seq, &other);
+                    if let Some(pending) = &mut state.works.pending_start {
+                        pending.observe(wid, &scope, seq, &other);
+                    }
+                    if state.works.selected.is_none() && state.works.transcript.for_task(wid) {
+                        state.works.transcript.observe_parked(&scope, &other);
+                    }
+                }
+                if for_work_project && !wid.is_empty()
+                    && (state.work_chat_filter().is_none() || for_active_chat)
+                {
+                    if state.works.selected.as_deref() == Some(wid) {
+                        state.works.transcript.observe(&scope, seq, &other);
+                    }
+                    apply_work_event(state, wid, seq, ts_ms, scope.worker_id, other);
                 }
             } else if for_active_chat {
                 apply_chat_event(state, other);
@@ -191,6 +200,7 @@ fn ensure_live(state: &mut AppState) -> &mut LiveTurn {
         state.chat.forget_live();
     }
     if state.chat.live.is_none() {
+        state.chat.stopped = None;
         state.chat.live = Some(LiveTurn {
             active: true,
             // This view attached after the start event.
@@ -205,7 +215,9 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
     match event {
         EventMsg::TurnStarted { turn_id } => {
             state.chat.turn_generation = state.chat.turn_generation.wrapping_add(1);
-            if state.chat.recent_reasoning.is_final(&turn_id) {
+            if state.chat.recent_reasoning.is_final(&turn_id)
+                || state.chat.stopped.as_ref().is_some_and(|s| s.turn_id == turn_id)
+            {
                 return;
             }
             // HTTP acceptance can precede this queued start. A parked
@@ -235,7 +247,9 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
         }
         EventMsg::AgentMessage { message } => {
             // Tool steps also emit full messages. They do not append a node.
-            ensure_live(state).message = message;
+            let live = ensure_live(state);
+            live.reasoning.end_step();
+            live.message = message;
         }
         EventMsg::ToolCallBegin {
             call_id,
@@ -254,16 +268,24 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
         }
         EventMsg::ToolCallEnd {
             call_id,
+            tool_name,
             success,
             duration_ms,
             output_preview,
-            ..
         } => {
             let live = ensure_live(state);
+            live.reasoning.end_step();
             if let Some(call) = live.tool_calls.iter_mut().find(|t| t.call_id == call_id) {
                 call.success = Some(success);
                 call.duration_ms = Some(duration_ms);
                 call.output_preview = Some(output_preview);
+            } else {
+                // Connecting during a call may only deliver the completion.
+                live.tool_calls.push(ToolCallView {
+                    call_id, tool_name, arguments_preview: String::new(),
+                    success: Some(success), duration_ms: Some(duration_ms),
+                    output_preview: Some(output_preview),
+                });
             }
         }
         EventMsg::TokenCount(usage) => {
@@ -317,25 +339,38 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
         }
         EventMsg::TurnAborted { reason, turn_id } => {
             state.chat.turn_generation = state.chat.turn_generation.wrapping_add(1);
-            if state.chat.recent_reasoning.is_final(&turn_id) || state.chat.contains_reply(&turn_id) {
+            if state.chat.recent_reasoning.is_final(&turn_id)
+                || state.chat.contains_reply(&turn_id)
+                || state.chat.stopped.as_ref().is_some_and(|s| s.turn_id == turn_id)
+                || state.chat.live.as_ref().is_some_and(|live| {
+                    !live.active || live.turn_id.as_deref().is_some_and(|id| id != turn_id)
+                })
+            {
                 return;
             }
-            // A snapshot may have parked this prefix ahead of the abort.
-            drop(state.chat.recent_reasoning.take_prefix(&turn_id));
-            if let Some(live) = state.chat.live.as_mut() {
-                if !live.active || live.turn_id.as_deref().is_some_and(|id| id != turn_id) {
-                    return;
-                }
-                // Aborted turns have no assistant node to own a disclosure.
-                state.chat.live = None;
+            if let Some(mut live) = state.chat.live.take() {
+                // Keep the same public SSE buffer as the visible live row. A
+                // stopped turn never enters the historical reasoning cache.
+                state.chat.recent_reasoning.join_tail(&turn_id, &mut live.reasoning);
+                state.chat.stopped = Some(StoppedReply {
+                    turn_id, reason, message: live.message, tool_calls: live.tool_calls,
+                    reasoning: live.reasoning,
+                });
                 state.chat.provisional_turn = false;
+            } else {
+                drop(state.chat.recent_reasoning.take_prefix(&turn_id));
+                // A late subscriber has no matching body to attach a marker to.
+                let stopped = StoppedReply { turn_id, reason, message: String::new(), tool_calls: Vec::new(), reasoning: Default::default() };
+                state.toast(ToastKind::Info, stopped.label());
             }
-            state.toast(ToastKind::Info, format!("回合已中止：{reason:?}"));
             state.chat.stale = true;
         }
         EventMsg::ChatNodeUpdated { chat_id, branch_id, kind, .. }
             if state.chat.chat_id.as_ref() == Some(&chat_id) =>
         {
+            if kind == "work_report_created" {
+                state.chat.inbox.invalidate();
+            }
             if matches!(kind.as_str(), "branch_activated" | "edited" | "branched" | "reverted" | "revert_undone") {
                 state.chat.switch_branch(branch_id);
             } else {
@@ -346,7 +381,7 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
     }
 }
 
-fn apply_work_event(state: &mut AppState, work_id: &str, ts_ms: u64, event: EventMsg) {
+fn apply_work_event(state: &mut AppState, work_id: &str, seq: u64, ts_ms: u64, worker_id: Option<String>, event: EventMsg) {
     match event {
         EventMsg::WorkStateChanged { work_id: id, .. } if id == work_id => {
             state.works.persisted(work_id);
@@ -367,6 +402,30 @@ fn apply_work_event(state: &mut AppState, work_id: &str, ts_ms: u64, event: Even
         }
         _ if state.works.selected.as_deref() != Some(work_id) => {}
         EventMsg::TokenCount(usage) => state.works.observe_usage(usage),
+        EventMsg::ToolCallBegin { tool_name, arguments_preview, .. }
+            if crate::app::work::is_shell(&tool_name) => {
+            state.works.command_events.push(crate::app::work::CommandEvent {
+                seq, ts_ms, worker_id, name: tool_name, preview: arguments_preview, result: None,
+            });
+        }
+        EventMsg::ToolCallEnd { tool_name, success, duration_ms, output_preview, .. } => {
+            if crate::app::work::is_shell(&tool_name) {
+                state.works.command_events.push(crate::app::work::CommandEvent {
+                    seq, ts_ms, worker_id, name: tool_name.clone(), preview: output_preview.clone(),
+                    result: Some(openo1_protocol::WorkCommandResult {success, duration_ms}),
+                });
+            }
+            // No worker identity is guaranteed on a tool event. Never attach
+            // arguments from an ambiguous start to another worker's result.
+            state.works.observe_tool(crate::app::work::WorkToolReceipt {
+                seq,
+                name: tool_name,
+                success,
+                duration_ms,
+                output_preview,
+                expanded: false,
+            });
+        }
         EventMsg::WorkerLifecycle {
             worker_id,
             archetype,
@@ -408,13 +467,14 @@ fn apply_work_event(state: &mut AppState, work_id: &str, ts_ms: u64, event: Even
             );
         }
         EventMsg::VerificationRecorded {
+            run_id,
             verifier_id,
             passed,
             score_bps,
             workspace_remained_clean,
             summary,
             ..
-        } => {
+        } if run_id == work_id => {
             push_evidence(
                 &mut state.works.evidence,
                 format!(
@@ -431,6 +491,7 @@ fn apply_work_event(state: &mut AppState, work_id: &str, ts_ms: u64, event: Even
         }
         EventMsg::PlanUpdate(plan) => {
             state.works.plan = plan.plan;
+            state.works.plan_explanation = plan.explanation;
         }
         _ => {}
     }
@@ -712,6 +773,34 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_reply_keeps_visible_tool_receipts_until_the_next_turn() {
+        let mut state = AppState::default();
+        apply_chat_event(&mut state, EventMsg::TurnStarted { turn_id: "one".into() });
+        let completed = EventMsg::ToolCallEnd {
+            call_id: "a".into(), tool_name: "math_eval".into(), success: true,
+            duration_ms: 7, output_preview: "42".into(),
+        };
+        apply_chat_event(&mut state, completed.clone());
+        apply_chat_event(&mut state, completed);
+        apply_chat_event(&mut state, EventMsg::ToolCallBegin {
+            call_id: "b".into(), tool_name: "web_search".into(), arguments_preview: "query".into(),
+        });
+        apply_chat_event(&mut state, EventMsg::TurnAborted {
+            reason: crate::api::dto::TurnAbortReason::Interrupted, turn_id: "one".into(),
+        });
+        state.chat.reconcile_stream(None);
+        let tools = &state.chat.stopped.as_ref().unwrap().tool_calls;
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].success, Some(true));
+        assert_eq!(tools[0].output_preview.as_deref(), Some("42"));
+        assert!(tools[1].success.is_none());
+        assert!(state.chat.nodes.is_empty());
+        apply_chat_event(&mut state, EventMsg::TurnStarted { turn_id: "two".into() });
+        assert!(state.chat.stopped.is_none());
+        assert!(state.chat.live.as_ref().unwrap().tool_calls.is_empty());
+    }
+
+    #[test]
     fn intermediate_messages_do_not_refresh_the_tree_or_survive_an_abort_as_answers() {
         let mut state = AppState::default();
         apply_chat_event(&mut state, EventMsg::TurnStarted { turn_id: "t".into() });
@@ -826,6 +915,12 @@ mod tests {
         for id in ["A", "B"] {
             emit(&mut state, id, EventMsg::AgentReasoningDelta { delta: "private".into() });
             emit(&mut state, id, EventMsg::AgentMessage { message: "work only".into() });
+            for success in [true, false] {
+                emit(&mut state, id, EventMsg::ToolCallEnd {
+                    call_id: "reused".into(), tool_name: "list_dir".into(),
+                    success, duration_ms: 3, output_preview: id.into(),
+                });
+            }
             emit(&mut state, id, EventMsg::PlanUpdate(UpdatePlanArgs {
                 explanation: None,
                 plan: vec![PlanItemArg { step: id.into(), status: StepStatus::InProgress }],
@@ -839,6 +934,11 @@ mod tests {
         assert_eq!(state.works.plan[0].step, "A");
         assert_eq!(state.works.evidence.len(), 1);
         assert!(state.works.evidence[0].contains('A'));
+        let receipts = &state.works.tool_receipts;
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts[0].success && !receipts[1].success);
+        assert!(receipts[0].seq < receipts[1].seq);
+        assert!(receipts.iter().all(|r| r.output_preview == "A"));
         emit(&mut state, "A", EventMsg::ChatNodeUpdated {
             chat_id: "parent".into(), node_id: "report".into(),
             branch_id: "branch".into(), kind: "work_report_created".into(),
@@ -848,9 +948,10 @@ mod tests {
             work_id: "B".into(), chat_id: "parent".into(),
             status: "completed".into(), summary: "done".into(),
         });
-        assert_eq!(state.chat.inbox[0].work_id, "B");
+        assert!(state.chat.inbox.refresh && state.chat.inbox.notes.is_empty());
         state.works.select("B".into());
         assert!(state.works.plan.is_empty() && state.works.evidence.is_empty());
+        assert!(state.works.tool_receipts.is_empty());
     }
 
     #[test]

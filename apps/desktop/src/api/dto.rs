@@ -27,24 +27,22 @@ where
 
 // --- Protocol primitives (mirrors crates/protocol) -----------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub use openo1_protocol::OrchestrationProfileKind;
+pub use openo1_protocol::ReasoningEffort;
+pub use openo1_protocol::WorkModelSelection;
+pub use openo1_protocol::{WorkHistoryEvent, WorkHistoryKind, WorkHistoryPage};
+
+/// An omitted route delegates classification to the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ReasoningEffort {
-    Low,
-    Medium,
-    High,
+pub enum BoostRoute {
+    Solo,
+    Implementer,
+    Investigator,
+    MathProver,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum OrchestrationProfileKind {
-    #[default]
-    Standard,
-    Boost,
-    Pro,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionTier {
     ReadOnly,
@@ -233,12 +231,25 @@ pub struct TokenUsage {
     pub total_tokens: u64,
 }
 
+impl TokenUsage {
+    /// Compatible endpoints can omit the total. Cache hits are already
+    /// included in input tokens. Keep the wire values intact.
+    pub fn display_total(&self) -> u64 {
+        if self.total_tokens == 0 {
+            self.input_tokens.saturating_add(self.output_tokens)
+        } else {
+            self.total_tokens
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {
     Pending,
     InProgress,
     Completed,
+    Blocked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,11 +296,39 @@ pub struct ApiErrorBody {
 // --- 3. Health & capabilities --------------------------------------------------------------
 
 /// Response of `GET /v1/health`.
+#[cfg_attr(test, derive(Default))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub status: String,
     pub api_version: String,
     pub daemon_version: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle_shutdown: bool,
+    /// Older v1 servers silently ignore unknown fields when starting a Work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_model_override: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_command_history: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_history: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_annotation_snapshots: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_boost_route: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_permissions: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_intents: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_questions: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_interrupt_turn_id: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_typing_lease: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_branch_notifications: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary_chat_in_memory: bool,
     pub pid: u32,
     pub uptime_ms: u64,
     pub latest_event_seq: u64,
@@ -299,6 +338,33 @@ pub struct HealthResponse {
     pub dream_running: bool,
     pub providers_configured: u64,
     pub desktop_lease: DesktopLeaseState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UserQuestion {
+    pub id: String,
+    pub chat_id: Option<String>,
+    pub work_id: Option<String>,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    pub created_at_ms: u64,
+}
+
+/// One choice, written answer or explicit dismissal per request.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionAnswer {
+    OptionIndex(usize),
+    Text(String),
+    Dismiss(bool),
 }
 
 /// Mirrors `openo1_tools::CapabilityStatus`.
@@ -569,8 +635,20 @@ pub enum WorkspaceMode {
     None,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectKind {
+    #[default]
+    Chat,
+    Work,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
+    #[serde(default)]
+    pub project_kind: ProjectKind,
+    #[serde(default)]
+    pub instructions: String,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -587,6 +665,10 @@ pub struct Project {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateProject {
+    #[serde(default)]
+    pub project_kind: Option<ProjectKind>,
+    #[serde(default)]
+    pub instructions: String,
     #[serde(default)]
     pub id: Option<String>,
     pub name: String,
@@ -610,6 +692,8 @@ pub struct CreateProject {
 /// and `None` omits the field. Legacy application/json ignores nulls.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateProject {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -756,21 +840,7 @@ pub enum ChatRole {
     Tool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InlineAnnotation {
-    pub id: String,
-    pub target_node_id: String,
-    pub quote: String,
-    pub note: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_offset: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_offset: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_line: Option<u32>,
-}
+pub use openo1_protocol::InlineAnnotation;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeReaction {
@@ -781,6 +851,10 @@ pub struct NodeReaction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chat {
+    #[serde(default)]
+    pub temporary: bool,
+    #[serde(default = "default_true")]
+    pub reference_memory: bool,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
@@ -800,6 +874,8 @@ pub struct Chat {
     pub memory_snapshot_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Legacy response field retained for compatibility with historical Chats.
+    #[serde(default)]
     pub execution_tier: OrchestrationProfileKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_source: Option<String>,
@@ -814,10 +890,15 @@ pub struct Chat {
 
 /// Request body for `POST /v1/chats`.
 ///
-/// Mirrors the daemon exactly: `title_locked`, `pinned`, and `execution_tier` have NO
-/// `#[serde(default)]` in the daemon model, so they must be present on the wire.
+/// Older daemons required the legacy field on creation. Keep a fixed Standard
+/// value for them. Current daemons accept its omission and schedule only Work
+/// by execution tier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateChat {
+    #[serde(default)]
+    pub temporary: bool,
+    #[serde(default)]
+    pub reference_memory: Option<bool>,
     pub id: Option<String>,
     pub project_id: Option<String>,
     pub title: Option<String>,
@@ -828,6 +909,7 @@ pub struct CreateChat {
     #[serde(default)]
     pub do_not_remember: bool,
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
     pub execution_tier: OrchestrationProfileKind,
     #[serde(default)]
     pub external_source: Option<String>,
@@ -840,6 +922,8 @@ pub struct CreateChat {
 impl Default for CreateChat {
     fn default() -> Self {
         Self {
+            temporary: false,
+            reference_memory: None,
             id: None,
             project_id: None,
             title: None,
@@ -862,6 +946,8 @@ impl Default for CreateChat {
 /// `Some(None)`. Outer `None` leaves each field unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateChat {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_memory: Option<bool>,
     #[serde(
         default,
         deserialize_with = "deserialize_nullable_patch",
@@ -886,8 +972,6 @@ pub struct UpdateChat {
         skip_serializing_if = "Option::is_none"
     )]
     pub reasoning_effort: Option<Option<ReasoningEffort>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub execution_tier: Option<OrchestrationProfileKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
 }
@@ -1025,14 +1109,14 @@ pub struct SendMessageRequest {
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
-    pub execution_tier: Option<OrchestrationProfileKind>,
-    #[serde(default)]
     pub refresh_memory_snapshot: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessageResponse {
     pub chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_title: Option<String>,
     pub turn_id: String,
     pub user_node: ChatNode,
     pub memory_snapshot_version: u64,
@@ -1106,6 +1190,10 @@ pub struct UndoRevertResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatsResponse {
+    /// Legacy v1 omitted the field. Current v1 explicitly sends null on
+    /// its final page. Preserve that distinction when decoding the list.
+    #[serde(default, deserialize_with = "deserialize_nullable_patch", skip_serializing_if = "Option::is_none")]
+    pub next_after_id: Option<Option<String>>,
     pub chats: Vec<Chat>,
 }
 
@@ -1210,6 +1298,10 @@ pub struct WorkNotification {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkNotificationsResponse {
     pub chat_id: String,
+    #[serde(default)]
+    pub branch_id: Option<String>,
+    #[serde(default)]
+    pub next_before_id: Option<String>,
     pub notifications: Vec<WorkNotification>,
 }
 
@@ -1652,6 +1744,9 @@ pub enum WorkCallbackPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkRecord {
+    /// Local provenance only. A compact tree row cannot authorize operations.
+    #[serde(skip)]
+    pub compact: bool,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
@@ -1663,7 +1758,15 @@ pub struct WorkRecord {
     pub prompt: String,
     pub execution_tier: OrchestrationProfileKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_tier: Option<PermissionTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_permission_tier: Option<PermissionTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<WorkModelSelection>,
     pub budget_mode: BudgetMode,
     pub status: WorkStatus,
     pub phase: String,
@@ -1694,6 +1797,17 @@ pub struct WorkRecord {
     pub finished_at_ms: Option<u64>,
 }
 
+/// Only changes requested from a Chat carry its branch and parent identity.
+#[derive(Debug, Clone, Serialize)]
+pub struct SetWorkPermission {
+    pub permission_tier: PermissionTier,
+    pub expected_permission_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_chat_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkDispatchSpec {
     #[serde(default)]
@@ -1709,7 +1823,7 @@ pub struct WorkDispatchSpec {
 }
 
 /// Request body for `POST /v1/works` (`StartWorkRequest`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartWorkRequest {
     #[serde(default)]
     pub project_id: Option<String>,
@@ -1724,11 +1838,17 @@ pub struct StartWorkRequest {
     pub prompt: String,
     #[serde(default)]
     pub dispatch_spec: Option<WorkDispatchSpec>,
-    /// Omission inherits the parent Chat's tier, or Standard for standalone Work.
+    /// A Work owns its tier. Explicit Standard also avoids legacy server inheritance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_tier: Option<OrchestrationProfileKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_tier: Option<PermissionTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boost_route: Option<BoostRoute>,
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<WorkModelSelection>,
     #[serde(default)]
     pub budget_mode: BudgetMode,
     #[serde(default)]
@@ -1801,6 +1921,9 @@ pub struct WorkResponse {
 pub struct WorkDetailResponse {
     pub work: WorkRecord,
     pub pending_approvals: Vec<PendingApprovalView>,
+    /// Only the daemon can identify verified workflows stored under the legacy tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_workflow: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1984,12 +2107,6 @@ pub struct DesktopLeaseResponse {
     pub lease: DesktopLeaseState,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmergencyStopRequest {
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
 #[derive(Debug, Serialize)]
 pub struct ResetEmergencyStopRequest<'a> {
     pub expected_stop_id: &'a str,
@@ -2041,6 +2158,8 @@ pub struct PendingApprovalView {
 #[serde(rename_all = "snake_case")]
 pub enum TurnAbortReason {
     Interrupted,
+    GoalBlocked,
+    GoalStalled,
     MaxTurnsReached,
     BudgetExhausted,
     VerificationFailed,
@@ -2052,6 +2171,13 @@ pub enum TurnAbortReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventMsg {
+    QuestionsChanged {
+        pending: usize,
+    },
+    PanelRequested {
+        title: String,
+        content: openo1_protocol::PanelContent,
+    },
     SessionConfigured {
         session_id: String,
         model: String,
@@ -2136,6 +2262,24 @@ pub enum EventMsg {
         to_phase: String,
         reason: String,
     },
+    BoostProgress {
+        run_id: String,
+        route: String,
+        reason: String,
+        round: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sampling: Option<openo1_protocol::reasoning::SamplingSnapshot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair_reason: Option<String>,
+        #[serde(default)]
+        gaps: Vec<String>,
+        stagnant_rounds: u64,
+    },
+    WorkSteering {
+        run_id: String,
+        status: String,
+        count: u64,
+    },
     WorkerLifecycle {
         run_id: String,
         worker_id: String,
@@ -2187,6 +2331,8 @@ impl EventMsg {
     /// Keep this exhaustive so adding an event forces the wire mapping to be reviewed.
     pub fn type_tag(&self) -> &'static str {
         match self {
+            Self::PanelRequested { .. } => "panel_requested",
+            Self::QuestionsChanged { .. } => "questions_changed",
             Self::SessionConfigured { .. } => "session_configured",
             Self::TurnStarted { .. } => "turn_started",
             Self::AgentReasoningDelta { .. } => "agent_reasoning_delta",
@@ -2204,6 +2350,8 @@ impl EventMsg {
             Self::WorkStateChanged { .. } => "work_state_changed",
             Self::ChatNodeUpdated { .. } => "chat_node_updated",
             Self::OrchestrationPhaseChanged { .. } => "orchestration_phase_changed",
+            Self::BoostProgress { .. } => "boost_progress",
+            Self::WorkSteering { .. } => "work_steering",
             Self::WorkerLifecycle { .. } => "worker_lifecycle",
             Self::GateEvaluated { .. } => "gate_evaluated",
             Self::VerificationRecorded { .. } => "verification_recorded",
@@ -2310,4 +2458,17 @@ mod request_tests {
         work.execution_tier = Some(OrchestrationProfileKind::Pro);
         assert_eq!(to_value(&work).unwrap()["execution_tier"], "pro");
     }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ChatProjectMemory {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub content: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ChatProjectMemoriesResponse {
+    pub memories: Vec<ChatProjectMemory>,
 }

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JavaScript</title>
+<style>
+body { margin: 0; color: #292923; background: #fafaf8; }
+#output { padding: 12px 16px; font: 13px/1.65 Consolas, 'Microsoft YaHei UI', monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+#output:empty::before { content: '等待输出…'; color: #706f6a; }
+#output > div { padding: 5px 0; border-bottom: 1px solid #e8e7e3; }
+.error { color: #ae3027; }
+.warn { color: #895817; }
+</style>
+<main id="output" aria-live="polite"></main>
+<script>
+(() => {
+    const output = document.getElementById('output');
+    function describe(value) {
+        if (value instanceof Error) return value.stack || value.message;
+        if (value && typeof value === 'object') {
+            try { return JSON.stringify(value, null, 2); } catch {}
+        }
+        try { return String(value); } catch { return '[对象]'; }
+    }
+    function log(level, args) {
+        const line = document.createElement('div');
+        line.className = level;
+        line.textContent = args.map(describe).join(' ');
+        output.appendChild(line);
+    }
+    for (const level of ['log', 'info', 'debug', 'warn', 'error', 'dir', 'table']) {
+        console[level] = (...args) => log(level, args);
+    }
+    console.clear = () => output.replaceChildren();
+    addEventListener('error', event => log('error', [event.error || event.message]));
+    addEventListener('unhandledrejection', event => log('error', [event.reason]));
+    const script = document.createElement('script');
+    script.type = OPENO1_TYPE;
+    script.textContent = OPENO1_SOURCE;
+    document.body.appendChild(script);
+})();
+</script>
+</html>

@@ -9,7 +9,7 @@ use rune::FrameStage;
 use rune_perf_monitor::StageTimes;
 use serde_json::{Value, json};
 
-use super::{Run, SseTotals, View};
+use super::{SseTotals, View};
 
 pub(super) const BATCH: usize = 240;
 const GPU_TAIL: usize = 16;
@@ -46,7 +46,6 @@ struct Batch {
     first: bool,
     dropped: usize,
     trailing_sse: SseTotals,
-    mismatches: Option<usize>,
 }
 
 pub(super) struct Reporter {
@@ -55,29 +54,24 @@ pub(super) struct Reporter {
     dropped: usize,
     sender: Option<SyncSender<Batch>>,
     worker: Option<JoinHandle<()>>,
-    publish: bool,
-    mismatches: Option<usize>,
 }
 
 impl Reporter {
-    pub fn new(minimum: u16, args: &rune::tooling::Args, workload: Option<Run>) -> Self {
-        // Never echo arbitrary arguments, input paths, IDs, or content.
-        let scene = crate::scenes()
-            .iter()
-            .find(|(name, _)| Some(*name) == args.scene.as_deref())
-            .map_or("default", |(name, _)| *name);
+    pub fn new(minimum: u16, args: &rune::tooling::Args) -> Self {
+        // Keep the report schema stable without echoing arbitrary input paths
+        // or arguments. The desktop no longer runs synthetic workloads.
         let metadata = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "debug_assertions": true,
             "counting_allocator": true,
-            "headless": args.headless() || workload.is_some(),
-            "workload": workload.map(|w| w.workload),
-            "paint_keep": workload.map(|w| w.paint),
-            "virtual_fps": (args.headless() || workload.is_some()).then_some(args.fps),
+            "headless": args.headless(),
+            "workload": null,
+            "paint_keep": null,
+            "virtual_fps": args.headless().then_some(args.fps),
             "scripted": args.script.is_some(),
-            "scene": scene,
+            "scene": "default",
             "requested_size": args.size,
             "requested_scale": args.scale,
         });
@@ -97,15 +91,7 @@ impl Reporter {
             dropped: 0,
             sender: Some(sender),
             worker: Some(worker),
-            // A failed fixed run is never a baseline, even after 200 frames.
-            publish: workload.is_none(),
-            mismatches: None,
         }
-    }
-
-    pub fn publish_workload(&mut self, mismatches: Option<usize>) {
-        self.mismatches = mismatches;
-        self.publish = true;
     }
 
     pub fn push(&mut self, frame: Frame) {
@@ -116,7 +102,6 @@ impl Reporter {
                 first: self.first,
                 dropped: self.dropped,
                 trailing_sse: SseTotals::ZERO,
-                mismatches: None,
             };
             self.first = false;
             // A stalled log consumer must not back-pressure rendering or
@@ -134,19 +119,6 @@ impl Reporter {
         self.frames.last_mut()
     }
 
-    pub fn stepped_frame(&mut self, index: usize) -> Option<&mut Frame> {
-        // A fixed step must emit exactly one drawn frame. Never silently
-        // pair runtime counters with an older observation after a gap.
-        if self.frames.len() != index + 1 {
-            return None;
-        }
-        self.frames.last_mut()
-    }
-
-    pub fn frames(&self) -> &[Frame] {
-        &self.frames
-    }
-
     pub fn gpu_time(&mut self, seq: u64, gpu_us: u32) {
         if let Ok(i) = self.frames.binary_search_by_key(&seq, |f| f.seq) {
             self.frames[i].gpu_ms = Some(f64::from(gpu_us) / 1000.0);
@@ -159,13 +131,12 @@ impl Drop for Reporter {
         // Drain the last, possibly incomplete, sample when the window or
         // the headless runner tears down. No worker survives the run.
         let sender = self.sender.take().unwrap();
-        if self.publish && !self.frames.is_empty() {
+        if !self.frames.is_empty() {
             let _ = sender.send(Batch {
                 frames: std::mem::take(&mut self.frames),
                 first: self.first,
                 dropped: self.dropped,
                 trailing_sse: super::SSE.replace(SseTotals::ZERO),
-                mismatches: self.mismatches,
             });
         }
         drop(sender);
@@ -243,7 +214,7 @@ impl Batch {
             "cpu_encode_ms": metric(|f| f.encode_ms),
             "over_60hz_ratio": over_budget(60.0),
             "over_120hz_ratio": over_budget(120.0),
-            "paint_keep_mismatches": self.mismatches,
+            "paint_keep_mismatches": null,
             "memo_hits": metric(|f| f.cache.map(|c| f64::from(c.memo_hits))),
             "memo_misses": metric(|f| f.cache.map(|c| f64::from(c.memo_misses))),
             "paint_hits": metric(|f| f.cache.map(|c| f64::from(c.paint_hits))),
@@ -273,7 +244,6 @@ fn frame_budget_uses_only_measured_cpu_work_after_first_draw() {
         first: true,
         dropped: 0,
         trailing_sse: SseTotals::ZERO,
-        mismatches: None,
         frames: [
             Some(500.0),
             None,

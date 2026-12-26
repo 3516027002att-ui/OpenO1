@@ -24,7 +24,9 @@ pub struct Recovery {
     approvals_generation: u64,
     lease_generation: u64,
     project_id: Option<String>,
+    temporary: bool,
     chat_id: Option<String>,
+    work_project_only: bool,
     branch_id: Option<String>,
     work_id: Option<String>,
     position: WindowRequest,
@@ -56,8 +58,10 @@ impl Recovery {
             work_write_revision: app.works.writes.revision,
             approvals_generation: app.approvals_generation,
             lease_generation: app.lease_generation,
-            project_id: app.nav.project_id.clone(),
+            project_id: app.nav.work_project().clone(),
+            temporary: app.nav.temporary,
             chat_id: app.chat.chat_id.clone(),
+            work_project_only: app.nav.work_scope_project_only,
             branch_id: app.chat.branch_id.clone(),
             work_id: app.works.selected.clone(),
             position: app.chat.refresh_request(visible),
@@ -72,8 +76,10 @@ impl Recovery {
             Status::Retired
         } else if app.chat.generation != self.chat_generation
             || app.chat.window_generation != self.window_generation
-            || app.nav.project_id != self.project_id
+            || *app.nav.work_project() != self.project_id
             || app.chat.chat_id != self.chat_id
+            || app.nav.work_scope_project_only != self.work_project_only
+            || app.nav.temporary != self.temporary
             || app.chat.branch_id != self.branch_id
             || app.works.selected != self.work_id
             || app.works.selection_generation() != self.work_generation
@@ -90,18 +96,34 @@ impl Recovery {
         }
     }
 
+    fn work_parent(&self) -> Option<&str> {
+        super::work::parent_filter(self.chat_id.as_deref(), self.work_project_only || self.temporary)
+    }
+
     pub fn fetch(&self, client: &Client) -> Result<Snapshots, ApiError> {
         let chat = self.chat_id.as_deref()
             .map(|id| View::read(self.fetch_chat(client, id)))
             .transpose()?;
 
-        let works = features::works::list(client, self.project_id.as_deref(), self.chat_id.as_deref())?;
+        let works = View::read(features::works::list(client, self.project_id.as_deref(), self.work_parent(), None))?;
         let selected = if let Some(id) = self.work_id.as_deref() {
-            Some((features::works::get(client, id)?, View::read(features::works::diff(client, id))?))
+            Some(match View::read(features::works::get(client, id))? {
+                View::Ready(detail) => View::Ready((detail, View::read(features::works::diff(client, id))?)),
+                View::TooLarge { limit } => View::TooLarge { limit },
+            })
         } else {
             None
         };
-        self.validate_works(&works, selected.as_ref())?;
+        let empty = WorksResponse { works: Vec::new() };
+        let rows = match &works {
+            View::Ready(page) => &page.rows,
+            View::TooLarge { .. } => &empty,
+        };
+        match selected.as_ref() {
+            Some(View::TooLarge { .. }) => self.validate_list(rows)?,
+            Some(View::Ready(item)) => self.validate_works(rows, Some(item))?,
+            None => self.validate_works(rows, None)?,
+        }
         let approvals = features::approvals::list_pending(client)?;
         let lease = features::system::lease(client)?;
         Ok(Snapshots { chat, works, selected, approvals, lease })
@@ -140,11 +162,15 @@ impl Recovery {
                 app.forget_chat_writes(id);
                 app.chat.select(None, None);
                 app.chats.retain(|chat| chat.id != id);
-                app.works.clear_for_chat();
+                if self.work_parent().is_some() {
+                    app.works.clear_for_chat();
+                }
                 app.toast(ToastKind::Warning, "当前会话已不存在，已退出该会话");
             }
             Some("work") if self.work_id.as_deref() == Some(id) => {
                 app.works.injections.forget_work(id);
+                app.displays.works.remove(id);
+                app.works.transcript = Default::default();
                 app.works.clear_for_chat();
                 app.toast(ToastKind::Warning, "所选 Work 已不存在，已取消选择");
             }
@@ -165,9 +191,16 @@ impl Recovery {
         WindowRequest::Latest
     }
 
+    fn validate_list(&self, list: &WorksResponse) -> Result<(), ApiError> {
+        if list.works.iter().any(|w| !super::work::work_belongs(w, self.project_id.as_deref(), self.work_parent())) {
+            return Err(ApiError::Invalid("恢复快照的 Work 列表归属不一致".into()));
+        }
+        Ok(())
+    }
+
     fn validate_works(&self, list: &WorksResponse, selected: Option<&WorkSnapshot>) -> Result<(), ApiError> {
         let belongs = |w: &crate::api::dto::WorkRecord| {
-            super::work::work_belongs(w, self.project_id.as_deref(), self.chat_id.as_deref())
+            super::work::work_belongs(w, self.project_id.as_deref(), self.work_parent())
         };
         let matching = match (self.work_id.as_deref(), selected) {
             (None, None) => true,
@@ -179,7 +212,8 @@ impl Recovery {
             }
             _ => false,
         };
-        if !matching || !list.works.iter().all(belongs) {
+        self.validate_list(list)?;
+        if !matching {
             return Err(ApiError::Invalid("恢复快照中的 Work、所属会话或 Diff 不一致".into()));
         }
         Ok(())
@@ -227,13 +261,28 @@ impl Recovery {
         app.works.invalidate_requests();
         // replace_list uses this flag to discard a stale plan, diff and
         // live phase. Do not clear the barrier before installing the group.
-        apply::works(app, Ok(snapshots.works));
-        if let Some((detail, diff)) = snapshots.selected {
-            apply::work_detail(app, Ok(detail));
-            apply::diff(app, match diff {
-                View::Ready(diff) => Ok(diff),
-                View::TooLarge { limit } => Err(ApiError::ResponseTooLarge { limit }),
-            });
+        match snapshots.works {
+            View::Ready(page) => { apply::work_page(app, Ok(page)); }
+            View::TooLarge { limit } => {
+                app.works.replace_list(Vec::new(), true);
+                app.works.list_reduced = false;
+                app.works.reset_cursor();
+                app.works.error = Some(format!(
+                    "单条任务记录超过 {} MiB。请缩小到具体项目或会话后重试。", limit / (1024 * 1024)
+                ));
+            }
+        }
+        match snapshots.selected {
+            Some(View::Ready((detail, diff))) => {
+                app.works.detail_too_large = None;
+                apply::work_detail(app, Ok(detail));
+                apply::diff(app, match diff {
+                    View::Ready(diff) => Ok(diff),
+                    View::TooLarge { limit } => Err(ApiError::ResponseTooLarge { limit }),
+                });
+            }
+            Some(View::TooLarge { limit }) => app.works.discard_oversized_detail(limit),
+            None => {}
         }
         if app.conn.resync_replaces_transients() {
             app.resolved_approvals.clear();
@@ -281,8 +330,8 @@ type WorkSnapshot = (WorkDetailResponse, View<WorkDiffSummary>);
 
 pub struct Snapshots {
     chat: Option<View<ChatSnapshot>>,
-    works: WorksResponse,
-    selected: Option<WorkSnapshot>,
+    works: View<features::works::WorkPage>,
+    selected: Option<View<WorkSnapshot>>,
     approvals: ApprovalsListResponse,
     lease: DesktopLeaseResponse,
 }
@@ -292,8 +341,10 @@ impl Snapshots {
     pub(super) fn work_only(work: crate::api::dto::WorkRecord, diff: WorkDiffSummary) -> Self {
         Self {
             chat: None,
-            works: WorksResponse { works: vec![work.clone()] },
-            selected: Some((WorkDetailResponse { work, pending_approvals: vec![] }, View::Ready(diff))),
+            works: View::Ready(features::works::WorkPage {
+                rows: WorksResponse { works: vec![work.clone()] }, next_after_id: None, compact: false, reduced: false,
+            }),
+            selected: Some(View::Ready((WorkDetailResponse { work, pending_approvals: vec![], independent_workflow: None }, View::Ready(diff)))),
             approvals: ApprovalsListResponse { approvals: vec![] },
             lease: DesktopLeaseResponse { lease: crate::api::dto::DesktopLeaseState::Free },
         }
@@ -406,7 +457,7 @@ mod tests {
             tree.streaming_turn_id = current.map(str::to_owned);
             let chat = ChatSnapshot::prepare("a", WindowRequest::Latest, page, outline, tree.into()).unwrap();
             ticket.commit(&mut app, Snapshots {
-                chat: Some(View::Ready(chat)), works: WorksResponse { works: vec![] }, selected: None,
+                chat: Some(View::Ready(chat)), works: View::Ready(features::works::WorkPage { rows: WorksResponse { works: vec![] }, next_after_id: None, compact: false, reduced: false }), selected: None,
                 approvals: ApprovalsListResponse { approvals: vec![] },
                 lease: DesktopLeaseResponse { lease: DesktopLeaseState::Free },
             });
@@ -440,7 +491,7 @@ mod tests {
         let (page, outline, tree) = parts();
         let chat = ChatSnapshot::prepare("a", WindowRequest::Latest, page, outline, tree.into()).unwrap();
         ticket.commit(&mut app, Snapshots {
-            chat: Some(View::Ready(chat)), works: WorksResponse { works: vec![] }, selected: None,
+            chat: Some(View::Ready(chat)), works: View::Ready(features::works::WorkPage { rows: WorksResponse { works: vec![] }, next_after_id: None, compact: false, reduced: false }), selected: None,
             approvals: ApprovalsListResponse { approvals: vec![] },
             lease: DesktopLeaseResponse { lease: DesktopLeaseState::Free },
         });
@@ -467,7 +518,7 @@ mod tests {
         assert_eq!(app.conn.applied_epoch.as_deref(), Some("old"));
         assert_eq!(app.chat.branch_id.as_deref(), Some("old"));
         ticket.commit(&mut app, Snapshots {
-            chat: Some(View::Ready(chat)), works: WorksResponse { works: vec![] }, selected: None,
+            chat: Some(View::Ready(chat)), works: View::Ready(features::works::WorkPage { rows: WorksResponse { works: vec![] }, next_after_id: None, compact: false, reduced: false }), selected: None,
             approvals: ApprovalsListResponse { approvals: vec![] },
             lease: DesktopLeaseResponse { lease: DesktopLeaseState::Free },
         });
@@ -527,7 +578,7 @@ mod tests {
         let ticket = Recovery::begin(&mut app, 0..0).unwrap();
         let chat = View::read(Err(ApiError::ResponseTooLarge { limit })).ok();
         ticket.commit(&mut app, Snapshots {
-            chat, works: WorksResponse { works: vec![] }, selected: None,
+            chat, works: View::Ready(features::works::WorkPage { rows: WorksResponse { works: vec![] }, next_after_id: None, compact: false, reduced: false }), selected: None,
             approvals: ApprovalsListResponse { approvals: vec![] },
             lease: DesktopLeaseResponse { lease: DesktopLeaseState::Free },
         });
@@ -542,7 +593,8 @@ mod tests {
     fn wrong_work_or_parent_cannot_be_hidden_by_an_otherwise_valid_group() {
         let mut app = recovering();
         app.works.select("w".into());
-        app.nav.project_id = Some("p".into());
+        app.nav.project_id = Some("chat-project".into());
+        app.nav.work_project_id = Some("p".into());
         let ticket = Recovery::begin(&mut app, 0..0).unwrap();
         let row: WorkRecord = serde_json::from_value(json!({
             "id":"w", "project_id":"p", "parent_chat_id":"a", "title":"", "prompt":"",
@@ -552,20 +604,14 @@ mod tests {
             "created_at_ms":1, "updated_at_ms":1
         })).unwrap();
         let mut list = WorksResponse { works:vec![row.clone()] };
-        let mut selected = (WorkDetailResponse { work:row, pending_approvals:vec![] },
+        let mut selected = (WorkDetailResponse { work:row, pending_approvals:vec![], independent_workflow: None },
             View::Ready(WorkDiffSummary { work_id:"w".into(), checkpoint_seq:None, checkpoint_sha256:None, workspace_review_required:false, files:vec![], total_additions:0, total_deletions:0 }));
         assert!(ticket.validate_works(&list, Some(&selected)).is_ok());
         assert!(ticket.validate_works(&list, None).is_err());
         let empty = WorksResponse { works: Vec::new() };
         assert!(ticket.validate_works(&empty, Some(&selected)).is_ok());
-        selected.0.work.project_id = Some("other".into());
-        assert!(ticket.validate_works(&empty, Some(&selected)).is_err());
-        selected.0.work.project_id = Some("p".into());
-        list.works[0].project_id = None;
-        assert!(ticket.validate_works(&list, Some(&selected)).is_err());
-        list.works[0].project_id = Some("p".into());
-        app.nav.project_id = Some("other".into());
-        assert_eq!(ticket.status(&app), Status::SelectionChanged);
+        assert_eq!(ticket.work_parent(), Some("a"));
+        assert!(ticket.project_id.is_none());
         if let View::Ready(diff) = &mut selected.1 { diff.work_id = "wrong".into(); }
         assert!(ticket.validate_works(&list, Some(&selected)).is_err());
         selected.1 = View::TooLarge { limit: crate::api::client::JSON_GET_LIMIT };
@@ -575,5 +621,26 @@ mod tests {
         selected.0.work.parent_chat_id = Some("a".into());
         list.works[0].parent_chat_id = Some("other".into());
         assert!(ticket.validate_works(&list, Some(&selected)).is_err());
+
+        // Reconnecting in the project view preserves the open Chat while
+        // accepting independent tasks and children of other Chats in it.
+        app.nav.work_scope_project_only = true;
+        assert_eq!(ticket.status(&app), Status::SelectionChanged);
+        app.conn.resync_in_flight = false;
+        let project = Recovery::begin(&mut app, 0..0).unwrap();
+        assert_eq!(project.chat_id.as_deref(), Some("a"));
+        assert_eq!(project.work_parent(), None);
+        assert_eq!(project.project_id.as_deref(), Some("p"));
+        selected.0.work.project_id = Some("other".into());
+        assert!(project.validate_works(&empty, Some(&selected)).is_err());
+        selected.0.work.project_id = Some("p".into());
+        selected.0.work.parent_chat_id = None;
+        assert!(project.validate_works(&list, Some(&selected)).is_ok());
+        list.works[0].project_id = None;
+        assert!(project.validate_works(&list, Some(&selected)).is_err());
+        list.works[0].project_id = Some("other".into());
+        assert!(project.validate_works(&list, Some(&selected)).is_err());
+        app.nav.work_project_id = Some("other".into());
+        assert_eq!(project.status(&app), Status::SelectionChanged);
     }
 }

@@ -84,6 +84,56 @@ pub struct Write {
 }
 
 impl AppState {
+    /// A sidebar preference can be changed without selecting the Work or
+    /// fetching its full result. Share the per-Work write lock across views.
+    pub(crate) fn begin_work_pin(&mut self, id: &str, pinned: bool) -> Option<PendingWrite> {
+        if !self.works.list.iter().any(|w| w.id == id && w.pinned != pinned && self.work_in_scope(w)) {
+            return None;
+        }
+        self.begin_work_control(id)
+    }
+
+    /// Pin and permission mutations can both start outside the inspector.
+    /// Keep the physical lock until the worker returns, even after navigation.
+    pub(crate) fn begin_work_control(&mut self, id: &str) -> Option<PendingWrite> {
+        if self.is_preview() || self.conn.phase != ConnPhase::Ready
+            || self.conn.resync_pending.is_some() || self.conn.epoch_changed()
+            || id.trim().is_empty() || self.work_busy(id)
+        {
+            return None;
+        }
+        let pending = PendingWrite {
+            operation: self.next_operation(),
+            stream: self.conn.stream_generation,
+            resync: self.conn.resync_generation,
+        };
+        let daemon = DaemonIdentity::capture(self);
+        self.works.writes.active.insert(id.to_owned(), (pending, daemon));
+        Some(pending)
+    }
+
+    pub(crate) fn finish_work_control(&mut self, id: &str, pending: PendingWrite) -> bool {
+        let Some((operation, daemon)) = self.works.writes.active.get(id) else {
+            return false;
+        };
+        if *operation != pending {
+            return false;
+        }
+        let same = daemon.same_daemon(self);
+        self.works.writes.active.remove(id);
+        if !same {
+            return false;
+        }
+        if !pending.current(&self.conn) || self.conn.phase != ConnPhase::Ready
+            || self.conn.resync_pending.is_some() || self.conn.epoch_changed()
+        {
+            self.works.writes.revision = self.works.writes.revision.wrapping_add(1);
+            self.works.refresh.changed();
+            return false;
+        }
+        true
+    }
+
     pub fn work_busy(&self, id: &str) -> bool {
         self.works.writes.rollbacks.contains_key(id)
             || self
@@ -110,7 +160,8 @@ impl AppState {
                     && match change {
                         Change::Cancel => true,
                         Change::Resume(req) => {
-                            !self.injection_sending()
+                            !self.works.resume_tier_locked(w)
+                                && !self.injection_sending()
                                 && !self.works.diff_loading
                                 && !self.works.detail_loading
                                 && !self.works.detail_failed
@@ -147,11 +198,14 @@ impl AppState {
 
     fn lock_work(
         &mut self,
-        ticket: WorkTicket,
+        mut ticket: WorkTicket,
         id: &str,
         key: String,
         previous: Option<Retry>,
     ) -> Write {
+        // Both mutation builders validate the effective parent. Retain the
+        // project-only mode separately even when that parent is absent.
+        ticket.work_scope_project_only = self.nav.work_scope_project_only;
         let operation = PendingWrite {
             operation: self.next_operation(),
             stream: self.conn.stream_generation,
@@ -232,8 +286,8 @@ impl AppState {
         };
         let ticket = self.works.begin(
             Request::Change,
-            self.nav.project_id.as_deref(),
-            self.chat.chat_id.as_deref(),
+            self.nav.work_project().as_deref(),
+            self.nav.work_parent(self.chat.chat_id.as_deref()),
             Some(id),
         )?;
         let operation = self.next_operation();
@@ -268,8 +322,8 @@ impl AppState {
             return None;
         }
         let ticket = self.works.begin_rollback(
-            self.nav.project_id.as_deref(),
-            self.chat.chat_id.as_deref(),
+            self.nav.work_project().as_deref(),
+            self.nav.work_parent(self.chat.chat_id.as_deref()),
             id,
             request,
         )?;
@@ -310,8 +364,8 @@ impl AppState {
         }
         // The new stream may have read the row before the old POST reached
         // the server. Retire that read without applying the old HTTP result.
-        if (self.nav.project_id.is_none() || self.nav.project_id == sent.project)
-            && (self.chat.chat_id.is_none() || self.chat.chat_id == sent.parent)
+        if (self.nav.work_project().is_none() || *self.nav.work_project() == sent.project)
+            && self.work_chat_filter().is_none_or(|id| Some(id) == sent.parent.as_deref())
         {
             self.works.writes.revision = self.works.writes.revision.wrapping_add(1);
             self.works.refresh.changed();
@@ -419,6 +473,19 @@ impl AppState {
             self.works.writes.retries.remove(&sent.id);
         }
         self.works.refresh.changed();
+        if let Err(ApiError::Api { status: 423, code, .. }) = &result
+            && code == "work_tier_locked"
+        {
+            self.works.invalidate_workflow();
+        }
+        if let Err(error) = &result
+            && let Some(reason) = error.workspace_refusal()
+        {
+            self.works.revoke_review();
+            self.works.dismiss_conflict();
+            self.toast(crate::app::ToastKind::Warning, reason);
+            return UiHint::Instant;
+        }
         if let Err(error) = &result
             && error.is_conflict()
             && matches!(

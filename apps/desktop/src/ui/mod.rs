@@ -5,22 +5,32 @@
 //! scheduling meets blocking HTTP.
 
 pub mod adapter;
+mod annotations;
 pub mod composer;
 pub mod compress;
+pub mod editor;
+pub mod icons;
+mod inline_files;
 pub mod kit;
 pub mod memory_view;
 pub mod message;
 pub mod models_view;
 pub mod motion;
+mod picker;
+mod questions;
 pub mod right_panel;
+#[cfg(test)]
 pub mod scenes;
 pub mod settings_view;
 pub mod shell;
 pub mod sidebar;
+mod slash;
 pub mod stage;
 pub mod state;
 pub mod tokens;
+pub mod transcript;
 pub mod widgets;
+pub mod workdesk;
 
 use crate::app::AppState;
 use state::UiState;

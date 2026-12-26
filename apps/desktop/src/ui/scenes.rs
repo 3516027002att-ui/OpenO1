@@ -1,11 +1,5 @@
-//! Deterministic dev scenes for headless inspection (`--list-scenes`,
-//! `--scene shell|chat-long`).
-//!
-//! Debug builds only. The data is fixed preview DTOs kept in
-//! `AppState::preview`; it never touches the daemon, never mixes with real
-//! chat state, and every dispatch is disabled while a preview is active.
-
-#![cfg(debug_assertions)]
+//! Deterministic fixtures for layout tests. Only the test harness builds
+//! this module. No application window or headless command registers it.
 
 use serde_json::json;
 
@@ -174,7 +168,7 @@ fn build(long: bool) -> Preview {
 
 fn project(id: &str, name: &str, pinned: bool) -> Project {
     Project {
-        id: id.into(),
+        project_kind: Default::default(), instructions: String::new(), id: id.into(),
         name: name.into(),
         description: String::new(),
         workspace_mode: Default::default(),
@@ -190,7 +184,7 @@ fn project(id: &str, name: &str, pinned: bool) -> Project {
 
 fn chat(id: &str, project_id: &str, title: &str, pinned: bool) -> Chat {
     Chat {
-        id: id.into(),
+        temporary: false, reference_memory: true, id: id.into(),
         project_id: Some(project_id.into()),
         title: title.into(),
         title_locked: false,
@@ -215,6 +209,7 @@ fn chat(id: &str, project_id: &str, title: &str, pinned: bool) -> Chat {
 
 fn work(now: u64) -> WorkRecord {
     WorkRecord {
+        compact: false,
         id: "work_preview".into(),
         project_id: Some("proj_preview_1".into()),
         parent_chat_id: Some("chat_preview".into()),
@@ -222,7 +217,11 @@ fn work(now: u64) -> WorkRecord {
         title: "解析器优化".into(),
         prompt: "分析并优化查询归一化".into(),
         execution_tier: OrchestrationProfileKind::Boost,
+        permission_tier: None,
+        max_permission_tier: None,
+        permission_revision: None,
         reasoning_effort: None,
+        model_override: None,
         budget_mode: Default::default(),
         status: WorkStatus::Running,
         phase: "verifying".into(),

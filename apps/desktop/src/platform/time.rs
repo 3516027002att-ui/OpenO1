@@ -6,6 +6,28 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Use the same local civil date as messages. A display refresh can cross
+/// midnight without a navigation, so cache the conversion for one minute.
+pub fn today() -> (u32, u32, &'static str, u32) {
+    type Date = (u32, u32, &'static str, u32);
+    thread_local! {
+        static MINUTE: std::cell::Cell<Option<(u64, Date)>> = const { std::cell::Cell::new(None) };
+    }
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Some((minute, date)) = MINUTE.get() && minute == secs / 60 {
+        return date;
+    }
+    let (dt, _) = to_local_parts(secs.saturating_mul(1000));
+    let year = dt.year - i32::from(dt.month < 3);
+    // Gregorian weekday offsets for March-based years, indexed by month.
+    let offset = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4][dt.month as usize - 1];
+    let day = (year + year / 4 - year / 100 + year / 400 + offset + dt.day as i32).rem_euclid(7);
+    let weekday = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"][day as usize];
+    let date = (dt.month, dt.day, weekday, dt.hour);
+    MINUTE.set(Some((secs / 60, date)));
+    date
+}
+
 /// Format `ms` (Unix epoch milliseconds) relative to the current local date:
 /// - same day: `HH:MM`
 /// - same year: `MM-DD HH:MM`

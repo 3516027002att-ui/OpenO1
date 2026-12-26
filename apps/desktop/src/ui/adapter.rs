@@ -10,27 +10,42 @@ pub mod display;
 #[cfg(test)]
 mod callback_tests;
 mod previews;
+pub(crate) use previews::local_image;
 mod drafts;
+mod first_turn;
+pub(crate) use first_turn::{first_turn_has_file, temporary_blocker, temporary_memory_locked};
+
+pub(super) fn end_temporary(root: &mut Root) {
+    first_turn::end_temporary(root);
+}
+
+pub use first_turn::{FirstTurn, first_turn_pending, has_alternate_draft, new_chat, switch_draft};
 pub use drafts::{
     acknowledge_send, attach_files, begin_edit, begin_fork, cancel_fork, capture_region_screen,
     capture_virtual_screen, download_artifact, fetch_imported_reasoning, send_composer, send_review,
 };
+mod reports;
+pub(crate) use reports::{Typing, ReportPage, read_reports};
 mod mutations;
 pub use mutations::{acknowledge_edit, edit_review};
 mod panels;
 mod works;
+pub(crate) use works::more as more_works;
 mod control;
+pub(super) mod questions;
 mod navigation;
+pub(crate) use navigation::more_chats;
 pub use navigation::{select_project, select_project_all, select_project_unassigned};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{TryRecvError, sync_channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
-use rune::{AppHandle, Tx};
+use rune::Tx;
 
 use crate::api::event_io::StreamStop;
+use crate::api::error::ConnectionIssue;
 use crate::api::sse::{self, SseItem};
 use crate::api::{ApiError, Client, EventStream};
 use crate::app::state::{ToastKind, now_ms};
@@ -48,16 +63,6 @@ const STREAM_QUEUE: usize = 4096;
 const MAX_EVENTS_PER_FRAME: usize = 256;
 // Permit one replacement while a retired reader releases its socket and queue.
 const MAX_STREAM_READERS: usize = 2;
-static HANDLE: OnceLock<AppHandle<Root>> = OnceLock::new();
-
-/// Install the app handle once the Rune app exists.
-pub fn install(handle: AppHandle<Root>) {
-    let _ = HANDLE.set(handle);
-}
-
-fn handle() -> Option<AppHandle<Root>> {
-    HANDLE.get().cloned()
-}
 
 fn hint_tx(tx: &mut Tx, hint: UiHint) {
     match hint {
@@ -76,7 +81,7 @@ fn worker_result<T>(work: impl FnOnce() -> Result<T, ApiError>) -> Result<T, Api
 
 /// Deliver a task-start failure through the same callback as an HTTP
 /// failure. The callback remains available until the worker is accepted.
-fn spawn_job<T, W, A>(root: &mut Root, client: Client, work: W, apply_fn: A)
+pub(super) fn spawn_job<T, W, A>(root: &mut Root, client: Client, work: W, apply_fn: A)
 where
     T: Send + 'static,
     W: FnOnce(&Client) -> Result<T, ApiError> + Send + 'static,
@@ -84,7 +89,7 @@ where
 {
     let apply_fn = Arc::new(apply_fn);
     let callback = Arc::clone(&apply_fn);
-    let spawned = handle().is_some_and(|handle| {
+    let spawned = root.ui.handle.clone().is_some_and(|handle| {
         rune::task::spawn("openo1-job", move || {
             let result = worker_result(|| work(&client));
             handle.update(move |root, tx| {
@@ -99,7 +104,7 @@ where
     }
 }
 
-fn root_job<T, W, A>(root: &mut Root, client: Client, work: W, apply_fn: A)
+pub(super) fn root_job<T, W, A>(root: &mut Root, client: Client, work: W, apply_fn: A)
 where
     T: Send + 'static,
     W: FnOnce(&Client) -> Result<T, ApiError> + Send + 'static,
@@ -146,12 +151,7 @@ pub fn dispatch(root: &mut Root, cmd: Command) {
         Command::CaptureScreen => drafts::capture_screen(root),
         Command::LoadArtifactImage { artifact_id } => previews::retry(root, artifact_id),
         other => {
-            let Some(client) = root.app.client().cloned() else {
-                if matches!(other, Command::EmergencyStop { .. }) {
-                    root.app.toast(ToastKind::Error, "无法提交急停，尚未连接守护进程");
-                }
-                return;
-            };
+            let Some(client) = root.app.client().cloned() else { return };
             dispatch_with_client(root, client, other);
         }
     }
@@ -161,7 +161,7 @@ fn connect(root: &mut Root) {
     if root.app.conn.connect_in_flight {
         return;
     }
-    let Some(handle) = handle() else { return };
+    let Some(handle) = root.ui.handle.clone() else { return };
     if root.ui.stream.is_some() {
         stop_stream(root);
         mark_stream_interruption(root);
@@ -178,6 +178,7 @@ fn connect(root: &mut Root) {
             hint_tx(tx, hint);
             if root.app.conn.phase == ConnPhase::Ready {
                 root.app.conn.phase = ConnPhase::Connecting;
+                first_turn::retire_replaced(root);
                 root.app.conn.bootstrap_pending = true;
                 root.app.conn.recovered_work_selection = None;
                 start_stream(root);
@@ -190,7 +191,7 @@ fn connect(root: &mut Root) {
     if result.is_err() {
         root.app.conn.connect_in_flight = false;
         root.app.conn.phase = ConnPhase::Offline;
-        root.app.conn.last_error = Some("无法启动连接任务".into());
+        root.app.conn.last_error = Some(ConnectionIssue::Interrupted);
         schedule_reconnect(root);
     }
 }
@@ -227,18 +228,8 @@ fn bootstrap(root: &mut Root) {
     }
     dispatch(root, Command::LoadProviders);
     dispatch(root, Command::LoadBindings);
-    dispatch(
-        root,
-        Command::LoadMemories {
-            layer: root.app.memory.layer,
-            status: root.app.memory.status,
-        },
-    );
-    dispatch(root, Command::LoadThreads);
-    dispatch(root, Command::LoadDreamConfig);
     if root.app.nav.screen == crate::app::Screen::Memory {
-        dispatch(root, Command::LoadMesh);
-        dispatch(root, Command::LoadDreamRuns);
+        dispatch(root, Command::LoadMemories { layer: None, status: None });
     }
 }
 
@@ -247,36 +238,39 @@ fn dispatch_with_client(root: &mut Root, client: Client, cmd: Command) {
     match cmd {
         // ---- system -------------------------------------------------------------
         C::Connect | C::CaptureScreen | C::LoadArtifactImage { .. } => {}
-        C::RefreshHealth | C::RefreshCapabilities | C::LoadLease | C::EmergencyStop { .. } | C::ResetEmergencyStop
+        C::RefreshHealth | C::RefreshCapabilities | C::LoadLease | C::ResetEmergencyStop
         | C::ResolveApproval { .. } | C::LoadApprovals => control::dispatch(root, client, cmd),
 
         // ---- projects & chats ---------------------------------------------------
         C::LoadProjects { .. } | C::CreateProject { .. } | C::UpdateProject { .. }
         | C::DeleteProject { .. } | C::LoadChats { .. }
-        | C::CreateChat { .. } | C::UpdateChat { .. } | C::DeleteChat { .. } => {
+        | C::UpdateChat { .. } | C::DeleteChat { .. } => {
             navigation::dispatch(root, client, cmd)
         }
         C::LoadNodeWindow(request) => load_window(root, client, request),
         C::LoadOutline { chat_id, branch_id } => {
             let guard = ChatRead::new(root);
-            job(root,
+            root_job(root,
                 client,
                 move |c| features::chat::outline(c, &chat_id, branch_id.as_deref()),
-                move |app, res| {
-                    if !guard.matches(app) { return UiHint::None; }
-                    apply::outline(app, res)
+                move |root, res| {
+                    if !guard.matches(&root.app) { return UiHint::None; }
+                    if first_turn::retire_missing(root, res.as_ref().err()) { return UiHint::Instant; }
+                    apply::outline(&mut root.app, res)
                 },
             )
         }
         C::LoadTree { chat_id, include_reverted } => {
             let guard = ChatRead::new(root);
             let turn = root.app.chat.turn_generation;
-            job(root,
+            root_job(root,
                 client,
                 move |c| features::chat::tree(c, &chat_id, include_reverted)
                     .map(crate::app::branches::IndexedTree::from),
-                move |app, res| {
-                    if !guard.matches(app) { return UiHint::None; }
+                move |root, res| {
+                    if !guard.matches(&root.app) { return UiHint::None; }
+                    if first_turn::retire_missing(root, res.as_ref().err()) { return UiHint::Instant; }
+                    let app = &mut root.app;
                     if let Ok(tree) = &res {
                         if app.chat.chat_id.as_ref() != Some(&tree.chat_id) { return UiHint::None; }
                         if app.chat.branch_id.as_ref().is_some_and(|b| b != &tree.active_branch_id) {
@@ -303,7 +297,7 @@ fn dispatch_with_client(root: &mut Root, client: Client, cmd: Command) {
 
         // ---- works --------------------------------------------------------------
         C::LoadWorks { .. } | C::LoadWork { .. } | C::StartWork { .. }
-        | C::CancelWork { .. } | C::ResumeWork { .. } | C::InjectWork { .. }
+        | C::CancelWork { .. } | C::PinWork { .. } | C::ResumeWork { .. } | C::InjectWork { .. }
         | C::ControlWorker { .. } | C::LoadDiff { .. } | C::RollbackWork { .. } => {
             works::dispatch(root, client, cmd)
         }
@@ -334,11 +328,11 @@ pub fn start_stream(root: &mut Root) {
     let Some(client) = root.app.client().cloned() else {
         return;
     };
-    let Some(handle) = handle() else { return };
+    let Some(handle) = root.ui.handle.clone() else { return };
     root.ui.stream_readers.retain(|weak| weak.strong_count() > 0);
     if root.ui.stream_readers.len() >= MAX_STREAM_READERS {
         root.app.conn.phase = ConnPhase::Offline;
-        root.app.conn.last_error = Some("正在等待旧事件流退出".into());
+        root.app.conn.last_error = Some(ConnectionIssue::Interrupted);
         schedule_reconnect(root);
         return;
     }
@@ -380,7 +374,7 @@ pub fn start_stream(root: &mut Root) {
     if spawned.is_err() {
         stop_stream(root);
         root.app.conn.phase = ConnPhase::Offline;
-        root.app.conn.last_error = Some("无法启动事件流任务".into());
+        root.app.conn.last_error = Some(ConnectionIssue::Interrupted);
         schedule_reconnect(root);
     }
 }
@@ -417,7 +411,7 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
                     if root.app.conn.epoch_changed() {
                         // Clear before any new-process data can be rendered,
                         // even if the subsequent recovery snapshot fails.
-                        root.app.chat.clear_transient_turns();
+                        root.app.clear_daemon_transients();
                     } else {
                         root.app.conn.phase = ConnPhase::Ready;
                     }
@@ -434,6 +428,7 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
                         reconnect_reason = Some("守护进程已更换，尚未收到恢复指令".into());
                         break;
                     }
+                    let question_event = matches!(env.event, crate::api::dto::EventMsg::QuestionsChanged { .. });
                     let outcome = events::apply_event(&mut root.app, env);
                     changed |= outcome.applied;
                     if let Some(latest) = outcome.resync_from {
@@ -441,6 +436,9 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
                         break;
                     }
                     if outcome.applied {
+                        if question_event {
+                            root.ui.questions.invalidate();
+                        }
                         root.app.conn.commit_epoch();
                         root.app.conn.reconnect_attempts = 0;
                         root.app.conn.last_resync_seq = None;
@@ -476,6 +474,9 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
         }
     }
 
+    // A new daemon may reuse the same endpoint. Compare the opened epoch
+    // before issuing a recovery GET or bootstrapping the previous selection.
+    changed |= first_turn::retire_replaced(root);
     if let Some(latest) = resync {
         // Pause application, not the subscription. Only a committed snapshot
         // may move the applied cursor to this control frame's latest_seq.
@@ -490,7 +491,7 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
         if !root.app.conn.epoch_changed() && root.app.conn.last_resync_seq.is_some() {
             // A live-only gap can move the head on every attempt. A different
             // target alone is not evidence of any applied incremental event.
-            schedule_resync_retry(root, "尚未收到连续增量，守护进程再次要求恢复".into());
+            schedule_resync_retry(root, ConnectionIssue::Interrupted);
         } else {
             root.app.conn.resync_attempts = 0;
             resync_snapshots(root, latest);
@@ -499,7 +500,7 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
     } else if let Some(reason) = reconnect_reason.or(closed) {
         stop_stream(root);
         root.app.conn.phase = ConnPhase::Offline;
-        root.app.conn.last_error = Some(reason.clone());
+        root.app.conn.last_error = Some(ConnectionIssue::Interrupted);
         mark_stream_interruption(root);
         root.app.toast(ToastKind::Warning, reason);
         schedule_reconnect(root);
@@ -521,6 +522,8 @@ fn invalidate_reads(root: &mut Root) {
     app.lease_generation = app.lease_generation.wrapping_add(1);
     app.chat_list_generation = app.chat_list_generation.wrapping_add(1);
     app.project_list_generation = app.project_list_generation.wrapping_add(1);
+    app.nav.chats_loading = false;
+    app.nav.projects_loading = false;
     app.create_generation = app.create_generation.wrapping_add(1);
     root.ui.reset_ack = None;
 }
@@ -544,8 +547,8 @@ fn resync_snapshots(root: &mut Root, latest: u64) {
     if root.app.conn.resync_pending != Some(latest) || root.app.conn.resync_in_flight {
         return;
     }
-    let Some(handle) = handle() else {
-        schedule_resync_retry(root, "Rune 应用句柄不可用".into());
+    let Some(handle) = root.ui.handle.clone() else {
+        schedule_resync_retry(root, ConnectionIssue::Interrupted);
         return;
     };
     let Some(ticket) = Recovery::begin(&mut root.app, root.ui.visible_message_rows.clone()) else { return };
@@ -561,7 +564,7 @@ fn resync_snapshots(root: &mut Root, latest: u64) {
                     return Ok(Recovered::OtherDaemon(Box::new(fresh)));
                 }
             }
-            let client = previous.as_ref().ok_or_else(|| ApiError::Discovery("守护进程不可用".into()))?;
+            let client = previous.as_ref().ok_or(ApiError::Discovery(ConnectionIssue::Missing))?;
             let snapshots = ticket.fetch(client);
             // The last response may have been buffered across a daemon restart.
             // Check discovery on the worker before accepting a group or a 404.
@@ -578,8 +581,8 @@ fn resync_snapshots(root: &mut Root, latest: u64) {
             }
         });
     });
-    if let Err(error) = spawn_result {
-        schedule_resync_retry(root, format!("无法启动快照任务：{error}"));
+    if spawn_result.is_err() {
+        schedule_resync_retry(root, ConnectionIssue::Interrupted);
     }
 }
 
@@ -596,6 +599,7 @@ fn finish_recovery(root: &mut Root, ticket: Recovery, result: Result<Recovered, 
         }
         Status::Current => {}
     }
+    let temporary_id = root.app.nav.temporary.then(|| root.app.chat.chat_id.clone()).flatten();
     match result {
         Ok(Recovered::Snapshots(snapshots)) => {
             ticket.commit(&mut root.app, snapshots);
@@ -626,27 +630,31 @@ fn finish_recovery(root: &mut Root, ticket: Recovery, result: Result<Recovered, 
             let generation = root.app.lease_generation;
             apply::connect(&mut root.app, Ok(*fresh), generation);
             root.app.conn.phase = ConnPhase::Connecting;
-            root.app.chat.clear_transient_turns();
+            first_turn::retire_replaced(root);
             start_stream(root);
         }
         Err(error) if ticket.retire_missing(&mut root.app, &error) => {
-            // Unlike a confirmed local deletion, keep unsent input parked
-            // under its original branch. This never transfers it to a new chat.
-            sync_selection(root);
+            if let Some(id) = temporary_id && root.app.chat.chat_id.is_none() {
+                first_turn::retire_temporary(root, Some(&id));
+            } else {
+                // Only ordinary drafts survive a missing Chat. A missing Work
+                // alone leaves the current temporary conversation intact.
+                sync_selection(root);
+            }
         }
         Err(error) => {
             root.app.conn.resync_rediscover |= error.is_unauthorized()
                 || matches!(error, ApiError::Transport(_) | ApiError::Discovery(_));
-            schedule_resync_retry(root, error.user_message());
+            schedule_resync_retry(root, error.connection_issue());
         }
     }
     true
 }
 
-fn schedule_resync_retry(root: &mut Root, reason: String) {
+fn schedule_resync_retry(root: &mut Root, issue: ConnectionIssue) {
     root.app.conn.resync_in_flight = false;
     root.app.conn.phase = ConnPhase::Offline;
-    root.app.conn.last_error = Some(format!("重新同步失败：{reason}"));
+    root.app.conn.last_error = Some(issue);
     let attempts = root.app.conn.resync_attempts.min(6);
     let delay_ms = (1_000u64 << attempts).min(60_000);
     root.app.conn.resync_attempts = root.app.conn.resync_attempts.saturating_add(1);
@@ -735,11 +743,18 @@ fn load_window(root: &mut Root, client: Client, request: WindowRequest) {
     chat.invalidate_window();
     chat.loading = true;
     let generation = chat.window_generation;
-    job(root, client, move |client| {
+    root_job(root, client, move |client| {
         let page = features::chat::node_window(client, &chat_id, branch.as_deref(), cursor, PAGE_SIZE)?;
         validate_page(&page, &chat_id, branch.as_deref())?;
         Ok(page)
-    }, move |app, page| finish_window(app, guard, generation, &request, page));
+    }, move |root, page| {
+        if generation == root.app.chat.window_generation && guard.matches(&root.app)
+            && first_turn::retire_missing(root, page.as_ref().err())
+        {
+            return UiHint::Instant;
+        }
+        finish_window(&mut root.app, guard, generation, &request, page)
+    });
 }
 
 fn finish_window(app: &mut crate::app::AppState, guard: ChatRead, generation: u64, request: &WindowRequest,
@@ -767,6 +782,11 @@ fn maybe_refresh_chat(root: &mut Root) -> bool {
     let Some(chat_id) = root.app.chat.chat_id.clone() else {
         return false;
     };
+    // An SSE update may announce a temporary node before the POST returns
+    // its ID. Keep the current page until the attachment receipt can bind.
+    if root.app.nav.temporary && root.app.tree_write_pending(&chat_id) {
+        return false;
+    }
     root.app.chat.stale = false;
     root.app.chat.context_generation = root.app.chat.context_generation.wrapping_add(1);
     let branch = root.app.chat.branch_id.clone();
@@ -792,15 +812,21 @@ fn maybe_refresh_chat(root: &mut Root) -> bool {
 /// Per-frame work: merge a bounded batch of events, honour resync, refresh a
 /// stale snapshot, reconnect, and flush semantic scroll requests.
 pub fn poll(root: &mut Root, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    let mut changed = first_turn::retire_replaced(root);
+    first_turn::observe_screen(root);
     changed |= drain_stream(root, tx);
     changed |= sync_selection(root);
+    changed |= crate::ui::editor::poll(root, tx);
+    changed |= crate::ui::annotations::retire_stale(root);
     changed |= drafts::pump_uploads(root);
     changed |= maybe_retry_resync(root);
-    changed |= control::poll(root);
+    changed |= control::poll(root, tx);
+    changed |= questions::poll(root, tx);
     changed |= panels::poll(root);
     changed |= works::poll(root, tx);
+    changed |= crate::ui::workdesk::conversation::poll(root, tx);
     changed |= maybe_refresh_chat(root);
+    changed |= reports::poll(root, tx);
     changed |= maybe_reconnect(root);
     let toast_count_before = root.app.toasts.len();
     let now = now_ms();
@@ -840,7 +866,7 @@ pub fn poll(root: &mut Root, tx: &mut Tx) -> bool {
 pub fn visible_rows(root: &mut Root, rows: std::ops::Range<usize>) {
     if root.ui.visible_message_rows != rows {
         root.ui.visible_message_rows = rows;
-        if !root.app.is_preview() && let Some(handle) = handle() {
+        if !root.app.is_preview() && let Some(handle) = &root.ui.handle {
             handle.wake();
         }
     }
@@ -866,7 +892,7 @@ pub fn select_chat(root: &mut Root, chat_id: String) {
 
 /// Bind all dependent views in one place, including selections from Chat
 /// create/delete callbacks, branch changes and snapshot recovery.
-fn sync_selection(root: &mut Root) -> bool {
+pub(super) fn sync_selection(root: &mut Root) -> bool {
     if root.app.is_preview() { return false; }
     let changed = root.ui.bound_project_id != root.app.nav.project_id
         || root.ui.bound_chat_id != root.app.chat.chat_id;
@@ -878,6 +904,15 @@ fn sync_selection(root: &mut Root) -> bool {
         root.ui.sidebar_menu_project = None;
         root.ui.sidebar_menu_chat = None;
         root.ui.sidebar_confirm_delete = None;
+    }
+    let work_changed = root.ui.bound_work_parent_id.as_deref() != root.app.work_chat_filter()
+        || &root.ui.bound_work_project_id != root.app.nav.work_project()
+        || root.ui.bound_work_project_only != root.app.nav.work_scope_project_only;
+    if work_changed {
+        root.ui.bound_work_parent_id = root.app.work_chat_filter().map(str::to_owned);
+        root.ui.bound_work_project_only = root.app.nav.work_scope_project_only;
+        root.ui.bound_work_project_id.clone_from(root.app.nav.work_project());
+        root.ui.workspace.reset_list();
         root.ui.collapsed_diff_files.clear();
         root.ui.selected_diff_files.clear();
         root.ui.expanded_diffs.clear();
@@ -885,21 +920,11 @@ fn sync_selection(root: &mut Root) -> bool {
         if root.app.conn.phase == ConnPhase::Ready && root.app.conn.resync_pending.is_none() {
             let command = root.app.load_works_command();
             dispatch(root, command);
-            if root.app.nav.screen == crate::app::Screen::Memory
-                && let Some(project_id) = root.app.nav.project_id.clone()
-            {
-                dispatch(
-                    root,
-                    Command::LoadProjectMemories {
-                        project_id,
-                        include_inactive: false,
-                    },
-                );
-            }
         }
     }
+    let form_changed = crate::ui::workdesk::drafts::bind(root);
     let injection_changed = root.bind_injection();
-    drafts::bind(root) || injection_changed || changed
+    drafts::bind(root) || injection_changed || work_changed || form_changed || changed
 }
 
 fn guess_mime(name: &str) -> String {
@@ -926,4 +951,45 @@ fn guess_mime(name: &str) -> String {
         _ => "application/octet-stream",
     }
     .to_string()
+}
+
+pub(super) fn project_memory(root: &mut Root, id: String, remove: Option<String>) {
+    let Some(client) = root.app.client().cloned() else { return; };
+    let editor = &mut root.ui.project_editor;
+    if editor.id.as_ref() != Some(&id) || editor.loading { return; }
+    editor.loading = true;
+    editor.error = None;
+    editor.confirm = None;
+    let generation = editor.generation;
+    let target = id.clone();
+    let daemon = root.app.conn.daemon_generation;
+    spawn_job(root, client, move |c| {
+        if let Some(mid) = remove {
+            let response = features::projects::forget_chat_memory(c, &id, &mid)?;
+            if response["deleted"] != true || response["id"] != mid {
+                return Err(ApiError::Invalid("项目记忆删除回执不匹配".into()));
+            }
+        }
+        let page = features::projects::chat_memories(c, &id)?;
+        if page.memories.iter().any(|m| m.project_id != id) {
+            return Err(ApiError::Invalid("项目记忆归属不匹配".into()));
+        }
+        Ok(page.memories)
+    }, move |root, result| {
+        let editor = &mut root.ui.project_editor;
+        if editor.generation != generation || editor.id.as_ref() != Some(&target) {
+            return UiHint::None;
+        }
+        editor.loading = false;
+        if root.app.conn.daemon_generation != daemon {
+            editor.memories.clear();
+            editor.error = Some("本机服务已切换，请重新打开项目设置".into());
+        } else {
+            match result {
+                Ok(memories) => editor.memories = memories,
+                Err(e) => editor.error = Some(e.user_message()),
+            }
+        }
+        UiHint::Instant
+    });
 }

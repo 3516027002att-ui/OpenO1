@@ -383,7 +383,10 @@ impl Client {
         cursor_epoch: Option<&str>,
         stop: &Arc<StreamStop>,
     ) -> Result<EventStream, ApiError> {
-        let mut query = vec![("work_state_events", "true".to_owned())];
+        let mut query = vec![
+            ("work_state_events", "true".to_owned()),
+            ("work_progress_events", "true".to_owned()),
+        ];
         if let Some(seq) = last_event_id {
             query.push(("since_seq", seq.to_string()));
         }

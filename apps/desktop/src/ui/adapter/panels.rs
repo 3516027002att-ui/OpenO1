@@ -505,7 +505,7 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                 Read::ProjectMemories,
                 move |c| projects::memories(c, &project_id, include_inactive),
                 move |app, res| {
-                    if app.nav.project_id.as_deref() != Some(pid.as_str()) {
+                    if app.nav.work_project().as_deref() != Some(pid.as_str()) {
                         return UiHint::None;
                     }
                     apply::project_memories(app, res)
@@ -525,7 +525,7 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                     if ok {
                         root.ui.proj_mem_open = false;
                         root.ui.proj_mem_edit_id = None;
-                        if root.app.nav.project_id.as_deref() == Some(pid.as_str()) {
+                        if root.app.nav.work_project().as_deref() == Some(pid.as_str()) {
                             super::dispatch(
                                 root,
                                 C::LoadProjectMemories {
@@ -556,7 +556,7 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                     if ok {
                         root.ui.proj_mem_open = false;
                         root.ui.proj_mem_edit_id = None;
-                        if root.app.nav.project_id.as_deref() == Some(pid.as_str()) {
+                        if root.app.nav.work_project().as_deref() == Some(pid.as_str()) {
                             super::dispatch(
                                 root,
                                 C::LoadProjectMemories {
@@ -584,7 +584,7 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                 move |root, res| {
                     let ok = res.is_ok();
                     let hint = apply::project_memory_deleted(&mut root.app, res);
-                    if ok && root.app.nav.project_id.as_deref() == Some(pid.as_str()) {
+                    if ok && root.app.nav.work_project().as_deref() == Some(pid.as_str()) {
                         super::dispatch(
                             root,
                             C::LoadProjectMemories {

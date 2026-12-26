@@ -16,7 +16,7 @@ pub(super) fn summary(mut detail: El, root: &Root, row: &WorkRecord) -> El {
     detail.child(
         widgets::button("查看回滚记录", widgets::Tone::Secondary, move |root| {
             if selection == root.app.works.selection_generation() {
-                root.app.nav.right_tab = RightTab::Diff;
+                crate::ui::shell::show_panel(root, RightTab::Diff);
             }
         })
         .key("open-rollback-records"),

@@ -2,9 +2,9 @@
 //! of timings, including in a single-window headless run. A screenshot or an
 //! animation trace by itself has no timing information.
 
+#[cfg(test)]
 mod frames;
 mod report;
-mod workload;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -17,7 +17,6 @@ use serde::Serialize;
 use crate::app::{RightTab, Screen};
 use crate::ui::Root;
 use report::{Frame, Reporter};
-use workload::Run;
 
 #[global_allocator]
 static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
@@ -104,6 +103,7 @@ pub(crate) fn record_view(root: &Root, panel_visible: bool) {
     VIEW.set(Some(View {
         screen: match app.nav.screen {
             Screen::Chat => "chat",
+            Screen::Work => "work",
             Screen::Memory => "memory",
             Screen::Models => "models",
             Screen::Settings => "settings",
@@ -115,14 +115,13 @@ pub(crate) fn record_view(root: &Root, panel_visible: bool) {
                 RightTab::Work => "work",
                 RightTab::Diff => "diff",
                 RightTab::Approvals => "approvals",
+                RightTab::Editor => "editor",
             }
         },
         loaded_nodes: app.visible_nodes().len(),
-        live_row: chat_open
-            && (app.is_preview() || !app.chat.has_more_after)
-            && app.visible_live().is_some(),
-        preview: app.is_preview(),
-        first_message: usize::from(!app.is_preview() && app.chat.has_more_before),
+        live_row: chat_open && !app.chat.has_more_after && app.visible_live().is_some(),
+        preview: false,
+        first_message: usize::from(app.chat.has_more_before),
         chat_open,
     }));
 }
@@ -148,68 +147,55 @@ fn visible_messages(view: View) -> Option<usize> {
     )
 }
 
-pub(crate) fn install(app: App<Root>) -> Result<Option<App<Root>>, String> {
-    let mut args = rune::tooling::Args::parse();
-    let workload = Run::parse(&mut args)?;
+pub(crate) fn install(app: App<Root>) -> App<Root> {
+    let args = rune::tooling::Args::parse();
     let config = MonitorConfig::default();
     let mut monitor = WindowMonitor::new(config).expect("valid default Rune monitor configuration");
     monitor.set_visible(true);
     let gate = monitor.gate();
-    let reporter = Rc::new(RefCell::new(Reporter::new(
-        config.minimum_samples,
-        &args,
-        workload,
-    )));
+    let reporter = Rc::new(RefCell::new(Reporter::new(config.minimum_samples, &args)));
     let samples = Rc::clone(&reporter);
-    let drawn = Rc::clone(&reporter);
-    let app = app
-        .on_frame_observation_when(gate, move |event| {
-            // Keep the many per-frame stage callbacks on the monitor's fast path.
-            let encoded = match &event {
-                FrameObservation::GpuTime(time) => {
-                    samples.borrow_mut().gpu_time(time.seq, time.gpu_us);
-                    None
-                }
-                FrameObservation::Encoded(frame) if frame.outcome() == FrameOutcome::Drawn => {
-                    Some(*frame)
-                }
-                _ => None,
-            };
-            monitor.observe(event);
-            if let Some(encoded) = encoded
-                && let Some(sample) = monitor.latest_frame().filter(|s| s.seq == encoded.seq())
-            {
-                samples.borrow_mut().push(Frame {
-                    seq: sample.seq,
-                    work_ms: sample.work.map(|d| d.as_secs_f64() * 1_000.0),
-                    update_ms: encoded.update_ms(),
-                    encode_ms: encoded.encode_ms(),
-                    refresh_hz: encoded.refresh_hz(),
-                    cache: encoded.cache_counts(),
-                    gpu_ms: encoded
-                        .gpu_stats()
-                        .and_then(|g| g.gpu_us)
-                        .map(|us| f64::from(us) / 1000.0),
-                    ui_alloc_bytes: sample.ui_alloc.map(|a| a.bytes),
-                    stages: sample.stages,
-                    visible: VIEW.get().and_then(visible_messages),
-                    view: VIEW.get(),
-                    view_builds: VIEW_BUILDS.replace(0),
-                    animating: None,
-                    sse: SSE.replace(SseTotals::ZERO),
-                });
+    let drawn = reporter;
+    app.on_frame_observation_when(gate, move |event| {
+        // Keep the many per-frame stage callbacks on the monitor's fast path.
+        let encoded = match &event {
+            FrameObservation::GpuTime(time) => {
+                samples.borrow_mut().gpu_time(time.seq, time.gpu_us);
+                None
             }
-        })
-        .on_frame_drawn(move |rt| {
-            if let Some(frame) = drawn.borrow_mut().last_frame() {
-                frame.animating = Some(rt.animating());
+            FrameObservation::Encoded(frame) if frame.outcome() == FrameOutcome::Drawn => {
+                Some(*frame)
             }
-        });
-
-    if let Some(workload) = workload {
-        let mismatches = workload.run(app, &args, &reporter)?;
-        reporter.borrow_mut().publish_workload(mismatches);
-        return Ok(None);
-    }
-    Ok(Some(app))
+            _ => None,
+        };
+        monitor.observe(event);
+        if let Some(encoded) = encoded
+            && let Some(sample) = monitor.latest_frame().filter(|s| s.seq == encoded.seq())
+        {
+            samples.borrow_mut().push(Frame {
+                seq: sample.seq,
+                work_ms: sample.work.map(|d| d.as_secs_f64() * 1_000.0),
+                update_ms: encoded.update_ms(),
+                encode_ms: encoded.encode_ms(),
+                refresh_hz: encoded.refresh_hz(),
+                cache: encoded.cache_counts(),
+                gpu_ms: encoded
+                    .gpu_stats()
+                    .and_then(|g| g.gpu_us)
+                    .map(|us| f64::from(us) / 1000.0),
+                ui_alloc_bytes: sample.ui_alloc.map(|a| a.bytes),
+                stages: sample.stages,
+                visible: VIEW.get().and_then(visible_messages),
+                view: VIEW.get(),
+                view_builds: VIEW_BUILDS.replace(0),
+                animating: None,
+                sse: SSE.replace(SseTotals::ZERO),
+            });
+        }
+    })
+    .on_frame_drawn(move |rt| {
+        if let Some(frame) = drawn.borrow_mut().last_frame() {
+            frame.animating = Some(rt.animating());
+        }
+    })
 }

@@ -16,6 +16,42 @@ pub(super) fn paused() -> AppState {
     app
 }
 
+#[test]
+fn locked_pro_only_allows_the_verified_workflow_for_this_selection_and_checkpoint() {
+    use crate::api::dto::{OrchestrationProfileKind as Tier, WorkDetailResponse};
+    let mut app = paused();
+    let mut work = app.selected_work().unwrap().clone();
+    work.execution_tier = Tier::Pro;
+    work.checkpoint_seq = 42;
+    work.checkpoint_sha256 = Some("a".repeat(64));
+    let resume = Change::Resume(Default::default());
+    for hint in [None, Some(false), Some(true)] {
+        apply::work_detail(&mut app, Ok(WorkDetailResponse {
+            work: work.clone(), pending_approvals: vec![], independent_workflow: hint,
+        }));
+        assert_eq!(app.can_change_work("A", &resume), hint == Some(true));
+        assert!(app.can_change_work("A", &Change::Cancel));
+        assert!(app.can_rollback_work("A"));
+        if hint != Some(true) {
+            assert!(app.begin_change("A", &resume).is_none());
+        }
+    }
+    let old = work.clone();
+    work.checkpoint_sha256 = Some("b".repeat(64));
+    work.updated_at_ms += 1;
+    app.upsert_work(work.clone());
+    assert!(!app.can_change_work("A", &resume));
+    apply::work_detail(&mut app, Ok(WorkDetailResponse {
+        work: old, pending_approvals: vec![], independent_workflow: Some(true),
+    }));
+    assert!(!app.can_change_work("A", &resume));
+    app.works.apply_detail(work, true);
+    assert!(app.can_change_work("A", &resume));
+    app.works.select("B".into());
+    app.works.select("A".into());
+    assert!(!app.can_change_work("A", &resume));
+}
+
 pub(super) fn outcome() -> WorkRollbackOutcome {
     WorkRollbackOutcome {
         work_id: "A".to_owned(),
@@ -501,6 +537,7 @@ fn late_resume_needs_fresh_detail_even_when_the_list_still_contains_the_work() {
     apply::work_detail(&mut app, Ok(WorkDetailResponse {
         work: row("A", 42),
         pending_approvals: Vec::new(),
+        independent_workflow: None,
     }));
     assert!(!app.works.detail_failed);
     assert_eq!(app.selected_work().unwrap().status, WorkStatus::Running);
@@ -618,7 +655,9 @@ fn project_scoped_writes_require_the_right_owner_even_when_the_work_is_off_page(
     use crate::app::work::Request;
     let mut app = paused();
     app.chat.chat_id = None;
-    app.nav.project_id = Some("one".into());
+    app.nav.project_id = Some("chat-project".into());
+    app.nav.work_scope_project_only = true;
+    app.nav.work_project_id = Some("one".into());
     let mut own = row("A", 12);
     own.project_id = Some("one".into());
     own.parent_chat_id = None;
@@ -629,8 +668,9 @@ fn project_scoped_writes_require_the_right_owner_even_when_the_work_is_off_page(
     assert!(app.can_rollback_work("A"));
     let ticket = app
         .works
-        .begin(Request::Detail, Some("one"), None, Some("A"))
+        .begin_scoped(Request::Detail, Some("one"), None, true, Some("A"))
         .unwrap();
+    assert!(ticket.current(&app));
     let mut foreign = own.clone();
     foreign.project_id = Some("two".into());
     foreign.updated_at_ms = 14;
@@ -639,6 +679,7 @@ fn project_scoped_writes_require_the_right_owner_even_when_the_work_is_off_page(
         Ok(WorkDetailResponse {
             work: foreign.clone(),
             pending_approvals: Vec::new(),
+            independent_workflow: None,
         }),
     );
     assert_eq!(app.selected_work(), Some(&own));
@@ -667,7 +708,7 @@ fn project_scoped_writes_require_the_right_owner_even_when_the_work_is_off_page(
     assert!(events::apply_event(&mut app, event(2, "one")).applied);
     assert_eq!(app.conn.applied_seq, 2);
     assert!(app.works.refresh.deadline().is_some());
-    app.nav.project_id = Some("two".into());
+    app.nav.work_project_id = Some("two".into());
     assert!(!ticket.current(&app));
     assert!(app.selected_work().is_none());
     assert!(app.begin_change("A", &Change::Cancel).is_none());

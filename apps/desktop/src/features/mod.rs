@@ -9,6 +9,7 @@ pub mod chat;
 pub mod memory;
 pub mod models;
 pub mod projects;
+pub mod questions;
 pub mod system;
 pub mod works;
 
