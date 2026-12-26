@@ -59,13 +59,15 @@ cargo test --offline --locked -p openo1-tools --lib -- shell_schema_matches_time
 
 ## 负责人已经实现的行为与尚待验收的边界
 
-### 三档执行模式已经分开
+### Work 独立选择执行档位
 
-`crates/runtime/src/chat_tools.rs` 的 `spawn_work` 只声明 `standard`、`boost`、`pro`。Standard 由单个 Agent 执行。Boost 的协调者最多委派 1 名专家，并独立核验结果。Pro 动态组织多个 Agent。省略档位时，`spawn_work` 继承当前 Chat 回合的档位，显式指定 `standard` 也是有效覆盖。档位不改变权限。
+`crates/runtime/src/chat_tools.rs` 的 `spawn_work` 只提供 `standard` 和 `boost`。Standard 由单个 Agent 执行。Boost 的协调者最多委派 1 名专家，并独立核验结果。档位不改变权限。
 
-`crates/storage/src/sql/v2_execution_tiers.sql` 只把迁移前的 `boost` 和 `deep_research` 记录转为 `pro`。新请求里的 `boost` 走报告式流程。旧名称 `deep_research` 仅作兼容别名，不能给新调用方增设第 4 档，也不能批量改写迁移后创建的 Boost 记录。
+`crates/runtime/src/work_manager/permissions.rs` 在创建 Work 时解析模式与权限。独立任务、关联会话的任务和 `spawn_work` 省略选项时先读固定值，再读上次手选值，首次使用 Standard 和完全权限。创建事务仍校验 `parent_chat_id` 指向的会话是否存在。新建 Chat 可省略 `execution_tier`，`crates/runtime/src/chat_engine.rs` 将创建请求中的兼容值统一为 `standard`。历史会话保留的字段不参与 Chat 或 Work 调度。
 
-### Pro 的报告只能证明相应轮次的工作
+`crates/storage/src/sql/v2_execution_tiers.sql` 只把迁移前的 `boost` 和 `deep_research` 记录转为 `pro`。历史记录保留原档位。Pro 已锁定，新建请求指定 `pro`、`deep_research` 或 `deep-research` 时，服务返回 `423 work_tier_locked`。
+
+### 历史档位与独立工作流的报告核验
 
 **Pro 与 Workflow**　`crates/heraclitus/src/state/batch.rs` 在合并隔离工作树前预检整组结果，提交前再检查当前状态。同 ID 的证据、主张或阻塞项只能按相同内容复用。引用限于已提交或本报告提供的证据。`boost/host_tools.rs` 按原顺序补齐引用，越界评分可修正后重试。Workflow 在 `workflow/runtime.rs` 中还检查阶段、依赖和推理树，局部判决不认证整条路线。失败时不得接纳一部分成功报告。循环上限诊断、已产生的真实回执和人工审阅理由需要保留。
 

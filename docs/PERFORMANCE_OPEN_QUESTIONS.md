@@ -187,7 +187,9 @@ cargo run --offline --release -p openo1-runtime --example event_bus_bench -- --d
 
 ### Rune 桌面离屏渲染对照
 
-`apps/desktop/src/ui/stage.rs` 按有序节点 ID、翻页行和实时行生成虚拟行版本。`apps/desktop/src/ui/compress.rs` 使用大纲修订信息。普通历史行在 `apps/desktop/src/ui/message.rs` 按展示内容与偏好复用，编辑、悬停、异步图片等动态状态走即时构建。仍需遍历窗口中的 ID，不能把版本检查当作常量开销。
+下表保留旧客户端的历史测量。2026-12-25 重写后，消息虚拟行版本由 `apps/desktop/src/ui/transcript.rs` 生成，运行时模拟负载已移除。这组数据不能作为新桌面端的性能基线。
+
+旧版 `apps/desktop/src/ui/stage.rs` 按有序节点 ID、翻页行和实时行生成虚拟行版本。`apps/desktop/src/ui/compress.rs` 使用大纲修订信息。普通历史行在 `apps/desktop/src/ui/message.rs` 按展示内容与偏好复用，编辑、悬停、异步图片等动态状态走即时构建。仍需遍历窗口中的 ID，不能把版本检查当作常量开销。
 
 在 Windows x86_64、RTX 4060 Laptop GPU、DX12 上使用 debug + `perf` 进行离屏测量。固定 `chat-long`、240 个节点、1280 × 820、缩放 1、虚拟 60 Hz 和 `--openo1-paint=copy`。每个场景以旧、新、新、旧的顺序运行，每次排除首帧后采集 240 帧。表中每个值取同一实现两次运行各自 P50 的平均值。分配量为每帧 `ui_alloc_bytes`，View 为 `exclusive_ms.view`，整帧 CPU 工作为 `cpu_work_ms`。
 
@@ -198,13 +200,7 @@ cargo run --offline --release -p openo1-runtime --example event_bus_bench -- --d
 
 两个场景的 View 耗时约降两成，整帧 CPU 工作变化较小。`scroll` 两个版本的每帧分配 P50 均为 30,128 B，CPU 工作 P50 在两对复核中的变化方向相反，滚动提速未得到证实。该实验使用合成文本和预览 Diff，没有真实 SSE、窗口呈现或跨屏 DPI 切换。虚拟 60 Hz 是输入条件，不能据此声称稳定达到 60 fps。
 
-`apps/desktop/src/perf/workload.rs` 提供固定场景，`apps/desktop/src/perf/report.rs` 分批汇总。下面命令用于复跑同一负载。`check` 会重绘核对保留内容，`copy` 在调试构建中模拟发布版的复制路径。验证正确性时另跑 `check`，性能对照必须固定绘制模式和其他参数。
-
-```powershell
-foreach ($workload in 'stream','diff','scroll') {
-  cargo run --locked -j 1 --manifest-path apps/desktop/Cargo.toml --features perf -- "--openo1-perf=$workload" --openo1-paint=copy --size 1280x820 --scale 1 --fps 60
-}
-```
+当前桌面使用真实 `openo1d`。按[前端审查第 10 节](./FRONTEND_REVIEW.md#10-真实服务与窗口测量)启动窗口监视器或使用 Rune `--realtime` 检查布局。性能对照固定数据范围、交互路径、构建、设备和缩放，分别记录真实窗口与无窗口数据。
 
 ### ArtifactStore 哈希与持久化路径基线
 
