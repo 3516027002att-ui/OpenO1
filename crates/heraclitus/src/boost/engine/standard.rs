@@ -63,7 +63,11 @@ impl CheckpointTurnHook {
     }
 
     pub(super) fn steering_target(&self) -> Option<&'static str> {
-        (self.profile_kind == OrchestrationProfileKind::Standard).then_some("standard_agent")
+        matches!(
+            self.profile_kind,
+            OrchestrationProfileKind::Standard | OrchestrationProfileKind::Workflow
+        )
+        .then_some("standard_agent")
     }
 
     pub(super) async fn observe_workspace(&self) -> Option<(u64, String)> {
@@ -78,14 +82,30 @@ impl CheckpointTurnHook {
         .flatten()
     }
 
+    pub(super) fn mark_pending_injections_delivered(&self, checkpoint_seq: u64) {
+        let ids = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut st.pending_delivery_ids)
+        };
+        if let Some(ref observer) = self.injection_observer {
+            for iid in &ids {
+                observer(iid, "delivered", Some(checkpoint_seq));
+            }
+        }
+    }
+
     /// Each delta stores only new exchanges, receipts and affected paths.
     /// The first step after a resume always starts a new base, including
     /// reconciled rollbacks and any tighter permissions. A failed publication
     /// leaves the previous pointer intact and forces a fresh base next time.
-    pub(super) async fn persist_step(&self, step: usize) {
+    /// Returns `true` when the checkpoint was persisted (or no store is configured).
+    pub(super) async fn persist_step(&self, step: usize) -> bool {
         let Some(store) = &self.checkpoint_store else {
             self.observe_workspace().await;
-            return;
+            return true;
         };
         let mut cursor = self.checkpoint_cursor.lock().await;
         let previous = cursor
@@ -107,8 +127,9 @@ impl CheckpointTurnHook {
                         .compaction
                         .map_or(0, |view| view.compacted_through_idx),
                 });
+                return true;
             }
-            return;
+            return false;
         };
         let (items, history_len, raw_boundary, visible_boundary) = {
             let history = self.history.lock().await;
@@ -165,6 +186,7 @@ impl CheckpointTurnHook {
                     items,
                     compacted_through: (visible_boundary > 0).then_some(visible_boundary),
                     receipts: st.receipts[previous.receipts_len..].to_vec(),
+                    consumed_injection_ids: st.pending_delivery_ids.clone(),
                     usage: st.usage,
                     tool_calls_count: st.tool_calls_count,
                     step: st.current_step,
@@ -176,6 +198,7 @@ impl CheckpointTurnHook {
         };
         match with_disk_io(|| store.save(&self.run_id, delta.seq, &delta)) {
             Ok(meta) => {
+                self.mark_pending_injections_delivered(meta.seq);
                 *cursor = Some(CheckpointCursor {
                     meta,
                     history_len,
@@ -183,9 +206,11 @@ impl CheckpointTurnHook {
                     raw_boundary,
                     visible_boundary,
                 });
+                true
             }
             Err(err) => {
-                tracing::warn!(run_id = %self.run_id, seq = delta.seq, %err, "checkpoint write failed")
+                tracing::warn!(run_id = %self.run_id, seq = delta.seq, %err, "checkpoint write failed");
+                false
             }
         }
     }

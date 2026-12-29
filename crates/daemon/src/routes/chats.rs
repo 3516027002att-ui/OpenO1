@@ -147,7 +147,51 @@ pub async fn get_chat_tree(
     let turn = state.runtime.chat_engine().streaming_turn(&id);
     result["streaming_turn_start_seq"] = json!(turn.as_ref().and_then(|(_, seq)| *seq));
     result["streaming_turn_id"] = turn.map_or(Value::Null, |(id, _)| Value::String(id));
+    match state.runtime.active_chat_branch_usage(&id).await {
+        Ok(Some(usage)) => result["branch_usage"] = json!(usage),
+        Ok(None) => result["branch_usage"] = Value::Null,
+        Err(err) => {
+            tracing::warn!(chat_id = %id, %err, "failed computing active branch usage");
+            result["branch_usage"] = Value::Null;
+        }
+    }
+    match state.runtime.chat_context_stats(&id).await {
+        Ok(stats) => result["context_stats"] = json!(stats),
+        Err(err) => {
+            tracing::warn!(chat_id = %id, %err, "failed computing chat context stats");
+            result["context_stats"] = Value::Null;
+        }
+    }
     Ok(Json(result))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CompactChatBody {
+    #[serde(default)]
+    pub expected_branch_id: Option<String>,
+}
+
+/// `POST /v1/chats/{id}/compact`
+///
+/// Manually triggers non-destructive context compaction on the chat's active branch.
+pub async fn compact_chat(
+    State(state): State<DaemonState>,
+    ApiPath(chat_id): ApiPath<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let payload: CompactChatBody = if body.is_empty() {
+        CompactChatBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request("invalid_json", e.to_string()))?
+    };
+    let outcome = state
+        .runtime
+        .compact_chat(&chat_id, payload.expected_branch_id.as_deref())
+        .await?;
+    Ok(Json(serde_json::to_value(outcome).map_err(|e| {
+        ApiError::internal(format!("failed serializing compact response: {e}"))
+    })?))
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -304,7 +304,12 @@ pub fn send_review(root: &Root) -> Option<Review> {
     let draft = &app.composer;
     let req = &previous.request;
     if root.ui.composer.is_composing() || req.content != inline_files::encode(&root.ui.composer.text, &draft.attachments).0
-        || (previous.parent.is_none() && req.reasoning_effort != app.models.chat_effort(draft.effort))
+        || (previous.parent.is_none() && req.reasoning_effort != app.models.chat_effort(
+            app.composer
+                .effort
+                .or_else(|| app.active_chat().and_then(|c| c.reasoning_effort))
+                .or_else(|| app.remembered_chat_effort()),
+        ))
         || !draft.attachments.iter().filter_map(|a| a.artifact_id.as_ref()).eq(&req.attachments)
         || req.annotations.len() != draft.annotations.len()
         || !draft.annotations.iter().zip(&req.annotations).all(|(current, submitted)| {
@@ -369,6 +374,8 @@ fn prepare(root: &mut Root) -> Option<PendingSend> {
         return None;
     }
     if !uploads_ready(app) { return None; }
+    let chat_effort = app.active_chat().and_then(|c| c.reasoning_effort);
+    let remembered_effort = app.remembered_chat_effort();
     let composer = &mut app.composer;
     let attachments: Vec<_> = composer.attachments.iter()
         .filter_map(|a| a.artifact_id.clone()).collect();
@@ -382,7 +389,11 @@ fn prepare(root: &mut Root) -> Option<PendingSend> {
     let request = Arc::new(SendMessageRequest {
         expected_branch_id: parent.is_none().then(|| owner.1.clone()),
         content: content.into_owned(), attachments, annotations: composer.annotations.clone(),
-        reasoning_effort: if parent.is_none() { app.models.chat_effort(composer.effort) } else { None },
+        reasoning_effort: if parent.is_none() {
+            app.models.chat_effort(composer.effort.or(chat_effort).or(remembered_effort))
+        } else {
+            None
+        },
         refresh_memory_snapshot: false,
     });
     let legacy = (!request.annotations.is_empty()
@@ -517,6 +528,21 @@ fn settle(root: &mut Root, sent: PendingSend, result: Result<Accepted,ApiError>)
     }
     if same_daemon && current_connection && let Ok(Accepted::Message(response)) = &validated {
         super::navigation::accepted_title(root, response);
+        if root.app.health.as_ref().is_some_and(|h| h.library_v2)
+            && let Some(client) = root.app.client.clone()
+        {
+            let owner_key = format!("chat:{}:{}", sent.owner.0, sent.owner.1);
+            let new_key = independent.then(|| match root.app.nav.project_id.as_deref() {
+                Some(pid) if !pid.is_empty() => format!("new:project:{pid}"),
+                _ => "new:global".to_owned(),
+            });
+            let _ = rune::task::spawn("openo1-draft-clear", move || {
+                let _ = artifacts::delete_composer_draft(&client, &owner_key);
+                if let Some(nk) = new_key {
+                    let _ = artifacts::delete_composer_draft(&client, &nk);
+                }
+            });
+        }
     }
     let app = &mut root.app;
     if same_daemon && !rejected_before_append
@@ -600,6 +626,13 @@ fn settle(root: &mut Root, sent: PendingSend, result: Result<Accepted,ApiError>)
         return UiHint::None;
     }
     if clear_content && !root.ui.composer.is_composing() { root.ui.composer = TextEdit::new(""); }
+    // If another attachment remained (e.g. still uploading), persist the trimmed draft instead of leaving it deleted.
+    let persist_remaining = (!app.composer.attachments.is_empty() || !root.ui.composer.text.trim().is_empty())
+        && app.health.as_ref().is_some_and(|h| h.library_v2);
+    if persist_remaining {
+        persist_composer_draft_immediate(root);
+    }
+    let app = &mut root.app;
     // A validated acceptance settles only the matching draft. Never reapply
     // an old stream's live turn or defaults over a newer chat snapshot.
     if !selected_owner || !current_connection || app.chat.generation != sent.generation {
@@ -628,6 +661,20 @@ pub fn send_composer(root: &mut Root) {
         root.app.toast(ToastKind::Warning, "连接恢复后可发送，草稿已保留");
         return;
     };
+    if crate::ui::slash::is_compact_only(&root.ui.composer.text) {
+        if let Some(chat_id) = root.app.chat.chat_id.clone() {
+            super::dispatch(
+                root,
+                crate::app::Command::CompactChat {
+                    chat_id,
+                    expected_branch_id: root.app.chat.branch_id.clone(),
+                },
+            );
+        } else {
+            root.app.toast(ToastKind::Info, "当前还没有可压缩的对话");
+        }
+        return;
+    }
     if let Some(reason) = crate::ui::slash::Field::Chat.issue(root)
         .or_else(|| super::temporary_blocker(root))
         .or_else(|| root.app.models.submission_blocker())
@@ -753,7 +800,243 @@ pub fn attach_files(root: &mut Root, paths: &[PathBuf]) {
         };
         let temporary = !work && (root.app.nav.temporary || root.app.active_chat().is_some_and(|chat| chat.temporary));
         if !temporary { root.app.upload_queue.push_back((id, path.clone())); }
-        editor::register(root, id, path.clone(), work, temporary);
+        let file_len = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
+        let use_external_ref = !temporary
+            && root.app.health.as_ref().is_some_and(|h| h.library_v2)
+            && file_len.is_some_and(|len| {
+                root.app
+                    .prefs
+                    .display
+                    .library_storage_policy
+                    .choose_external(len, false, temporary)
+            });
+        if use_external_ref && let Some(len) = file_len {
+            editor::register_external_ref_tab(root, id, path.clone(), len, work);
+        } else {
+            editor::register(root, id, path.clone(), work, temporary);
+        }
+    }
+    persist_composer_draft_immediate(root);
+    pump_uploads(root);
+}
+
+pub(in crate::ui) fn persist_composer_draft_immediate(root: &mut Root) {
+    if root.app.is_preview()
+        || !root.app.health.as_ref().is_some_and(|h| h.library_v2)
+        || root.app.nav.temporary
+        || root.app.active_chat().is_some_and(|c| c.temporary)
+    {
+        return;
+    }
+    let Some(client) = root.app.client.clone() else { return };
+    let (draft_key, scope_kind, scope_id) = match (&root.app.draft_owner, root.app.nav.screen) {
+        (Some((chat_id, branch_id)), crate::app::Screen::Chat) => {
+            (format!("chat:{chat_id}:{branch_id}"), "chat", chat_id.clone())
+        }
+        (None, crate::app::Screen::Chat) => {
+            let pid = root.app.nav.project_id.clone().unwrap_or_default();
+            let key = if pid.is_empty() {
+                "new:global".to_owned()
+            } else {
+                format!("new:project:{pid}")
+            };
+            (key, "new_chat", pid)
+        }
+        _ => return,
+    };
+    if root.app.composer.attachments.is_empty() && root.ui.composer.text.trim().is_empty() {
+        let _ = rune::task::spawn("openo1-draft-delete", move || {
+            let _ = artifacts::delete_composer_draft(&client, &draft_key);
+        });
+        return;
+    }
+    let attachments: Vec<serde_json::Value> = root
+        .app
+        .composer
+        .attachments
+        .iter()
+        .map(|a| {
+            let source = root.ui.editor.source_info(a.draft_id);
+            let editor_draft_key = source.as_ref().and_then(|(_, key, _)| key.clone());
+            let path = source.map(|(_, _, p)| p.to_string_lossy().into_owned());
+            serde_json::json!({
+                "draft_id": a.draft_id,
+                "artifact_id": a.artifact_id,
+                "editor_draft_key": editor_draft_key,
+                "path": path,
+                "name": a.name,
+                "mime_type": a.mime,
+                "byte_len": a.byte_len,
+            })
+        })
+        .collect();
+    let draft = crate::api::dto::ComposerDraft {
+        draft_key,
+        scope_kind: scope_kind.to_owned(),
+        scope_id,
+        content_text: root.ui.composer.text.clone(),
+        attachments: serde_json::Value::Array(attachments),
+        annotations: serde_json::json!([]),
+        reasoning_effort: root.app.composer.effort.map(|e| format!("{e:?}").to_ascii_lowercase()),
+        updated_at_ms: 0,
+    };
+    // 0ms immediate durable write on drop/attach so a crash before send keeps the handle.
+    let _ = rune::task::spawn("openo1-draft-save", move || {
+        let _ = artifacts::put_composer_draft(&client, &draft);
+    });
+}
+
+/// Restores durable `composer_drafts` after daemon connect without overwriting any
+/// text or attachments the user has already started composing in this session.
+pub(in crate::ui) fn restore_composer_drafts(
+    root: &mut Root,
+    drafts: Vec<crate::api::dto::ComposerDraft>,
+) {
+    if root.app.is_preview()
+        || root.app.nav.temporary
+        || root.app.active_chat().is_some_and(|c| c.temporary)
+    {
+        return;
+    }
+    for draft in drafts {
+        let items = match draft.attachments.as_array() {
+            Some(arr) => arr,
+            None => &[][..],
+        };
+        if draft.content_text.is_empty() && items.is_empty() {
+            continue;
+        }
+        // Decide whether this draft slot is eligible BEFORE opening tabs or queueing uploads.
+        enum Target {
+            Active,
+            Parked((String, String)),
+        }
+        let target = if draft.scope_kind == "chat" {
+            let Some(rest) = draft.draft_key.strip_prefix("chat:") else {
+                continue;
+            };
+            let Some((chat_id, branch_id)) = rest.split_once(':') else {
+                continue;
+            };
+            if chat_id.is_empty() || branch_id.is_empty() {
+                continue;
+            }
+            let owner = (chat_id.to_owned(), branch_id.to_owned());
+            if root.app.draft_owner.as_ref() == Some(&owner) {
+                if !root.ui.composer.text.is_empty() || !root.app.composer.attachments.is_empty() {
+                    continue;
+                }
+                Target::Active
+            } else if !root.app.saved_drafts.contains_key(&owner) {
+                Target::Parked(owner)
+            } else {
+                continue;
+            }
+        } else if draft.scope_kind == "new_chat"
+            && root.app.draft_owner.is_none()
+            && root.app.nav.screen == crate::app::Screen::Chat
+            && root.app.nav.project_id.as_deref().unwrap_or("") == draft.scope_id
+            && root.ui.composer.text.is_empty()
+            && root.app.composer.attachments.is_empty()
+        {
+            Target::Active
+        } else {
+            continue;
+        };
+
+        let is_active = matches!(target, Target::Active);
+        let mut restored_attachments = Vec::with_capacity(items.len());
+        for item in items {
+            let aid = item
+                .get("artifact_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let name = item
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("附件")
+                .to_owned();
+            let mime = item
+                .get("mime_type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let byte_len = item
+                .get("byte_len")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let path = item
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(PathBuf::from)
+                .filter(|p| p.is_file());
+            if let Some(artifact_id) = aid {
+                let draft_id = root.app.next_operation();
+                restored_attachments.push(AttachmentDraft {
+                    draft_id,
+                    artifact_id: Some(artifact_id),
+                    inline_text: None,
+                    name,
+                    mime,
+                    byte_len,
+                    width: None,
+                    height: None,
+                    uploading: false,
+                    error: None,
+                });
+            } else if is_active && let Some(local_path) = path {
+                let draft_id = root.app.next_operation();
+                let len = std::fs::metadata(&local_path).ok().map(|m| m.len());
+                let use_external_ref = len.is_some_and(|l| {
+                    root.app
+                        .prefs
+                        .display
+                        .library_storage_policy
+                        .choose_external(l, false, false)
+                });
+                if use_external_ref && let Some(l) = len {
+                    editor::register_external_ref_tab(root, draft_id, local_path.clone(), l, false);
+                } else {
+                    editor::register(root, draft_id, local_path.clone(), false, false);
+                }
+                root.app.upload_queue.push_back((draft_id, local_path));
+                restored_attachments.push(AttachmentDraft {
+                    draft_id,
+                    artifact_id: None,
+                    inline_text: None,
+                    name,
+                    mime,
+                    byte_len: len.unwrap_or(byte_len),
+                    width: None,
+                    height: None,
+                    uploading: true,
+                    error: None,
+                });
+            }
+        }
+        if draft.content_text.is_empty() && restored_attachments.is_empty() {
+            continue;
+        }
+        match target {
+            Target::Active => {
+                root.ui.composer = TextEdit::new(draft.content_text);
+                root.app.composer.attachments = restored_attachments;
+            }
+            Target::Parked(owner) => {
+                root.app.saved_drafts.insert(
+                    owner,
+                    SavedDraft {
+                        content: draft.content_text,
+                        composer: Composer {
+                            attachments: restored_attachments,
+                            ..Default::default()
+                        },
+                    },
+                );
+            }
+        }
     }
     pump_uploads(root);
 }
@@ -778,7 +1061,14 @@ fn finish_upload(
             Err(ApiError::Decode("附件回执缺少文件标识，请重新添加".into()))
         } else { Ok(response) }
     });
+    let succeeded = result.is_ok();
     apply::upload(&mut root.app, id, result);
+    if succeeded
+        && root.app.nav.screen == crate::app::Screen::Library
+        && root.app.health.as_ref().is_none_or(|h| h.artifact_library)
+    {
+        super::dispatch(root, crate::app::Command::LoadLibrary { reset: true });
+    }
 }
 
 pub(super) fn pump_uploads(root: &mut Root) -> bool {
@@ -793,18 +1083,143 @@ pub(super) fn pump_uploads(root: &mut Root) -> bool {
         let Some((id, path)) = root.app.upload_queue.pop_front() else { break };
         let Some(slot) = root.app.pending_attachment(id) else { continue };
         let (name, mime) = (slot.name.clone(), slot.mime.clone());
-        let Some((revision, payload)) = root.ui.editor.payload(id) else {
-            root.app.upload_queue.push_back((id, path));
-            continue;
+        let source_info = root.ui.editor.source_info(id);
+        let dirty_or_scratch = source_info.as_ref().is_none_or(|(d, _, _)| *d);
+        let file_len = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len());
+        let policy = root.app.prefs.display.library_storage_policy;
+        let use_v2 = root.app.health.as_ref().is_some_and(|h| h.library_v2);
+        let wants_external_ref = use_v2
+            && !dirty_or_scratch
+            && file_len.is_some_and(|len| policy.choose_external(len, false, false));
+
+        let is_work = root.app.nav.screen == crate::app::Screen::Work;
+        let project_id = if is_work {
+            match root.app.selected_work() {
+                Some(w) => w.project_id.clone(),
+                None => root.app.nav.project_id.clone(),
+            }
+        } else {
+            match root.app.active_chat() {
+                Some(c) => c.project_id.clone(),
+                None => root.app.nav.project_id.clone(),
+            }
         };
+        let source_chat_id = (!is_work).then(|| root.app.chat.chat_id.clone()).flatten();
+        let source_work_id = is_work.then(|| root.app.works.selected.clone()).flatten();
         let connection = ConnectionStamp::new(&root.app.conn);
+        if wants_external_ref {
+            let path_str = path.to_string_lossy().into_owned();
+            let name_clone = name.clone();
+            let mime_clone = mime.clone();
+            let result = rune::task::spawn("openo1-external-ref", move || {
+                let res = super::worker_result(|| {
+                    let resp = artifacts::register_external_ref(
+                        &client,
+                        &crate::api::dto::RegisterExternalRefRequest {
+                            path: path_str,
+                            display_name: Some(name_clone),
+                            mime_type: Some(mime_clone),
+                            project_id,
+                            source_chat_id,
+                            source_node_id: None,
+                            source_work_id,
+                            add_to_library: true,
+                        },
+                    )?;
+                    let xref = resp.external_ref;
+                    // Synthesize an upload receipt carrying `xref_...` so downstream composer
+                    // and message send paths work identically without copying bytes.
+                    let fake_meta = crate::api::dto::ArtifactMetadata {
+                        artifact_id: xref.id,
+                        sha256: xref.content_sha256.unwrap_or_default(),
+                        byte_len: xref.byte_len,
+                        kind: "external_ref".into(),
+                        mime_type: xref.mime_type,
+                        original_name: Some(xref.display_name),
+                        width: None,
+                        height: None,
+                        vision_caption: None,
+                        perceptual_hash: None,
+                        project_id: None,
+                        source_chat_id: None,
+                        source_node_id: None,
+                        archived: false,
+                        external_source: Some("local_ref".into()),
+                        metadata: serde_json::json!({ "storage_mode": "external_ref" }),
+                        created_at_ms: xref.created_at_ms,
+                        last_accessed_at_ms: xref.updated_at_ms,
+                    };
+                    Ok(ArtifactUploadResponse {
+                        artifact: fake_meta,
+                        deduplicated: resp.deduplicated,
+                    })
+                });
+                handle.update(move |root, tx| {
+                    root.app.uploads_in_flight -= 1;
+                    finish_upload(root, id, connection, res);
+                    persist_composer_draft_immediate(root);
+                    tx.request_poll();
+                });
+            });
+            if result.is_ok() {
+                root.app.uploads_in_flight += 1;
+            } else {
+                apply::upload(&mut root.app, id, Err(ApiError::Invalid("无法启动本地引用注册任务".into())));
+            }
+            changed = true;
+            continue;
+        }
+
+        // Streaming `upload_file` when unmodified on disk; `upload_bytes` for dirty/in-memory buffers.
+        let (revision, payload) = if !dirty_or_scratch && file_len.is_some() {
+            (0u64, None)
+        } else {
+            let Some((rev, data)) = root.ui.editor.payload(id) else {
+                root.app.upload_queue.push_back((id, path));
+                continue;
+            };
+            (rev, Some(data))
+        };
+        let path_for_stream = path.clone();
+        let upload_source = artifacts::UploadSource {
+            project_id,
+            source_chat_id,
+            source_work_id,
+            source_path: (!dirty_or_scratch && file_len.is_some())
+                .then(|| path_for_stream.to_string_lossy().into_owned()),
+        };
         let result = rune::task::spawn("openo1-upload", move || {
             let response = super::worker_result(|| {
-                let response = artifacts::upload_bytes(&client, payload.bytes(), &name, &mime)?;
+                let (response, expected_len) = match payload {
+                    Some(data) => {
+                        let resp = artifacts::upload_bytes_with_source(
+                            &client,
+                            data.bytes(),
+                            &name,
+                            &mime,
+                            &upload_source,
+                        )?;
+                        (resp, Some(data.bytes().len() as u64))
+                    }
+                    None => {
+                        let len = std::fs::metadata(&path_for_stream).ok().map(|m| m.len());
+                        let resp = artifacts::upload_file(
+                            &client,
+                            &path_for_stream,
+                            &name,
+                            &mime,
+                            &upload_source,
+                        )?;
+                        (resp, len)
+                    }
+                };
                 let meta = &response.artifact;
-                if meta.byte_len != payload.bytes().len() as u64
-                    || (mime.starts_with("text/") && (meta.kind != "upload" || !meta.mime_type.starts_with("text/")))
-                    || (mime.starts_with("image/") && !meta.mime_type.starts_with("image/"))
+                if expected_len.is_some_and(|n| meta.byte_len != n)
+                    || (artifacts::is_text_mime(&mime)
+                        && (meta.kind != "upload" || !artifacts::is_text_mime(&meta.mime_type)))
+                    || (mime.starts_with("image/")
+                        && mime != "image/svg+xml"
+                        && !meta.mime_type.starts_with("image/"))
                 {
                     return Err(ApiError::Invalid("附件回执类型或大小与当前内容不符，请核对后重新添加。".into()));
                 }
@@ -812,8 +1227,14 @@ pub(super) fn pump_uploads(root: &mut Root) -> bool {
             });
             handle.update(move |root, tx| {
                 root.app.uploads_in_flight -= 1;
-                if root.ui.editor.current(id, revision) {
+                if dirty_or_scratch {
+                    if root.ui.editor.current(id, revision) {
+                        finish_upload(root, id, connection, response);
+                        persist_composer_draft_immediate(root);
+                    }
+                } else {
                     finish_upload(root, id, connection, response);
+                    persist_composer_draft_immediate(root);
                 }
                 tx.request_poll();
             });

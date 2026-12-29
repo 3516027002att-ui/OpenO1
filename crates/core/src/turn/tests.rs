@@ -137,7 +137,7 @@ async fn premature_answer_is_not_delivered_or_kept_in_history() {
     );
     while let Ok(event) = rx.try_recv() {
         assert!(
-            !matches!(event.msg, EventMsg::AgentMessageDelta { delta } | EventMsg::AgentMessage { message: delta } if delta == "提前结束")
+            !matches!(event.msg, EventMsg::AgentMessageDelta { delta } | EventMsg::AgentMessage { message: delta, .. } if delta == "提前结束")
         );
     }
 }

@@ -10,6 +10,7 @@ pub mod branches;
 pub mod command;
 pub mod events;
 pub mod model_choice;
+pub mod openui;
 pub mod panels;
 pub mod recovery;
 pub mod replay;

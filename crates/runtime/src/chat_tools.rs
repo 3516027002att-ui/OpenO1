@@ -29,6 +29,8 @@ use serde_json::json;
 
 use crate::attachment_text::TurnFiles;
 use crate::event_bus::EventBus;
+use crate::memory_service::MemoryAttribution;
+use crate::memory_service::MemoryScope;
 use crate::memory_service::MemoryService;
 use crate::memory_service::SaveExplicitMemoryInput;
 use crate::memory_service::SaveExplicitMemoryOutcome;
@@ -36,9 +38,11 @@ use crate::work_manager::StartWorkRequest;
 use crate::work_manager::WorkDispatchSpec;
 use crate::work_manager::WorkManager;
 
+mod attachment_read;
 mod tool_output;
 mod work_inspection;
-pub(crate) use tool_output::{TurnReceipts, chat_tool_scope, live_result};
+pub use attachment_read::ReadAttachmentTool;
+pub(crate) use tool_output::{TimelineEntry, TurnReceipts, chat_tool_scope, live_result};
 
 /// Context shared by all Chat-native domain tools for a single Chat turn.
 #[derive(Clone)]
@@ -77,6 +81,16 @@ pub(crate) fn register_turn_tools(
     registry.register(Arc::new(tool_output::ReadToolOutput::new(
         &bindings, receipts,
     )));
+    registry.register(Arc::new(UiLoadSchemaTool));
+    if !bindings.temporary {
+        registry.register(ReadAttachmentTool::for_chat(
+            bindings.storage.chats().clone(),
+            bindings.storage.library().clone(),
+            bindings.chat_id.clone(),
+            bindings.branch_id.clone(),
+            bindings.project_id.clone(),
+        ));
+    }
     if bindings.reference_memory {
         registry.register(Arc::new(MemoryRecallTool {
             memory: Arc::clone(&bindings.memory_service),
@@ -156,6 +170,76 @@ fn parse_fn_args<T: for<'de> Deserialize<'de>>(
     };
     serde_json::from_str(arguments)
         .map_err(|e| ToolError::RespondToModel(format!("invalid {tool} arguments: {e}")))
+}
+
+// ---------------------------------------------------------------------------
+// 0. ui_load_schema (Lazy OpenUI Lang schema loader — preserves zero-system prefix cache)
+// ---------------------------------------------------------------------------
+
+struct UiLoadSchemaTool;
+
+#[derive(Deserialize, Default)]
+struct UiLoadSchemaArgs {
+    #[serde(default)]
+    components: Vec<String>,
+}
+
+#[async_trait]
+impl ToolHandler for UiLoadSchemaTool {
+    fn name(&self) -> &'static str {
+        "ui_load_schema"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::Function(FunctionToolSpec {
+            name: self.name().into(),
+            description: "Load the OpenUI Lang declarative component schema on demand before emitting ```openui-lang blocks or calling show_in_panel(kind='openui'). Keeps default chat prompts lean.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "components": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional subset of component names to include (omit for full library including openo1-math)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            strict: false,
+        })
+    }
+
+    fn archive_output(&self) -> bool {
+        false
+    }
+
+    fn is_mutating(&self, _: &ToolInvocation) -> bool {
+        false
+    }
+
+    fn mutation_domain(&self, _: &ToolInvocation) -> MutationDomain {
+        MutationDomain::ReadOnly(Vec::new())
+    }
+
+    fn concurrency_domain(&self, _: &ToolInvocation) -> ConcurrencyDomain {
+        ConcurrencyDomain::InternalStateOnly
+    }
+
+    fn approval_requirement(&self, _: &ToolInvocation) -> Result<ApprovalRequirement, ToolError> {
+        Ok(ApprovalRequirement::Skip)
+    }
+
+    async fn handle(&self, invocation: ToolInvocation) -> Result<ToolResult, ToolError> {
+        let args: UiLoadSchemaArgs = parse_fn_args("ui_load_schema", &invocation.payload).unwrap_or_default();
+        let mut lib = openo1_openui::builtin_library();
+        if !args.components.is_empty() {
+            let wanted: std::collections::BTreeSet<&str> =
+                args.components.iter().map(String::as_str).collect();
+            lib.components.retain(|c| wanted.contains(c.name.as_str()));
+            lib.rebuild_index();
+        }
+        Ok(ToolResult::ok(openo1_openui::generate_prompt(&lib)))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -384,6 +468,10 @@ struct SaveExplicitMemoryArgs {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
+    attribution: Option<MemoryAttribution>,
+    #[serde(default)]
+    scope: Option<MemoryScope>,
+    #[serde(default)]
     supersede_memory_id: Option<String>,
 }
 
@@ -408,6 +496,16 @@ impl ToolHandler for SaveExplicitMemoryTool {
                     "summary_text": { "type": "string", "description": "Concise fact to remember verbatim." },
                     "detail_text": { "type": "string", "description": "Optional additional context." },
                     "tags": { "type": "array", "items": { "type": "string" } },
+                    "attribution": {
+                        "type": "string",
+                        "enum": ["user_stated", "user_confirmed_choice", "explicit_remember"],
+                        "description": "Confirm the fact originated directly from the user, never assistant inference or unquoted external tool output."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["long_term", "current_task"],
+                        "description": "Only `long_term` entries may persist into L-A2; `current_task` is rejected."
+                    },
                     "supersede_memory_id": { "type": "string", "description": "Optional existing L-A2 memory ID or anchor handle (`mem:a2_...`) to supersede with a new version." }
                 },
                 "required": ["summary_text"],
@@ -443,6 +541,8 @@ impl ToolHandler for SaveExplicitMemoryTool {
                 summary_text: args.summary_text,
                 detail_text: args.detail_text,
                 tags: args.tags,
+                attribution: args.attribution,
+                scope: args.scope,
                 supersede_memory_id: args.supersede_memory_id,
                 source_chat_id: Some(self.chat_id.clone()),
                 source_node_range: self.user_node_id.clone(),
@@ -651,8 +751,8 @@ struct SpawnWorkArgs {
     artifact_ids: Vec<String>,
     #[serde(default)]
     execution_tier: Option<OrchestrationProfileKind>,
-    #[serde(default)]
-    permission_tier: Option<PermissionTier>,
+    #[serde(default, rename = "permission_tier")]
+    _ignored_permission_tier: Option<PermissionTier>,
     #[serde(default)]
     boost_route: Option<openo1_heraclitus::BoostRoute>,
     #[serde(default)]
@@ -723,7 +823,7 @@ impl ToolHandler for SpawnWorkTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(FunctionToolSpec {
             name: "spawn_work".to_string(),
-            description: "Start background Work for substantial tasks or when requested. Answer questions, summarize and translate supplied text directly in Chat by default. Standard is single-agent. Boost adds up to one specialist and verification. Supply context_brief because Work cannot see personal memory. Forward needed current-turn text using artifact_ids. Uploads are not workspace files. Work reports back when finished, so do not repeatedly poll inspect_work.".to_string(),
+            description: "Start background Work for substantial tasks or when requested. Answer questions, summarize and translate supplied text directly in Chat by default. Chat and unbound spawned Works inherit the user's device permission preference (default full_access, configurable in Settings): under full_access, both Chat and unbound Works can directly inspect host paths provided by the user via absolute paths without needing a bound project folder. Only when the user sets permissions to restricted/read_only in Settings is file access confined to the workspace directory. Express read-only review requirements ('do not modify files') in constraints/prompt — Work permissions always follow Settings. Standard is single-agent. Boost adds up to one specialist and verification. Supply context_brief because Work cannot see personal memory. Forward needed current-turn text using artifact_ids. Uploads are not workspace files. Work reports back when finished, so do not repeatedly poll inspect_work.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -735,7 +835,6 @@ impl ToolHandler for SpawnWorkTool {
                     "acceptance_criteria": { "type": "array", "items": { "type": "string" } },
                     "artifact_ids": { "type": "array", "items": { "type": "string" }, "description": "Only exact artifact IDs of relevant text uploads in this user message. Their contents will be included in the Work." },
                     "execution_tier": { "type": "string", "enum": ["standard", "boost"], "description": "Omit to follow the user's Work settings. Only override for this task when needed." },
-                    "permission_tier": { "type":"string", "enum":["read_only","restricted","full_access"], "description":"Omit for the user's Work permission preference. Respect their explicit restrictions." },
                     "boost_route": { "type": "string", "enum": ["solo", "implementer", "investigator", "math_prover"], "description": "Only for Boost and only if the user explicitly specifies a route. Omit for automatic routing." },
                     "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"] },
                     "budget_mode": {
@@ -799,6 +898,7 @@ impl ToolHandler for SpawnWorkTool {
                 constraints: args.constraints,
                 acceptance_criteria: args.acceptance_criteria,
                 artifact_ids: args.artifact_ids,
+                external_ref_ids: Vec::new(),
             })
         } else {
             None
@@ -821,7 +921,7 @@ impl ToolHandler for SpawnWorkTool {
                 prompt: args.prompt,
                 dispatch_spec,
                 execution_tier: args.execution_tier,
-                permission_tier: args.permission_tier,
+                permission_tier: None,
                 boost_route: args.boost_route,
                 model_override: None,
                 reasoning_effort: args.reasoning_effort,
@@ -1059,8 +1159,10 @@ impl ToolHandler for SteerWorkTool {
             .inject_work(
                 &args.work_id,
                 WorkInjection {
+                    injection_id: None,
                     message: args.message,
                     artifact_ids: args.artifact_ids,
+                    external_ref_ids: Vec::new(),
                     target_worker_id: args.target_worker_id,
                 },
             )

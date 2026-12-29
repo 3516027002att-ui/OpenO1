@@ -30,3 +30,18 @@ This repository incorporates and adapts components derived from **OpenAI Codex**
 
 All modifications and OpenO1-specific extensions are also provided under the
 terms of the Apache License, Version 2.0.
+
+---
+
+# OpenUI (`thesysdev/openui`)
+
+`crates/openui` (`openo1-openui`) implements OpenUI Lang semantics aligned with
+**OpenUI** (`https://github.com/thesysdev/openui`), licensed under the **MIT License**.
+
+- Upstream repository: `https://github.com/thesysdev/openui`
+- Pinned upstream baseline commit: `b9ed7d22afcdb964241ae584d20343eef964e049`
+- Specification targets: `spec/language.md` 1.1, `spec/prompt.md` 1.0,
+  `@openuidev/lang-core` 1.4.2.
+
+No JavaScript runtime or Cloud Bundle script execution (`]]>openui:scripts` /
+`openui-js`) is included in OpenO1.

@@ -74,6 +74,7 @@ pub enum StoredProviderDialect {
     Brave,
     Exa,
     Searxng,
+    Keenable,
     CustomHttp,
 }
 
@@ -87,6 +88,7 @@ impl StoredProviderDialect {
             Self::Brave => "brave",
             Self::Exa => "exa",
             Self::Searxng => "searxng",
+            Self::Keenable => "keenable",
             Self::CustomHttp => "custom_http",
         }
     }
@@ -99,6 +101,7 @@ impl StoredProviderDialect {
             "brave" => Self::Brave,
             "exa" => Self::Exa,
             "searxng" => Self::Searxng,
+            "keenable" => Self::Keenable,
             "custom_http" => Self::CustomHttp,
             _ => Self::OpenAiCompatible,
         }
@@ -232,6 +235,16 @@ pub struct ArtifactMetadata {
     pub vision_caption: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perceptual_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_node_id: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_source: Option<String>,
     pub metadata: Value,
     pub created_at_ms: u64,
     pub last_accessed_at_ms: u64,
@@ -253,6 +266,66 @@ pub struct PutArtifactMeta {
     pub perceptual_hash: Option<String>,
     #[serde(default = "default_json_object")]
     pub metadata: Value,
+    #[serde(default)]
+    pub add_to_library: bool,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub source_chat_id: Option<String>,
+    #[serde(default)]
+    pub source_node_id: Option<String>,
+    #[serde(default)]
+    pub source_work_id: Option<String>,
+    #[serde(default)]
+    pub source_volume_guid: Option<String>,
+    #[serde(default)]
+    pub source_file_id_128: Option<String>,
+    #[serde(default)]
+    pub source_path_norm: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactCategory {
+    #[default]
+    All,
+    Document,
+    Image,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactLibraryQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub category: Option<ArtifactCategory>,
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub only_archived: bool,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub before_ts_ms: Option<u64>,
+    #[serde(default)]
+    pub before_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactLibraryPage {
+    pub items: Vec<ArtifactMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_ts_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateArtifactRequest {
+    #[serde(default)]
+    pub original_name: Option<String>,
+    #[serde(default)]
+    pub archived: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -690,8 +763,8 @@ pub struct ChatNode {
     pub role: ChatRole,
     pub content_text: String,
     pub preview_text: String,
-    /// Legacy compatibility only. Reasoning is live-only and excluded from all projections.
-    #[serde(skip)]
+    /// Bounded public display reasoning text (persisted for non-temporary chats only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_text: Option<String>,
     pub attachments: Vec<ContentItem>,
     pub annotations: Vec<InlineAnnotation>,
@@ -1770,6 +1843,7 @@ pub(crate) fn execution_tier_to_str(tier: OrchestrationProfileKind) -> &'static 
     match tier {
         OrchestrationProfileKind::Standard => "standard",
         OrchestrationProfileKind::Boost => "boost",
+        OrchestrationProfileKind::Workflow => "workflow",
         OrchestrationProfileKind::Pro => "pro",
     }
 }
@@ -1777,6 +1851,7 @@ pub(crate) fn execution_tier_to_str(tier: OrchestrationProfileKind) -> &'static 
 pub(crate) fn parse_execution_tier(s: &str) -> OrchestrationProfileKind {
     match s {
         "boost" => OrchestrationProfileKind::Boost,
+        "workflow" | "dynamic_workflow" | "dynamic-workflow" => OrchestrationProfileKind::Workflow,
         "pro" | "deep_research" | "deep-research" => OrchestrationProfileKind::Pro,
         _ => OrchestrationProfileKind::Standard,
     }
@@ -1826,4 +1901,464 @@ pub fn make_preview_text(content: &str) -> String {
         count += 1;
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Schema v12: Option A Storage Policy, External File Refs, Library Entries,
+// Composer Drafts, Crash-Recoverable Chat Turns, Work Attachments & Injections
+// ---------------------------------------------------------------------------
+
+/// Option A default threshold: files `<= 1 MiB` go to `managed_blob`,
+/// unmodified local files `> 1 MiB` default to `external_ref`.
+pub const SMART_INLINE_THRESHOLD_BYTES: u64 = 1024 * 1024;
+pub const SETTING_LIBRARY_STORAGE_POLICY: &str = "library.storage_policy";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoragePolicy {
+    #[default]
+    Smart,
+    AlwaysManaged,
+    AlwaysExternal,
+}
+
+impl StoragePolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::AlwaysManaged => "always_managed",
+            Self::AlwaysExternal => "always_external",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "always_managed" => Self::AlwaysManaged,
+            "always_external" => Self::AlwaysExternal,
+            _ => Self::Smart,
+        }
+    }
+
+    /// Resolves whether a local unmodified file of `byte_len` should become a
+    /// `managed_blob` or `external_ref` under this policy.
+    pub const fn choose_mode(
+        self,
+        byte_len: u64,
+        dirty_or_scratch: bool,
+        in_memory_only: bool,
+    ) -> LibraryStorageMode {
+        if dirty_or_scratch || in_memory_only {
+            return LibraryStorageMode::ManagedBlob;
+        }
+        match self {
+            Self::Smart => {
+                if byte_len <= SMART_INLINE_THRESHOLD_BYTES {
+                    LibraryStorageMode::ManagedBlob
+                } else {
+                    LibraryStorageMode::ExternalRef
+                }
+            }
+            Self::AlwaysManaged => LibraryStorageMode::ManagedBlob,
+            Self::AlwaysExternal => LibraryStorageMode::ExternalRef,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryStorageMode {
+    #[default]
+    ManagedBlob,
+    ExternalRef,
+}
+
+impl LibraryStorageMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ManagedBlob => "managed_blob",
+            Self::ExternalRef => "external_ref",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "external_ref" => Self::ExternalRef,
+            _ => Self::ManagedBlob,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalRefStatus {
+    #[default]
+    Ok,
+    Relocated,
+    Modified,
+    ModifiedByAgent,
+    Missing,
+    InRecycleBin,
+    OfflineVolume,
+    CloudPlaceholder,
+}
+
+impl ExternalRefStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Relocated => "relocated",
+            Self::Modified => "modified",
+            Self::ModifiedByAgent => "modified_by_agent",
+            Self::Missing => "missing",
+            Self::InRecycleBin => "in_recycle_bin",
+            Self::OfflineVolume => "offline_volume",
+            Self::CloudPlaceholder => "cloud_placeholder",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "relocated" => Self::Relocated,
+            "modified" => Self::Modified,
+            "modified_by_agent" => Self::ModifiedByAgent,
+            "missing" => Self::Missing,
+            "in_recycle_bin" => Self::InRecycleBin,
+            "offline_volume" => Self::OfflineVolume,
+            "cloud_placeholder" => Self::CloudPlaceholder,
+            _ => Self::Ok,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalFileRef {
+    pub id: String,
+    pub canonical_path: String,
+    pub display_name: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_guid_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id_128: Option<String>,
+    pub byte_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    pub status: ExternalRefStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RegisterExternalRefInput {
+    pub path: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub source_chat_id: Option<String>,
+    #[serde(default)]
+    pub source_node_id: Option<String>,
+    #[serde(default)]
+    pub source_work_id: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub add_to_library: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryEntry {
+    pub id: String,
+    pub storage_mode: LibraryStorageMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_artifact_id: Option<String>,
+    pub display_name: String,
+    pub mime_type: String,
+    pub byte_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_work_id: Option<String>,
+    pub archived: bool,
+    #[serde(default = "default_json_object")]
+    pub metadata: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<ExternalFileRef>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryEntryQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub category: Option<ArtifactCategory>,
+    #[serde(default)]
+    pub storage_mode: Option<LibraryStorageMode>,
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub only_archived: bool,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub before_ts_ms: Option<u64>,
+    #[serde(default)]
+    pub before_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryEntryPage {
+    pub items: Vec<LibraryEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_ts_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateLibraryEntryRequest {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateLibraryEntryInput {
+    pub storage_mode: LibraryStorageMode,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    #[serde(default)]
+    pub external_ref_id: Option<String>,
+    #[serde(default)]
+    pub fallback_artifact_id: Option<String>,
+    pub display_name: String,
+    pub mime_type: String,
+    pub byte_len: u64,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub source_chat_id: Option<String>,
+    #[serde(default)]
+    pub source_node_id: Option<String>,
+    #[serde(default)]
+    pub source_work_id: Option<String>,
+    #[serde(default = "default_json_object")]
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerDraft {
+    pub draft_key: String,
+    pub scope_kind: String,
+    #[serde(default)]
+    pub scope_id: String,
+    #[serde(default)]
+    pub content_text: String,
+    #[serde(default)]
+    pub attachments: Value,
+    #[serde(default)]
+    pub annotations: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatTurnStatus {
+    Pending,
+    Streaming,
+    Completed,
+    Interrupted,
+    Failed,
+    Cancelled,
+}
+
+impl ChatTurnStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Streaming => "streaming",
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "pending" => Self::Pending,
+            "streaming" => Self::Streaming,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Interrupted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurnRecord {
+    pub turn_id: String,
+    pub chat_id: String,
+    pub branch_id: String,
+    pub user_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_node_id: Option<String>,
+    pub status: ChatTurnStatus,
+    #[serde(default)]
+    pub partial_text: String,
+    #[serde(default)]
+    pub snapshot_codec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkAttachmentRecord {
+    pub id: String,
+    pub work_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref_id: Option<String>,
+    pub display_name: String,
+    pub mime_type: String,
+    pub byte_len: u64,
+    pub storage_mode: LibraryStorageMode,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWorkAttachment {
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    #[serde(default)]
+    pub external_ref_id: Option<String>,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub byte_len: u64,
+    #[serde(default)]
+    pub storage_mode: LibraryStorageMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkInjectionState {
+    #[default]
+    Queued,
+    InContext,
+    Delivered,
+    Cancelled,
+}
+
+impl WorkInjectionState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::InContext => "in_context",
+            Self::Delivered => "delivered",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "in_context" => Self::InContext,
+            "delivered" => Self::Delivered,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Queued,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkInjectionRecord {
+    pub id: String,
+    pub work_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_worker_id: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub artifact_ids: Vec<String>,
+    #[serde(default)]
+    pub external_ref_ids: Vec<String>,
+    pub state: WorkInjectionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_seq: Option<u64>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryStorageUsage {
+    pub managed_blob_count: u64,
+    pub managed_blob_bytes: u64,
+    pub library_entry_count: u64,
+    pub managed_entry_count: u64,
+    #[serde(default)]
+    pub managed_entry_bytes: u64,
+    pub external_ref_count: u64,
+    pub external_ref_bytes: u64,
+    pub pinned_fallback_count: u64,
+    pub pinned_fallback_bytes: u64,
+    #[serde(default)]
+    pub internal_blob_count: u64,
+    #[serde(default)]
+    pub internal_blob_bytes: u64,
+    pub unreferenced_blob_count: u64,
+    pub unreferenced_blob_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcReport {
+    pub live_refs_reconciled: u64,
+    pub deleted_artifact_rows: u64,
+    pub deleted_blob_files: u64,
+    pub reclaimed_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalRefLocateResponse {
+    pub external_ref: ExternalFileRef,
+    pub layer: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }

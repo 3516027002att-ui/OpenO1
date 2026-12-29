@@ -11,6 +11,8 @@ use crate::app::state::DisplayPreferences;
 use crate::platform::display;
 use crate::ui::Root;
 
+type EffortMemory = std::collections::BTreeMap<String, crate::api::dto::ReasoningEffort>;
+
 pub fn load(root: &mut Root) {
     if root.app.is_preview() {
         return;
@@ -21,14 +23,33 @@ pub fn load(root: &mut Root) {
     root.app.prefs.display_loading = true;
     if task::spawn("openo1-display-load", move || {
         let result = display::load();
+        let effort_result = display::load_effort_memory();
         handle.update(move |root, tx| {
             if root.app.is_preview() {
                 return;
             }
             root.app.prefs.display_loading = false;
+            match effort_result {
+                Ok(effort_memory) => {
+                    root.app.prefs.chat_reasoning_effort_by_model = effort_memory;
+                }
+                Err(_) => root
+                    .app
+                    .toast(ToastKind::Warning, "无法读取思考强度记忆，已使用默认值"),
+            }
             match result {
                 Ok(prefs) => {
                     root.app.prefs.display = prefs;
+                    crate::ui::settings_view::sync_max_agents_input(
+                        root,
+                        prefs.work_max_concurrent_agents,
+                    );
+                    if prefs.work_max_concurrent_agents_pending_sync {
+                        crate::ui::settings_view::sync_pending_max_agents(root);
+                    }
+                    if prefs.library_storage_policy_pending_sync {
+                        crate::ui::settings_view::sync_pending_storage_policy(root);
+                    }
                     let editor = &root.ui.project_editor;
                     if editor.id.is_none() && !editor.permission_edited {
                         root.ui.new_project_permission = editor.initial_permission(prefs.work_permission());
@@ -50,10 +71,15 @@ pub fn load(root: &mut Root) {
 
 pub(in crate::ui) enum Write {
     Save(DisplayPreferences),
-    Finish(Option<DisplayPreferences>, Arc<QuitCleanup>),
+    SaveEffort(EffortMemory),
+    Finish(Option<DisplayPreferences>, Option<EffortMemory>, Arc<QuitCleanup>),
 }
 
 fn writer(handle: rune::AppHandle<Root>) -> task::Queue<Write> {
+    // Owned exclusively by the serial FIFO worker so a transient SaveEffort
+    // failure is retried at shutdown even if flush() runs before the error
+    // toast callback executes on the UI thread.
+    let mut last_failed_effort: Option<EffortMemory> = None;
     task::queue("openo1-display-save", move |job| {
         match job {
             Write::Save(prefs) => {
@@ -64,18 +90,56 @@ fn writer(handle: rune::AppHandle<Root>) -> task::Queue<Write> {
                         save(root);
                     } else {
                         root.app.prefs.display_unsaved = failed;
+                        crate::ui::settings_view::on_display_saved(root, !failed);
                     }
                 });
             }
-            Write::Finish(latest, cleanup) => {
+            Write::SaveEffort(map) => match display::save_effort_memory(&map) {
+                Ok(()) => {
+                    last_failed_effort = None;
+                }
+                Err(err) => {
+                    last_failed_effort = Some(map);
+                    handle.update(move |root, _| {
+                        root.app.toast(
+                            ToastKind::Warning,
+                            format!("保存思考强度记忆失败：{err}"),
+                        );
+                    });
+                }
+            },
+            Write::Finish(latest, retry_effort, cleanup) => {
                 if let Some(prefs) = latest {
                     let _ = display::save(prefs);
+                }
+                let prev_failed = last_failed_effort.take();
+                if let Some(map) = retry_effort.or(prev_failed) {
+                    let _ = display::save_effort_memory(&map);
                 }
                 drop(cleanup);
             }
         }
         ControlFlow::Continue(())
     })
+}
+
+pub fn save_effort_memory(root: &mut Root) {
+    if root.app.is_preview() || root.app.prefs.display_loading {
+        return;
+    }
+    let Some(handle) = &root.ui.handle else {
+        return;
+    };
+    let map = root.app.prefs.chat_reasoning_effort_by_model.clone();
+    let queue = root
+        .ui
+        .display_writer
+        .get_or_insert_with(|| writer(handle.clone()));
+    let failed = queue.send(Write::SaveEffort(map)).is_err();
+    root.app.prefs.effort_memory_unsaved = failed;
+    if failed {
+        root.app.toast(ToastKind::Warning, "无法排队保存思考强度记忆");
+    }
 }
 
 pub fn save(root: &mut Root) {
@@ -107,17 +171,25 @@ pub fn flush(root: &mut Root, cleanup: QuitCleanup, _tx: &mut Tx) {
     crate::ui::editor::flush_preview(root, &cleanup);
     crate::ui::editor::flush_drafts(root, &cleanup);
     let prefs = &root.app.prefs;
-    if prefs.display_saving.is_some()
+    let latest = prefs
+        .display_saving
+        .filter(|p| *p != prefs.display)
+        .map(|_| prefs.display);
+    let retry_effort = prefs
+        .effort_memory_unsaved
+        .then(|| prefs.chat_reasoning_effort_by_model.clone());
+    // Barrier on the writer queue whenever it exists so in-flight SaveEffort
+    // jobs finish before quit even when display_saving is None (or the map was
+    // cleared to empty). Also retry an unqueued effort snapshot if send failed.
+    if let Some(queue) = &root.ui.display_writer {
+        let _ = queue.send(Write::Finish(latest, retry_effort, cleanup));
+    } else if (latest.is_some() || retry_effort.is_some())
         && let Some(handle) = &root.ui.handle
     {
-        let latest = prefs
-            .display_saving
-            .filter(|p| *p != prefs.display)
-            .map(|_| prefs.display);
         let queue = root
             .ui
             .display_writer
             .get_or_insert_with(|| writer(handle.clone()));
-        let _ = queue.send(Write::Finish(latest, cleanup));
+        let _ = queue.send(Write::Finish(latest, retry_effort, cleanup));
     }
 }

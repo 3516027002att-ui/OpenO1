@@ -10,6 +10,8 @@ pub(crate) struct StandardAppend {
     pub items: Vec<ResponseItem>,
     pub compacted_through: Option<usize>,
     pub receipts: Vec<ExecutionReceipt>,
+    #[serde(default)]
+    pub consumed_injection_ids: Vec<String>,
     pub usage: TokenUsage,
     pub tool_calls_count: usize,
     pub step: usize,
@@ -128,6 +130,11 @@ pub(super) fn restore(
             return Err(StoreError::WrongWork(meta.run_id.clone()));
         }
         full.receipts.extend(append.receipts);
+        for iid in append.consumed_injection_ids {
+            if !full.consumed_injection_ids.contains(&iid) {
+                full.consumed_injection_ids.push(iid);
+            }
+        }
         full.usage = append.usage;
         full.tool_calls_count = append.tool_calls_count;
         full.step = append.step;

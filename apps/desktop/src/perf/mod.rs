@@ -104,6 +104,7 @@ pub(crate) fn record_view(root: &Root, panel_visible: bool) {
         screen: match app.nav.screen {
             Screen::Chat => "chat",
             Screen::Work => "work",
+            Screen::Library => "library",
             Screen::Memory => "memory",
             Screen::Models => "models",
             Screen::Settings => "settings",
@@ -116,6 +117,7 @@ pub(crate) fn record_view(root: &Root, panel_visible: bool) {
                 RightTab::Diff => "diff",
                 RightTab::Approvals => "approvals",
                 RightTab::Editor => "editor",
+                RightTab::Canvas => "canvas",
             }
         },
         loaded_nodes: app.visible_nodes().len(),

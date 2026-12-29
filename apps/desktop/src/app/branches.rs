@@ -110,6 +110,8 @@ mod tests {
             chat_id: "c".into(),
             streaming_turn_id: None,
             streaming_turn_start_seq: None,
+            branch_usage: None,
+            context_stats: None,
             active_branch_id: "main".into(),
             active_leaf_node_id: None,
             branches: vec![],

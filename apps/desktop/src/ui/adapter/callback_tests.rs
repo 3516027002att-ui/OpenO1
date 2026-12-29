@@ -159,6 +159,8 @@ fn newer_tree_switches_branches_without_installing_the_old_page() {
         active_leaf_node_id: None,
         streaming_turn_id: None,
         streaming_turn_start_seq: None,
+        branch_usage: None,
+        context_stats: None,
         branches: vec![],
         nodes: vec![],
     });

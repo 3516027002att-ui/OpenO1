@@ -266,6 +266,7 @@ pub struct WorkerDispatchSpec {
     pub negative_memory: Vec<NegativeMemoryEntry>,
     pub approval_policy: ApprovalPolicy,
     pub sandbox_policy: SandboxPolicy,
+    pub allow_host_read: bool,
     pub capability_policy: CapabilityPolicy,
     pub truncation_policy: TruncationPolicy,
     pub verification_shell_policy: Option<Arc<VerificationShellPolicy>>,
@@ -325,6 +326,7 @@ impl Drop for WorkerCompletion {
                 TurnOutcome {
                     completed: false,
                     last_agent_message: None,
+                    reasoning_text: None,
                     usage: snap.usage,
                     tool_calls_count: snap.tool_calls_count,
                     abort_reason: Some(openo1_protocol::TurnAbortReason::Error),
@@ -418,11 +420,15 @@ pub struct ReceiptTurnHook {
     limits: Option<crate::BudgetSlice>,
     budget_mode: BudgetMode,
     capability_policy: CapabilityPolicy,
+    allow_host_read: bool,
     work_project: bool,
     daemon_loopback_port: Option<u16>,
     binary_artifact_writer: Option<Arc<dyn BinaryArtifactWriter>>,
     track_primary_workspace: Option<PathBuf>,
     artifact_store: Option<Arc<ArtifactStore>>,
+    valid_receipt_ids: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+    milestone_observer: Option<Arc<dyn openo1_tools::MilestoneObserver>>,
+    skill_registry: Option<openo1_tools::SkillRegistry>,
 }
 
 #[async_trait]
@@ -473,8 +479,12 @@ impl TurnHook for ReceiptTurnHook {
             }));
         }
         ctx.capability_policy = self.capability_policy.clone();
+        ctx.allow_host_read = self.allow_host_read;
         ctx.work_project = self.work_project;
         ctx.daemon_loopback_port = self.daemon_loopback_port;
+        ctx.valid_receipt_ids = Some(Arc::clone(&self.valid_receipt_ids));
+        ctx.milestone_observer = self.milestone_observer.clone();
+        ctx.skill_registry = self.skill_registry.clone();
         if let Some(ref writer) = self.binary_artifact_writer {
             ctx.binary_artifact_writer = Some(Arc::clone(writer));
         } else if let Some(ref store) = self.artifact_store {
@@ -688,6 +698,14 @@ impl TurnHook for ReceiptTurnHook {
             snap.last_progress_ms = now;
         }
 
+        if let Ok(mut set) = self.valid_receipt_ids.write() {
+            set.insert(receipt_id.clone());
+            set.insert(call.call_id.clone());
+            if let Some(ref art_ref) = receipt.raw_output_artifact_id {
+                set.insert(art_ref.clone());
+            }
+        }
+
         let _ = self
             .completion
             .event_tx
@@ -725,7 +743,12 @@ impl TurnHook for ReceiptTurnHook {
 
 pub struct SubagentSupervisor {
     pub(super) interactive_tools: openo1_tools::ToolRegistry,
+    pub(super) workflow_tool: Option<Arc<dyn openo1_tools::ToolHandler>>,
+    pub(super) wf_usage_acc: Arc<std::sync::Mutex<(openo1_protocol::TokenUsage, usize)>>,
     pub(super) work_intent: Option<openo1_protocol::WorkIntent>,
+    pub(super) valid_receipt_ids: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+    pub(super) milestone_observer: Option<Arc<dyn openo1_tools::MilestoneObserver>>,
+    pub(super) skill_registry: Option<openo1_tools::SkillRegistry>,
     project_instructions: Option<Arc<str>>,
     pub(super) independent_scratch: bool,
     run_id: String,
@@ -792,6 +815,11 @@ impl SubagentSupervisor {
             project_instructions: None,
             work_intent: None,
             interactive_tools: Default::default(),
+            workflow_tool: None,
+            wf_usage_acc: Arc::new(std::sync::Mutex::new((openo1_protocol::TokenUsage::default(), 0))),
+            valid_receipt_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
+            milestone_observer: None,
+            skill_registry: None,
             independent_scratch: false,
             coordinator,
             capabilities,
@@ -970,13 +998,20 @@ impl SubagentSupervisor {
             resolved_model.client.preferred_apply_patch_mode(),
             host_ctx,
         );
-        // A verifier, critic or nested subtask must never interrupt the
-        // user. Only the primary team may request a decision or present work.
+        // A verifier, critic, synthesizer, or nested subtask must never interrupt the
+        // user or spawn recursive dynamic workflows.
         let interactive = !nested && !matches!(spec.packet.archetype,
             WorkerArchetype::Verifier | WorkerArchetype::AdversarialCritic);
         if interactive {
             registry.merge(&self.interactive_tools);
             spec.packet.tool_scope.allowed_tools.extend(self.interactive_tools.names());
+            if final_display.is_none()
+                && !matches!(spec.packet.archetype, WorkerArchetype::Synthesizer)
+                && let Some(wf_tool) = &self.workflow_tool
+            {
+                registry.register(Arc::clone(wf_tool));
+                spec.packet.tool_scope.allowed_tools.insert(wf_tool.name().into());
+            }
         }
         let work_intent = self.work_intent.filter(|_| interactive && final_display.is_none());
         if work_intent == Some(openo1_protocol::WorkIntent::Goal) {
@@ -1006,13 +1041,29 @@ impl SubagentSupervisor {
                 instructions.push_str("\n\n");
                 instructions.push_str(&cap_appendix);
             }
+            if registry.get("list_skills").is_some()
+                && let Some(ref skill_reg) = self.skill_registry
+            {
+                let skill_index = skill_reg.render_index();
+                if !skill_index.is_empty() {
+                    instructions.push_str("\n\n");
+                    instructions.push_str(&skill_index);
+                }
+            }
         }
 
         super::prompt_assembler::append_workspace_guidance(
             &mut instructions,
             &registry,
             self.independent_scratch,
+            matches!(spec.sandbox_policy, SandboxPolicy::DangerFullAccess) || spec.allow_host_read,
         );
+        if registry.get(crate::dynamic_workflow::WORKFLOW_TOOL_NAME).is_some() {
+            instructions.push_str(&format!(
+                "\n\n## Dynamic Workflow (`workflow` tool)\nYou can call `workflow` for deterministic multi-agent orchestration (built-ins: `deep-research`, `review-changes`). ONLY call it when the user explicitly requests a workflow, multi-agent orchestration, parallel fan-out, or deep research. Concurrency is governed by the Settings cap (1-256). Subagents inherit your exact permission and sandbox ceiling.\n\n{}",
+                openo1_protocol::DYNAMIC_WORKFLOW_UPGRADE_PROMPT,
+            ));
+        }
         let router = Arc::new(ToolRouter::new(registry));
         // Wire daemon-level `ResourceCoordinator`: workspace locks are partitioned by
         // canonicalized `effective_workdir`, so isolated Git worktrees compile/test 100% in parallel.
@@ -1059,11 +1110,15 @@ impl SubagentSupervisor {
                 .then(|| spec.packet.budget_slice.clone()),
             budget_mode: spec.budget_mode,
             capability_policy: spec.capability_policy.clone(),
+            allow_host_read: spec.allow_host_read,
             work_project: self.project_instructions.is_some(),
             daemon_loopback_port: spec.daemon_loopback_port,
             binary_artifact_writer: spec.binary_artifact_writer.clone(),
             track_primary_workspace,
             artifact_store: spec.artifact_store,
+            valid_receipt_ids: Arc::clone(&self.valid_receipt_ids),
+            milestone_observer: self.milestone_observer.clone(),
+            skill_registry: self.skill_registry.clone(),
         });
 
         let wid_clone = worker_id.clone();
@@ -1314,6 +1369,15 @@ impl SubagentSupervisor {
                 }
             }
         }
+    }
+
+    pub(super) fn take_workflow_usage(&self) -> (openo1_protocol::TokenUsage, usize) {
+        std::mem::take(
+            &mut *self
+                .wf_usage_acc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     pub fn has_active_workers(&self) -> bool {
@@ -1646,6 +1710,7 @@ mod tests {
             negative_memory: vec![],
             approval_policy: ApprovalPolicy::Never,
             sandbox_policy: SandboxPolicy::ReadOnly,
+            allow_host_read: false,
             capability_policy: CapabilityPolicy::for_read_only(),
             truncation_policy: TruncationPolicy::default(),
             verification_shell_policy: None,
@@ -1757,6 +1822,7 @@ mod tests {
             negative_memory: vec![],
             approval_policy: ApprovalPolicy::Never,
             sandbox_policy: SandboxPolicy::ReadOnly,
+            allow_host_read: false,
             capability_policy: CapabilityPolicy::for_read_only(),
             truncation_policy: TruncationPolicy::default(),
             verification_shell_policy: None,

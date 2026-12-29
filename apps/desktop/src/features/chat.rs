@@ -3,10 +3,11 @@
 use crate::api::Client;
 use crate::api::dto::{
     BranchNodeRequest, Chat, ChatDeleteResponse, ChatNodeMutationResult, ChatNodeWindow,
-    ChatOutlineResponse, ChatResponse, ChatRevertResult, ChatTreeView, ChatsResponse, CreateChat,
-    EditNodeRequest, InterruptChatResponse, NodeReactionsResponse, ReactionBody, RevertNodeRequest,
-    SendMessageRequest, SendMessageResponse, TypingStateRequest, TypingStateResponse,
-    UndoRevertResult, UpdateChat, WorkNotificationsResponse,
+    ChatOutlineResponse, ChatResponse, ChatRevertResult, ChatTreeView, ChatsResponse,
+    CompactChatRequest, CompactChatResponse, CreateChat, EditNodeRequest, InterruptChatResponse,
+    NodeReactionsResponse, ReactionBody, RevertNodeRequest, SendMessageRequest,
+    SendMessageResponse, TypingStateRequest, TypingStateResponse, UndoRevertResult, UpdateChat,
+    WorkNotificationsResponse,
 };
 use crate::api::error::ApiError;
 
@@ -381,4 +382,13 @@ pub fn remove_reaction(
         &format!("/v1/chats/{chat_id}/nodes/{node_id}/reactions"),
         &query,
     )
+}
+
+pub fn compact(
+    client: &Client,
+    chat_id: &str,
+    expected_branch_id: Option<String>,
+) -> Result<CompactChatResponse, ApiError> {
+    let body = CompactChatRequest { expected_branch_id };
+    client.post_json(&format!("/v1/chats/{chat_id}/compact"), &[], &body, None)
 }

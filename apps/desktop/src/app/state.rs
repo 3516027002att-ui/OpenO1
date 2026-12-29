@@ -114,6 +114,7 @@ pub enum Screen {
     #[default]
     Chat,
     Work,
+    Library,
     Memory,
     Models,
     Settings,
@@ -127,6 +128,7 @@ pub enum RightTab {
     Diff,
     Approvals,
     Editor,
+    Canvas,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -172,21 +174,32 @@ impl Nav {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Device defaults only. OS overrides, navigation, conversation IDs and
 /// draft contents never enter the preference file.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct DisplayPreferences {
     pub appearance: Appearance,
     pub reply_size: ReplySize,
     pub reduce_motion: bool,
     pub reduce_transparency: bool,
+    #[serde(default = "default_true")]
+    pub auto_normalize_period: bool,
     /// Logical pixels. None keeps the default width, including legacy files.
     pub sidebar_width: Option<u16>,
     /// Preferred docked width. Narrow windows never overwrite this value.
     pub right_panel_width: Option<u16>,
+    /// True when the docked inspector sits between the sidebar and the conversation stage.
+    pub panel_swapped: bool,
     pub send_key: SendKey,
     pub token_display: TokenDisplay,
+    /// Last explicit reasoning effort chosen by the user in Chat.
+    /// Saved explicitly as `null` when reset so merged device prefs clear old values.
+    pub chat_reasoning_effort: Option<crate::api::dto::ReasoningEffort>,
     /// Last explicit user choices, shared with Chat's spawn_work defaults.
     /// Never persist an effective project ceiling or a historical task here.
     pub work_execution_tier: OrchestrationProfileKind,
@@ -196,6 +209,44 @@ pub struct DisplayPreferences {
     // preference writer merges fields and would otherwise retain old values.
     pub work_fixed_execution_tier: Option<OrchestrationProfileKind>,
     pub work_fixed_permission_tier: Option<PermissionTier>,
+    /// Max simultaneous workflow subagents (1..=256). `None` keeps CPU-derived default.
+    /// Saved explicitly as `null` when reset to automatic.
+    pub work_max_concurrent_agents: Option<u16>,
+    /// True when the local value has not yet been acknowledged by the daemon.
+    /// Always serialized explicitly so `false` clears a prior `true` in merged prefs.
+    #[serde(default)]
+    pub work_max_concurrent_agents_pending_sync: bool,
+    #[serde(default)]
+    pub library_storage_policy: crate::api::dto::StoragePolicy,
+    /// True when the local library storage policy has not yet been acknowledged by the daemon.
+    #[serde(default)]
+    pub library_storage_policy_pending_sync: bool,
+}
+
+impl Default for DisplayPreferences {
+    fn default() -> Self {
+        Self {
+            appearance: Appearance::default(),
+            reply_size: ReplySize::default(),
+            reduce_motion: false,
+            reduce_transparency: false,
+            auto_normalize_period: true,
+            sidebar_width: None,
+            right_panel_width: None,
+            panel_swapped: false,
+            send_key: SendKey::default(),
+            token_display: TokenDisplay::default(),
+            chat_reasoning_effort: None,
+            work_execution_tier: OrchestrationProfileKind::default(),
+            work_permission_tier: None,
+            work_fixed_execution_tier: None,
+            work_fixed_permission_tier: None,
+            work_max_concurrent_agents: None,
+            work_max_concurrent_agents_pending_sync: false,
+            library_storage_policy: crate::api::dto::StoragePolicy::default(),
+            library_storage_policy_pending_sync: false,
+        }
+    }
 }
 
 impl DisplayPreferences {
@@ -271,15 +322,56 @@ pub enum Appearance {
 #[derive(Debug, Clone, Default)]
 pub struct Prefs {
     pub display: DisplayPreferences,
+    /// Per-model remembered Chat reasoning efforts (`"{provider_id}::{model_id}"`).
+    /// Stored separately so `DisplayPreferences` stays `Copy`.
+    pub chat_reasoning_effort_by_model:
+        std::collections::BTreeMap<String, crate::api::dto::ReasoningEffort>,
     pub display_loading: bool,
     pub display_saving: Option<DisplayPreferences>,
     pub display_unsaved: bool,
+    pub effort_memory_unsaved: bool,
     pub sidebar_collapsed: bool,
     pub right_collapsed: bool,
     pub compress_collapsed: bool,
     /// Layout test fixtures only. Real disclosures own their expansion state.
     #[cfg(test)]
     pub expanded_thinking: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LibraryState {
+    pub items: Vec<crate::api::dto::ArtifactMetadata>,
+    pub entries: Vec<crate::api::dto::LibraryEntry>,
+    pub usage: Option<crate::api::dto::LibraryStorageUsage>,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub gc_running: bool,
+    pub error: Option<String>,
+    pub next_before_ts_ms: Option<u64>,
+    pub next_before_id: Option<String>,
+    pub category: crate::api::dto::ArtifactCategory,
+    pub only_archived: bool,
+    pub query: String,
+    pub generation: u64,
+    pub updating: HashSet<String>,
+    pub confirm_delete: Option<String>,
+    pub renaming: Option<String>,
+}
+
+/// Chronological segment inside a streaming or stopped assistant turn.
+/// Text ranges index UTF-8 bytes of `message`; tool ranges index `tool_calls`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveSegment {
+    Text {
+        start: usize,
+        end: usize,
+        finalized: bool,
+        role: openo1_protocol::TimelineTextRole,
+    },
+    Tools {
+        start: usize,
+        end: usize,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -291,9 +383,15 @@ pub struct LiveTurn {
     pub model: Option<String>,
     pub message: String,
     pub reasoning: super::thinking::Reasoning,
+    pub step_has_reasoning_delta: bool,
     pub tool_calls: Vec<ToolCallView>,
+    pub segments: Vec<LiveSegment>,
     pub usage: TokenUsage,
     pub active: bool,
+    /// Only set when we observed the real `TurnStarted` event locally.
+    pub started_at: Option<std::time::Instant>,
+    /// Monotonic elapsed milliseconds captured when `TurnComplete` arrives.
+    pub elapsed_ms: Option<u64>,
 }
 
 /// A local, incomplete answer. Keep only already-broadcast text, including
@@ -305,6 +403,7 @@ pub struct StoppedReply {
     pub message: String,
     pub reasoning: super::thinking::Reasoning,
     pub tool_calls: Vec<ToolCallView>,
+    pub segments: Vec<LiveSegment>,
 }
 
 impl StoppedReply {
@@ -353,9 +452,12 @@ pub struct ChatView {
     pub outline_revision: u64,
     pub tree: Option<ChatTreeView>,
     pub tree_generation: u64,
+    pub context_stats: Option<crate::api::dto::ChatContextStats>,
+    pub compacting: bool,
     branch_index: super::branches::BranchIndex,
     pub live: Option<LiveTurn>,
     pub stopped: Option<StoppedReply>,
+    pub interrupted_turn: Option<crate::api::dto::ChatTurnRecord>,
     /// Keep disclosure state through the live → persisted handoff, only in
     /// the current chat and branch.
     pub expanded_tool_calls: HashSet<String>,
@@ -439,6 +541,9 @@ impl ChatView {
 
     pub fn replace_tree(&mut self, snapshot: super::branches::IndexedTree) {
         self.tree_generation = self.context_generation;
+        if let Some(stats) = snapshot.tree.context_stats.clone() {
+            self.context_stats = Some(stats);
+        }
         self.tree = Some(snapshot.tree);
         self.branch_index = snapshot.index;
     }
@@ -812,10 +917,12 @@ pub struct AppState {
     pub lease_read_generation: u64,
     pub lease_stale: bool,
     pub works: WorkView,
+    pub library: LibraryState,
     pub memory: MemoryView,
     pub models: ModelsView,
     pub panel_requests: super::panels::PanelRequests,
     pub(crate) displays: super::show_in_panel::Inbox,
+    pub openui: super::openui::OpenUiAppState,
     pub nav: Nav,
     pub prefs: Prefs,
     pub banner: Option<String>,
@@ -860,9 +967,23 @@ impl AppState {
         self.works.plan.clear();
         self.works.plan_explanation = None;
         self.displays = Default::default();
+        self.openui.clear();
         self.works.command_events.clear();
         self.works.progress.clear();
         self.works.live_usage = None;
+        self.library.items.clear();
+        self.library.entries.clear();
+        self.library.usage = None;
+        self.library.loading = false;
+        self.library.loading_more = false;
+        self.library.gc_running = false;
+        self.library.error = None;
+        self.library.next_before_ts_ms = None;
+        self.library.next_before_id = None;
+        self.library.updating.clear();
+        self.library.confirm_delete = None;
+        self.library.renaming = None;
+        self.library.generation = self.library.generation.wrapping_add(1);
     }
 
     pub fn new() -> Self {
@@ -1126,6 +1247,48 @@ impl AppState {
             return &preview.outline;
         }
         &self.chat.outline
+    }
+
+    pub fn chat_model_key(&self) -> Option<String> {
+        self.models
+            .chat_choice()
+            .map(|c| format!("{}::{}", c.provider.id, c.id))
+    }
+
+    pub fn remembered_chat_effort(&self) -> Option<crate::api::dto::ReasoningEffort> {
+        if let Some(key) = self.chat_model_key()
+            && let Some(&effort) = self.prefs.chat_reasoning_effort_by_model.get(&key)
+        {
+            return Some(effort);
+        }
+        self.prefs.display.chat_reasoning_effort
+    }
+
+    pub fn remember_chat_effort(&mut self, effort: Option<crate::api::dto::ReasoningEffort>) {
+        if let Some(key) = self.chat_model_key() {
+            match effort {
+                Some(v) => {
+                    self.prefs.chat_reasoning_effort_by_model.insert(key, v);
+                }
+                None => {
+                    self.prefs.chat_reasoning_effort_by_model.remove(&key);
+                }
+            }
+        }
+        self.prefs.display.chat_reasoning_effort = effort;
+    }
+
+    /// Strict precedence: request/composer > active chat > remembered (per-model > global) > binding default.
+    pub fn effective_chat_effort(&self) -> Option<crate::api::dto::ReasoningEffort> {
+        self.composer
+            .effort
+            .or_else(|| self.active_chat().and_then(|c| c.reasoning_effort))
+            .or_else(|| self.remembered_chat_effort())
+            .or_else(|| {
+                self.models
+                    .chat_choice()
+                    .and_then(|c| c.binding.and_then(|b| b.reasoning_effort))
+            })
     }
 
     pub fn visible_live(&self) -> Option<&LiveTurn> {

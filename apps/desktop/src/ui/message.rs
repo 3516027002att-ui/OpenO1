@@ -16,7 +16,7 @@ use crate::api::dto::{
     ChatNode, ChatRole, ContentItem, EditNodeRequest, NodeVisibility, RevertNodeRequest,
 };
 use crate::app::Command;
-use crate::app::state::{LiveTurn, StoppedReply, ToolCallView};
+use crate::app::state::{LiveSegment, LiveTurn, StoppedReply, ToolCallView};
 use crate::app::thinking::Reasoning;
 use crate::ui::Root;
 use crate::ui::state::ImportedArchiveState;
@@ -32,12 +32,54 @@ pub(in crate::ui) fn activity_name(name: &str) -> &'static str {
     tools::activity_name(name)
 }
 
+pub(in crate::ui) fn elapsed_label(ms: u64) -> String {
+    match ms {
+        0..=999 => format!("{ms} 毫秒"),
+        1000..=59999 => format!("{} 秒", ms / 1000),
+        60000..=3599999 => format!("{} 分 {} 秒", ms / 60000, ms / 1000 % 60),
+        _ => format!("{} 小时 {} 分", ms / 3600000, ms / 60000 % 60),
+    }
+}
+
+fn live_elapsed_label(ms: u64) -> String {
+    match ms {
+        0..=59999 => format!("{} 秒", ms / 1000),
+        60000..=3599999 => format!("{} 分 {} 秒", ms / 60000, ms / 1000 % 60),
+        _ => format!("{} 小时 {} 分", ms / 3600000, ms / 60000 % 60),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ThinkingLabel {
+    Default,
+    Running(u64),
+    Done(u64),
+}
+
+fn node_thinking_ms(node: &ChatNode) -> Option<u64> {
+    if node.role != ChatRole::Assistant
+        || node.metadata.get("source").and_then(Value::as_str) == Some("work_report")
+    {
+        return None;
+    }
+    node.metadata.get("thinking_ms").and_then(Value::as_u64)
+}
+
+fn elapsed_caption(key: String, label: &str, ms: u64) -> El {
+    let t = tokens::tokens();
+    text(format!("{label} {}", elapsed_label(ms)))
+        .key(key)
+        .font(tokens::tabular(tokens::caption()))
+        .color(t.text_tertiary)
+}
+
 pub fn node_row(root: &Root, node: &ChatNode, width: f32) -> El {
     let hovered = root.ui.hover_node.as_deref() == Some(node.id.as_str());
     let menu_open = root.ui.node_menu_open.as_deref() == Some(node.id.as_str());
     let actions_visible = hovered || menu_open;
     let editing = root.ui.editing_node.as_deref() == Some(node.id.as_str());
     let disclosure = node_disclosure(root, node);
+    let thinking_ms = node_thinking_ms(node);
     let siblings = root.app.chat.sibling_branches(&node.id);
     let has_imported_reasoning = node.metadata.get("imported_reasoning").is_some();
     let build = || {
@@ -49,6 +91,7 @@ pub fn node_row(root: &Root, node: &ChatNode, width: f32) -> El {
             menu_open,
             editing,
             disclosure,
+            thinking_ms,
             siblings.as_ref(),
         )
     };
@@ -65,6 +108,7 @@ pub fn node_row(root: &Root, node: &ChatNode, width: f32) -> El {
         || !node.reactions.is_empty()
         || !node.tool_calls.is_empty()
         || has_imported_reasoning
+        || crate::ui::openui::node_has_openui(root, &node.id, &node.content_text)
     {
         return build();
     }
@@ -77,6 +121,7 @@ pub fn node_row(root: &Root, node: &ChatNode, width: f32) -> El {
         node.role,
         &node.content_text,
         disclosure,
+        thinking_ms,
         model,
         node.created_at_ms,
         (display.local.appearance as u8, display.local.reply_size),
@@ -87,6 +132,389 @@ pub fn node_row(root: &Root, node: &ChatNode, width: f32) -> El {
     rune::memo(format!("node-{}", node.id), version, build)
 }
 
+#[derive(Clone, Copy)]
+enum NodeSegment {
+    Text {
+        start: usize,
+        end: usize,
+        role: openo1_protocol::TimelineTextRole,
+    },
+    Tools { start: usize, end: usize },
+    OpenUi { index: usize },
+}
+
+fn parse_node_timeline(node: &ChatNode) -> Option<Vec<NodeSegment>> {
+    let raw = node.metadata.get("timeline")?.as_array()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let text_len = node.content_text.len();
+    let tool_len = node.tool_calls.len();
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let kind = item.get("k").and_then(Value::as_str)?;
+        match kind {
+            "text" => {
+                let start = usize::try_from(item.get("s").and_then(Value::as_u64)?).ok()?;
+                let end = usize::try_from(item.get("e").and_then(Value::as_u64)?).ok()?;
+                if start < end
+                    && end <= text_len
+                    && node.content_text.is_char_boundary(start)
+                    && node.content_text.is_char_boundary(end)
+                {
+                    let role = openo1_protocol::TimelineTextRole::parse_opt(
+                        item.get("r").and_then(Value::as_str),
+                    );
+                    out.push(NodeSegment::Text { start, end, role });
+                } else {
+                    return None;
+                }
+            }
+            "tools" => {
+                let start = usize::try_from(item.get("s").and_then(Value::as_u64)?).ok()?;
+                let end = usize::try_from(item.get("e").and_then(Value::as_u64)?).ok()?;
+                if start < end && end <= tool_len {
+                    out.push(NodeSegment::Tools { start, end });
+                } else {
+                    return None;
+                }
+            }
+            "openui" => {
+                let index = usize::try_from(item.get("i").and_then(Value::as_u64)?).ok()?;
+                out.push(NodeSegment::OpenUi { index });
+            }
+            _ => return None,
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn render_assistant_text_block(
+    root: &Root,
+    scope: &str,
+    selectable_id: String,
+    raw_text: &str,
+    width: f32,
+    streaming: bool,
+    animate: bool,
+    finished_openui: bool,
+    allow_inline_openui: bool,
+) -> El {
+    let mut outer = col().w_full().gap(tokens::S2);
+    let has_openui = allow_inline_openui && crate::ui::openui::text_has_openui(raw_text);
+    if has_openui {
+        let split = openo1_openui::extract_readable_text(raw_text);
+        if !split.prose.trim().is_empty() {
+            outer = outer.child(crate::ui::annotations::selectable(
+                col().w_full().child(kit::markdown_block(
+                    scope,
+                    &split.prose,
+                    width,
+                    streaming,
+                    false,
+                )),
+                selectable_id,
+                None,
+            ));
+        }
+        if let Some(inline_el) =
+            crate::ui::openui::render_inline_blocks(root, scope, raw_text, width, finished_openui)
+        {
+            outer = outer.child(inline_el);
+        }
+    } else if !raw_text.trim().is_empty() {
+        outer = outer.child(crate::ui::annotations::selectable(
+            col().w_full().child(kit::markdown_block(
+                scope,
+                raw_text,
+                width,
+                streaming,
+                animate,
+            )),
+            selectable_id,
+            None,
+        ));
+    }
+    outer
+}
+
+/// Shared persistent, expandable lightweight stage milestone bar used by both
+/// Chat and Work timelines for `TimelineTextRole::Milestone` entries.
+pub(super) fn milestone_bar(root: &Root, key: String, raw_text: &str) -> El {
+    let t = tokens::tokens();
+    let trimmed = raw_text.trim();
+    let (status_tag, body_text) = if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        (&rest[..end], rest[end + 1..].trim())
+    } else {
+        ("progress", trimmed)
+    };
+    let (label, dot_color) = match status_tag {
+        "verified" => ("已核实", t.success),
+        "pivoted" => ("已转向", t.accent),
+        "blocked" => ("受阻", t.error),
+        "started" => ("开始", t.text_tertiary),
+        _ => ("进展", t.accent),
+    };
+    let expand_key = format!("ms:{key}");
+    let expanded = root.app.chat.expanded_tool_calls.contains(&expand_key);
+    let summary_preview = if let Some((head, _)) = body_text.split_once(" (evidence:") {
+        head.trim()
+    } else {
+        body_text
+    };
+    let needs_toggle = body_text.len() > 96
+        || body_text.contains("(evidence:")
+        || body_text.contains("[blocker_source=");
+    let header_text = if expanded || !needs_toggle {
+        summary_preview.to_owned()
+    } else {
+        let cut = summary_preview.floor_char_boundary(summary_preview.len().min(96));
+        format!("{}…", &summary_preview[..cut])
+    };
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(tokens::S2)
+        .px(tokens::S2)
+        .py(5.0)
+        .radius(tokens::RADIUS_SM)
+        .fill(t.sidebar_bg)
+        .border(1.0, t.separator)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+        .child(text(label).font(tokens::caption()).color(dot_color))
+        .child(
+            text(&header_text)
+                .font(tokens::caption())
+                .color(t.text_secondary)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere(),
+        );
+    if needs_toggle {
+        header = header.child(crate::ui::icons::icon(
+            if expanded {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            },
+            13.0,
+            t.text_tertiary,
+        ));
+    }
+    let mut wrap = col().key(key).w_full().min_w(0.0).gap(4.0);
+    if needs_toggle {
+        let toggle_key = expand_key.clone();
+        wrap = wrap.child(header.on_press(move |r: &mut Root| {
+            if !r.app.chat.expanded_tool_calls.remove(&toggle_key) {
+                r.app.chat.expanded_tool_calls.insert(toggle_key.clone());
+            }
+        }));
+        if expanded {
+            wrap = wrap.child(motion::accordion_body(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(tokens::S3)
+                    .py(tokens::S1)
+                    .child(
+                        text(body_text)
+                            .font(tokens::caption())
+                            .color(t.text_secondary)
+                            .selectable(true)
+                            .w_full()
+                            .wrap_anywhere(),
+                    ),
+            ));
+        }
+    } else {
+        wrap = wrap.child(header);
+    }
+    wrap
+}
+
+fn push_dedup_note<'a>(notes: &mut Vec<&'a str>, candidate: &'a str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || notes.iter().any(|existing| existing.trim() == trimmed) {
+        return;
+    }
+    notes.push(trimmed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_episode<'a>(
+    root: &Root,
+    scope: &str,
+    turn_id: Option<&str>,
+    episode_idx: &mut usize,
+    ep_calls: &mut Vec<tools::Receipt<'a>>,
+    ep_notes: &mut Vec<&'a str>,
+    active: bool,
+    width: f32,
+    selectable_id: &str,
+    out: &mut Vec<El>,
+) {
+    if !ep_calls.is_empty() {
+        let calls = std::mem::take(ep_calls);
+        let notes = std::mem::take(ep_notes);
+        let idx = *episode_idx;
+        *episode_idx += 1;
+        out.push(tools::episode(root, turn_id, idx, calls, notes));
+    } else if !ep_notes.is_empty() {
+        let notes = std::mem::take(ep_notes);
+        if active {
+            let latest = notes.last().copied().unwrap_or("");
+            out.push(tools::live_status_capsule(
+                format!("{scope}/status-capsule-{}", *episode_idx),
+                latest,
+            ));
+        } else {
+            for (i, note) in notes.into_iter().enumerate() {
+                out.push(render_assistant_text_block(
+                    root,
+                    &format!("{scope}/note-body-{}-{i}", *episode_idx),
+                    selectable_id.to_owned(),
+                    note,
+                    width,
+                    false,
+                    false,
+                    true,
+                    true,
+                ));
+            }
+        }
+    }
+}
+
+fn render_live_segments(
+    root: &Root,
+    scope: &str,
+    turn_id: Option<&str>,
+    full_message: &str,
+    tool_calls: &[ToolCallView],
+    segments: &[LiveSegment],
+    width: f32,
+    active: bool,
+    animate_last: bool,
+) -> Option<El> {
+    if segments.is_empty() {
+        return None;
+    }
+    let last_tools_idx = segments
+        .iter()
+        .rposition(|s| matches!(s, LiveSegment::Tools { start, end } if *start < *end));
+    let mut out: Vec<El> = Vec::new();
+    let mut ep_calls: Vec<tools::Receipt<'_>> = Vec::new();
+    let mut ep_notes: Vec<&str> = Vec::new();
+    let mut episode_idx = 0usize;
+    let selectable_id = format!("turn:{scope}");
+    for (idx, seg) in segments.iter().enumerate() {
+        match *seg {
+            LiveSegment::Text {
+                start,
+                end,
+                finalized,
+                role,
+            } => {
+                let Some(slice) = full_message.get(start..end) else {
+                    return None;
+                };
+                if slice.trim().is_empty() {
+                    continue;
+                }
+                if role == openo1_protocol::TimelineTextRole::Milestone {
+                    flush_episode(
+                        root,
+                        scope,
+                        turn_id,
+                        &mut episode_idx,
+                        &mut ep_calls,
+                        &mut ep_notes,
+                        active,
+                        width,
+                        &selectable_id,
+                        &mut out,
+                    );
+                    out.push(milestone_bar(
+                        root,
+                        format!("{scope}/ms-{idx}"),
+                        slice,
+                    ));
+                    continue;
+                }
+                let is_tail = active && !finalized && idx + 1 == segments.len();
+                let has_openui = crate::ui::openui::text_has_openui(slice);
+                let before_tools = last_tools_idx.is_some_and(|ti| idx < ti);
+                let is_note = role == openo1_protocol::TimelineTextRole::Note
+                    || (!is_tail
+                        && !has_openui
+                        && openo1_protocol::is_interim_note_text(slice)
+                        && (before_tools || active));
+                if is_note {
+                    push_dedup_note(&mut ep_notes, slice);
+                    continue;
+                }
+                flush_episode(
+                    root,
+                    scope,
+                    turn_id,
+                    &mut episode_idx,
+                    &mut ep_calls,
+                    &mut ep_notes,
+                    active,
+                    width,
+                    &selectable_id,
+                    &mut out,
+                );
+                let animate = is_tail && animate_last && !has_openui;
+                out.push(render_assistant_text_block(
+                    root,
+                    &format!("{scope}/seg-{idx}"),
+                    selectable_id.clone(),
+                    slice,
+                    width,
+                    is_tail,
+                    animate,
+                    !is_tail,
+                    true,
+                ));
+            }
+            LiveSegment::Tools { start, end } => {
+                let Some(slice) = tool_calls.get(start..end) else {
+                    return None;
+                };
+                let calls = tools::Calls::Stream(slice, active);
+                for i in 0..calls.len() {
+                    ep_calls.push(calls.at(i));
+                }
+            }
+        }
+    }
+    flush_episode(
+        root,
+        scope,
+        turn_id,
+        &mut episode_idx,
+        &mut ep_calls,
+        &mut ep_notes,
+        active,
+        width,
+        &selectable_id,
+        &mut out,
+    );
+    if out.is_empty() {
+        return None;
+    }
+    let mut wrap = col().w_full().gap(6.0);
+    for child in out {
+        wrap = wrap.child(child);
+    }
+    Some(wrap)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_node(
     root: &Root,
     node: &ChatNode,
@@ -95,6 +523,7 @@ fn build_node(
     menu_open: bool,
     editing: bool,
     disclosure: Option<Disclosure<'_>>,
+    thinking_ms: Option<u64>,
     siblings: Option<&crate::app::branches::SiblingBranches<'_>>,
 ) -> El {
     let scope = node.id.as_str();
@@ -121,7 +550,19 @@ fn build_node(
     // Match the live order so a final snapshot never shifts prose above its
     // tool receipts or disclosure.
     if let Some(disclosure) = disclosure {
-        body = body.child(thinking(scope, disclosure, false));
+        let label = thinking_ms.map_or(ThinkingLabel::Default, ThinkingLabel::Done);
+        body = body.child(thinking(scope, disclosure, label, false));
+    } else if let Some(ms) = thinking_ms {
+        let prefix = if !node.tool_calls.is_empty() {
+            "用时"
+        } else {
+            "已思考"
+        };
+        body = body.child(elapsed_caption(
+            format!("{scope}/thinking-elapsed"),
+            prefix,
+            ms,
+        ));
     }
 
     if let Some(imported) = node.metadata.get("imported_reasoning")
@@ -130,18 +571,154 @@ fn build_node(
         body = body.child(archive);
     }
 
-    if !node.tool_calls.is_empty() {
-        let turn = node.metadata.get("turn_id").and_then(Value::as_str).unwrap_or(scope);
-        body = body.child(tools::group(root, Some(turn), tools::Calls::Saved(&node.tool_calls)));
-    }
-
     if let Some(layout) = inline_files::layout(root, node) {
         body = body.child(inline_attachments(scope, layout, width * 0.7).self_end());
     }
-    if editing {
-        body = body.child(editor(root, scope, node));
-    } else if !inline_files::body(root, node).trim().is_empty() || !node.attachments.is_empty() {
-        body = body.child(content(root, scope, node, width));
+
+    let timeline = if !editing && node.role == ChatRole::Assistant && !node.tool_calls.is_empty() {
+        parse_node_timeline(node)
+    } else {
+        None
+    };
+
+    if let Some(segments) = timeline {
+        let last_tools_idx = segments
+            .iter()
+            .rposition(|s| matches!(s, NodeSegment::Tools { start, end } if *start < *end));
+        let turn = node.metadata.get("turn_id").and_then(Value::as_str).unwrap_or(scope);
+        let mut rendered_openui: Vec<String> = Vec::new();
+        let mut out: Vec<El> = Vec::new();
+        let mut ep_calls: Vec<tools::Receipt<'_>> = Vec::new();
+        let mut ep_notes: Vec<&str> = Vec::new();
+        let mut episode_idx = 0usize;
+        let selectable_id = node.id.clone();
+        for (idx, seg) in segments.into_iter().enumerate() {
+            match seg {
+                NodeSegment::Text { start, end, role } => {
+                    let slice = &node.content_text[start..end];
+                    if slice.trim().is_empty() {
+                        continue;
+                    }
+                    match role {
+                        openo1_protocol::TimelineTextRole::Milestone => {
+                            flush_episode(
+                                root,
+                                scope,
+                                Some(turn),
+                                &mut episode_idx,
+                                &mut ep_calls,
+                                &mut ep_notes,
+                                false,
+                                width,
+                                &selectable_id,
+                                &mut out,
+                            );
+                            out.push(milestone_bar(
+                                root,
+                                format!("{scope}/ms-{idx}"),
+                                slice,
+                            ));
+                            continue;
+                        }
+                        openo1_protocol::TimelineTextRole::Note => {
+                            push_dedup_note(&mut ep_notes, slice);
+                            continue;
+                        }
+                        openo1_protocol::TimelineTextRole::Body => {
+                            let _ = last_tools_idx;
+                        }
+                    }
+                    flush_episode(
+                        root,
+                        scope,
+                        Some(turn),
+                        &mut episode_idx,
+                        &mut ep_calls,
+                        &mut ep_notes,
+                        false,
+                        width,
+                        &selectable_id,
+                        &mut out,
+                    );
+                    out.push(render_assistant_text_block(
+                        root,
+                        &format!("{scope}/seg-{idx}"),
+                        selectable_id.clone(),
+                        slice,
+                        width,
+                        false,
+                        false,
+                        true,
+                        true,
+                    ));
+                }
+                NodeSegment::Tools { start, end } => {
+                    let calls = tools::Calls::Saved(&node.tool_calls[start..end]);
+                    for i in 0..calls.len() {
+                        ep_calls.push(calls.at(i));
+                    }
+                }
+                NodeSegment::OpenUi { index } => {
+                    flush_episode(
+                        root,
+                        scope,
+                        Some(turn),
+                        &mut episode_idx,
+                        &mut ep_calls,
+                        &mut ep_notes,
+                        false,
+                        width,
+                        &selectable_id,
+                        &mut out,
+                    );
+                    let doc_id = if index == 0 {
+                        format!("ouid_{}", node.id)
+                    } else {
+                        format!("ouid_{}_{index}", node.id)
+                    };
+                    if let Some(doc_el) =
+                        crate::ui::openui::render_single_node_doc(root, &doc_id, width)
+                    {
+                        rendered_openui.push(doc_id);
+                        out.push(doc_el);
+                    }
+                }
+            }
+        }
+        flush_episode(
+            root,
+            scope,
+            Some(turn),
+            &mut episode_idx,
+            &mut ep_calls,
+            &mut ep_notes,
+            false,
+            width,
+            &selectable_id,
+            &mut out,
+        );
+        for child in out {
+            body = body.child(child);
+        }
+        if !node.attachments.is_empty() {
+            body = body.child(attachments(root, scope, &node.attachments, width));
+        }
+        if let Some(docs_el) =
+            crate::ui::openui::render_node_docs_excluding(root, &node.id, &rendered_openui, width)
+        {
+            body = body.child(docs_el);
+        }
+    } else {
+        if !node.tool_calls.is_empty() {
+            let turn = node.metadata.get("turn_id").and_then(Value::as_str).unwrap_or(scope);
+            body = body.child(tools::group(root, Some(turn), tools::Calls::Saved(&node.tool_calls)));
+        }
+
+        if editing {
+            body = body.child(editor(root, scope, node));
+        } else if !inline_files::body(root, node).trim().is_empty() || !node.attachments.is_empty() {
+            body = body.child(content(root, scope, node, width));
+        }
     }
 
     if !node.annotations.is_empty() {
@@ -193,21 +770,50 @@ fn content(root: &Root, scope: &str, node: &ChatNode, width: f32) -> El {
             group
         }
         _ => {
-            let mut group = crate::ui::annotations::selectable(
-                col().w_full().gap(tokens::S2), node.id.clone(), None);
-            if !node.content_text.trim().is_empty() {
-                group = group.child(kit::markdown_block(
+            let mut outer = col().w_full().gap(tokens::S2);
+            let may_have_markers =
+                node.content_text.contains("```") || node.content_text.contains("]]>openui:");
+            let (prose_owned, has_inline_fence) = if may_have_markers {
+                let split = openo1_openui::extract_readable_text(&node.content_text);
+                let has_blocks = !split.blocks.is_empty();
+                (Some(split.prose), has_blocks)
+            } else {
+                (None, false)
+            };
+            let prose = prose_owned.as_deref().unwrap_or(node.content_text.as_str());
+            if !prose.trim().is_empty() || !node.attachments.is_empty() {
+                let mut group = crate::ui::annotations::selectable(
+                    col().w_full().gap(tokens::S2), node.id.clone(), None);
+                if !prose.trim().is_empty() {
+                    group = group.child(kit::markdown_block(
+                        scope,
+                        prose,
+                        width,
+                        false,
+                        false,
+                    ));
+                }
+                if !node.attachments.is_empty() {
+                    group = group.child(attachments(root, scope, &node.attachments, width));
+                }
+                outer = outer.child(group);
+            }
+            // Interactive OpenUI segments render OUTSIDE `annotations::selectable(...)`
+            // so Slider drags / TextInput selections never pop the annotation toolbar.
+            if let Some(docs_el) = crate::ui::openui::render_node_docs(root, &node.id, width) {
+                outer = outer.child(docs_el);
+            } else if has_inline_fence
+                && let Some(inline_el) = crate::ui::openui::render_inline_blocks(
+                    root,
                     scope,
                     &node.content_text,
                     width,
-                    false,
-                    false,
-                ));
+                    true,
+                )
+            {
+                outer = outer.child(inline_el);
             }
-            if !node.attachments.is_empty() {
-                group = group.child(attachments(root, scope, &node.attachments, width));
-            }
-            group
+            outer
         }
     }
 }
@@ -291,7 +897,28 @@ fn attachments(root: &Root, scope: &str, items: &[ContentItem], limit: f32) -> E
                     .radius(tokens::RADIUS_SM)
                     .fill(t.sidebar_bg);
                 if let Some(image) = root.ui.previews.get(artifact_id) {
-                    tile = tile.pixels_fit(image.pixels(), SurfaceFit::Fit);
+                    let open_id = artifact_id.clone();
+                    let open_mime = mime_type.clone();
+                    let open_name = image_tab_name(artifact_id, mime_type);
+                    tile = tile
+                        .role("button")
+                        .label("打开图片附件")
+                        .help("在右侧工作区打开图片")
+                        .focusable(true)
+                        .press(t.press_overlay)
+                        .press_scale(motion::PRESS_SCALE)
+                        .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                        .on_press(move |root: &mut Root| {
+                            crate::ui::editor::open_artifact(
+                                root,
+                                crate::ui::editor::ArtifactOpenRequest {
+                                    artifact_id: open_id.clone(),
+                                    name: open_name.clone(),
+                                    mime_type: open_mime.clone(),
+                                    byte_len: 0,
+                                },
+                            );
+                        });
                 } else {
                     let label = if root.ui.preview_failures.contains_key(artifact_id) {
                         "预览失败，点击重试"
@@ -320,6 +947,26 @@ fn attachments(root: &Root, scope: &str, items: &[ContentItem], limit: f32) -> E
                                     },
                                 );
                             });
+                    } else {
+                        let open_id = artifact_id.clone();
+                        let open_mime = mime_type.clone();
+                        let open_name = image_tab_name(artifact_id, mime_type);
+                        tile = tile
+                            .role("button")
+                            .label("打开图片附件")
+                            .focusable(true)
+                            .press(t.press_overlay)
+                            .on_press(move |root: &mut Root| {
+                                crate::ui::editor::open_artifact(
+                                    root,
+                                    crate::ui::editor::ArtifactOpenRequest {
+                                        artifact_id: open_id.clone(),
+                                        name: open_name.clone(),
+                                        mime_type: open_mime.clone(),
+                                        byte_len: 0,
+                                    },
+                                );
+                            });
                     }
                 }
                 wrap = wrap.child(tile);
@@ -331,17 +978,18 @@ fn attachments(root: &Root, scope: &str, items: &[ContentItem], limit: f32) -> E
                 byte_len,
             } => {
                 let display_name = name.as_deref().unwrap_or(artifact_id.as_str()).to_string();
-                let suggested = sanitize_save_name(&display_name);
+                let suggested = sanitize_save_name(&display_name, "attachment");
                 let id = artifact_id.clone();
+                let open_id = artifact_id.clone();
+                let open_name = display_name.clone();
+                let open_mime = mime_type.clone();
+                let open_bytes = byte_len.unwrap_or(0);
                 let size = byte_len
                     .map(|n| format!(" · {}", tokens::human_bytes(n)))
                     .unwrap_or_default();
                 wrap = wrap.child(
                     row()
                         .key(format!("{scope}/att-{position}-{artifact_id}"))
-                        .role("button")
-                        .label(format!("下载附件 {display_name}"))
-                        .focusable(true)
                         .h(38.0)
                         .max_w(limit)
                         .px(tokens::S3)
@@ -349,34 +997,65 @@ fn attachments(root: &Root, scope: &str, items: &[ContentItem], limit: f32) -> E
                         .items_center()
                         .radius(tokens::RADIUS_SM)
                         .fill(t.sidebar_bg)
-                        .press(t.press_overlay)
-                        .press_scale(motion::PRESS_SCALE)
                         .child(
-                            text(format!("{display_name} · {mime_type}{size}"))
-                                .font(tokens::caption())
-                                .color(t.text_secondary)
-                                .max_w((limit - 68.0).clamp(1.0, 300.0))
-                                .truncate_middle(),
-                        )
-                        .child(text("下载").font(tokens::caption()).color(t.accent_text))
-                        .on_press(move |_root: &mut Root, tx: &mut Tx| {
-                            let options = rune::FileDialogOptions {
-                                title: "保存附件".into(),
-                                file_name: Some(suggested.clone()),
-                                ..Default::default()
-                            };
-                            let art_id = id.clone();
-                            tx.save_file(options, move |root: &mut Root, result, _| {
-                                if let Ok(Some(dest)) = result {
-                                    adapter::download_artifact(root, art_id, dest);
-                                } else if let Err(err) = result {
-                                    root.app.toast(
-                                        crate::app::ToastKind::Warning,
-                                        format!("无法打开保存对话框：{err}"),
+                            row()
+                                .role("button")
+                                .label(format!("打开附件 {display_name}"))
+                                .help("在右侧工作区打开")
+                                .focusable(true)
+                                .h(30.0)
+                                .items_center()
+                                .radius(tokens::RADIUS_SM)
+                                .press(t.press_overlay)
+                                .press_scale(motion::PRESS_SCALE)
+                                .child(
+                                    text(format!("{display_name} · {mime_type}{size}"))
+                                        .font(tokens::caption())
+                                        .color(t.text_secondary)
+                                        .max_w((limit - 76.0).clamp(1.0, 300.0))
+                                        .truncate_middle(),
+                                )
+                                .on_press(move |root: &mut Root| {
+                                    crate::ui::editor::open_artifact(
+                                        root,
+                                        crate::ui::editor::ArtifactOpenRequest {
+                                            artifact_id: open_id.clone(),
+                                            name: open_name.clone(),
+                                            mime_type: open_mime.clone(),
+                                            byte_len: open_bytes,
+                                        },
                                     );
-                                }
-                            });
-                        }),
+                                }),
+                        )
+                        .child(
+                            el().role("button")
+                                .label(format!("下载附件 {display_name}"))
+                                .focusable(true)
+                                .h(26.0)
+                                .px(tokens::S1)
+                                .center()
+                                .radius(tokens::RADIUS_SM)
+                                .press(t.press_overlay)
+                                .child(text("下载").font(tokens::caption()).color(t.accent_text))
+                                .on_press(move |_root: &mut Root, tx: &mut Tx| {
+                                    let options = rune::FileDialogOptions {
+                                        title: "保存附件".into(),
+                                        file_name: Some(suggested.clone()),
+                                        ..Default::default()
+                                    };
+                                    let art_id = id.clone();
+                                    tx.save_file(options, move |root: &mut Root, result, _| {
+                                        if let Ok(Some(dest)) = result {
+                                            adapter::download_artifact(root, art_id, dest);
+                                        } else if let Err(err) = result {
+                                            root.app.toast(
+                                                crate::app::ToastKind::Warning,
+                                                format!("无法打开保存对话框：{err}"),
+                                            );
+                                        }
+                                    });
+                                }),
+                        ),
                 );
             }
             ContentItem::ExternalMediaPlaceholder {
@@ -878,19 +1557,48 @@ fn node_disclosure<'a>(root: &'a Root, node: &'a ChatNode) -> Option<Disclosure<
     if node.role != ChatRole::Assistant {
         return None;
     }
-    let turn = node.metadata.get("turn_id")?.as_str()?;
-    let value = root.app.chat.recent_reasoning.get(turn)?;
-    value.visible().then(|| Disclosure::from_turn(Some(turn), value))
+    if let Some(turn) = node.metadata.get("turn_id").and_then(Value::as_str)
+        && let Some(value) = root.app.chat.recent_reasoning.get(turn)
+        && value.visible()
+    {
+        return Some(Disclosure::from_turn(Some(turn), value));
+    }
+    let body = node.reasoning_text.as_deref().filter(|s| !s.trim().is_empty())?;
+    let key = node.id.as_str();
+    Some(Disclosure {
+        turn: None,
+        body,
+        chars: body.chars().count(),
+        warning: None,
+        expanded: root.ui.expanded_persisted_reasoning.contains(key),
+    })
 }
 
-fn thinking(scope: &str, disclosure: Disclosure<'_>, streaming: bool) -> El {
+fn thinking(
+    scope: &str,
+    disclosure: Disclosure<'_>,
+    label: ThinkingLabel,
+    streaming: bool,
+) -> El {
     let t = tokens::tokens();
     let Disclosure { turn, body, chars, warning, expanded } = disclosure;
     let id = turn.map(str::to_owned);
-    let mut head = tools::toggle("memory", "思考", expanded)
+    let node_key = scope.to_owned();
+    let title = match label {
+        ThinkingLabel::Default => "思考".to_owned(),
+        ThinkingLabel::Running(ms) => format!("思考中 {}", live_elapsed_label(ms)),
+        ThinkingLabel::Done(ms) => format!("已思考 {}", elapsed_label(ms)),
+    };
+    let mut head = tools::toggle("memory", &title, expanded)
         .key(format!("{scope}/think-head"))
         .label(format!("{} · {chars} 字", if expanded { "收起思考" } else { "展开思考" }))
-        .on_press(move |root: &mut Root| root.app.chat.toggle_reasoning(id.as_deref()));
+        .on_press(move |root: &mut Root| {
+            if let Some(ref tid) = id {
+                root.app.chat.toggle_reasoning(Some(tid));
+            } else if !root.ui.expanded_persisted_reasoning.remove(&node_key) {
+                root.ui.expanded_persisted_reasoning.insert(node_key.clone());
+            }
+        });
     if let Some(warning) = warning {
         head = head.child(text(warning).font(tokens::caption()).color(t.warn).truncate());
     }
@@ -978,44 +1686,6 @@ fn imported_reasoning_card(root: &Root, scope: &str, pointer: &Value) -> Option<
     Some(wrap)
 }
 
-/// The Agent terminal is a command log. Each receipt stays independently addressable there.
-pub(super) fn node_tool_calls(root: &Root, scope: &str, turn: &str, calls: &[Value]) -> El {
-    let mut wrap = col().key(format!("{scope}/tools")).w_full().gap(tokens::S1);
-    for (idx, call) in calls.iter().enumerate() {
-        let disclosure = call
-            .get("call_id")
-            .or_else(|| call.get("id"))
-            .and_then(Value::as_str)
-            .map(|id| format!("{turn}/{id}"))
-            .unwrap_or_else(|| format!("{scope}-tool-{idx}"));
-        let name = call
-            .get("tool_name")
-            .or_else(|| call.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("tool");
-        let args = call
-            .get("arguments_preview")
-            .or_else(|| call.get("arguments"))
-            .map(json_preview)
-            .unwrap_or_default();
-        let output = call
-            .get("output_preview")
-            .or_else(|| call.get("output"))
-            .map(json_preview);
-        let success = call.get("success").and_then(Value::as_bool);
-        let duration_ms = call.get("duration_ms").and_then(Value::as_u64);
-        wrap = wrap.child(chat_tool_card(root, &format!("{scope}/tool-{idx}"), disclosure, ToolPreview {
-            tool_name: name,
-            arguments_preview: &args,
-            output_preview: output.as_deref(),
-            success,
-            duration_ms,
-            active: false,
-        }));
-    }
-    wrap
-}
-
 fn json_preview(val: &Value) -> Cow<'_, str> {
     match val {
         Value::String(s) => Cow::Borrowed(s),
@@ -1030,22 +1700,6 @@ struct ToolPreview<'a> {
     success: Option<bool>,
     duration_ms: Option<u64>,
     active: bool,
-}
-
-fn chat_tool_card(
-    root: &Root,
-    key: &str,
-    id: String,
-    preview: ToolPreview<'_>,
-) -> El {
-    let generation = root.app.chat.generation;
-    let expanded = root.app.chat.expanded_tool_calls.contains(&id);
-    tool_call_card(key, preview, expanded, move |root| {
-        let chat = &mut root.app.chat;
-        if chat.generation == generation && !chat.expanded_tool_calls.remove(&id) {
-            chat.expanded_tool_calls.insert(id.clone());
-        }
-    })
 }
 
 pub(super) fn work_tool_card(selection: u64, receipt: &crate::app::work::WorkToolReceipt) -> El {
@@ -1166,53 +1820,89 @@ fn tool_call_card(
     card
 }
 
-pub(super) fn turn_receipts(root: &Root, mut body: El, turn: &str, calls: &[ToolCallView], active: bool) -> El {
-    for call in calls {
-        let key = format!("{turn}/{}", call.call_id);
-        body = body.child(chat_tool_card(root, &format!("turn/tool-{key}"), key, ToolPreview {
-            tool_name: &call.tool_name,
-            arguments_preview: &call.arguments_preview,
-            output_preview: call.output_preview.as_deref(),
-            success: call.success,
-            duration_ms: call.duration_ms,
-            active,
-        }));
-    }
-    body
-}
-
 /// The in-flight assistant turn.
 pub fn live_row(root: &Root, live: &LiveTurn, width: f32) -> El {
     let t = tokens::tokens();
     let mut body = col().w_full().pb(18.0).gap(6.0);
 
+    let thinking_label = if live.active {
+        live.started_at
+            .map(|t| ThinkingLabel::Running(u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)))
+            .unwrap_or(ThinkingLabel::Default)
+    } else {
+        live.elapsed_ms
+            .map_or(ThinkingLabel::Default, ThinkingLabel::Done)
+    };
     if live.reasoning.visible() {
         body = body.child(thinking(
             "live",
             Disclosure::from_turn(live.turn_id.as_deref(), &live.reasoning),
+            thinking_label,
             live.active,
+        ));
+    } else if let ThinkingLabel::Running(ms) = thinking_label {
+        body = body.child(
+            text(format!("思考中 {}", live_elapsed_label(ms)))
+                .key("live/thinking-elapsed".to_owned())
+                .font(tokens::tabular(tokens::caption()))
+                .color(t.text_tertiary),
+        );
+    } else if let ThinkingLabel::Done(ms) = thinking_label {
+        let prefix = if !live.tool_calls.is_empty() {
+            "用时"
+        } else {
+            "已思考"
+        };
+        body = body.child(elapsed_caption(
+            "live/thinking-elapsed".to_owned(),
+            prefix,
+            ms,
         ));
     }
 
-    if !live.tool_calls.is_empty() {
-        body = body.child(tools::group(
-            root,
-            live.turn_id.as_deref(),
-            tools::Calls::Stream(&live.tool_calls, live.active),
-        ));
-    }
+    let scope = live.turn_id.as_deref().unwrap_or("live");
+    let animate = root.ui.reading.animate_tail(root.app.chat.generation, live);
+    if let Some(interleaved) = render_live_segments(
+        root,
+        scope,
+        live.turn_id.as_deref(),
+        &live.message,
+        &live.tool_calls,
+        &live.segments,
+        width,
+        live.active,
+        animate,
+    ) {
+        body = body.child(interleaved);
+    } else {
+        if !live.tool_calls.is_empty() {
+            body = body.child(tools::group(
+                root,
+                live.turn_id.as_deref(),
+                tools::Calls::Stream(&live.tool_calls, live.active),
+            ));
+        }
 
-    if !live.message.trim().is_empty() {
-        let scope = live.turn_id.as_deref().unwrap_or("live");
-        let animate = root.ui.reading.animate_tail(root.app.chat.generation, live);
-        body = body.child(crate::ui::annotations::selectable(col().w_full().child(kit::markdown_block(
-            scope,
-            &live.message,
-            width,
-            live.active,
-            animate,
-        )), format!("turn:{scope}"), None));
-    } else if live.active && !live.tool_calls.iter().any(|call| call.success.is_none()) {
+        if !live.message.trim().is_empty() {
+            let has_openui = crate::ui::openui::text_has_openui(&live.message);
+            body = body.child(render_assistant_text_block(
+                root,
+                scope,
+                format!("turn:{scope}"),
+                &live.message,
+                width,
+                live.active,
+                animate && !has_openui,
+                !live.active,
+                true,
+            ));
+        }
+    }
+    if live.message.trim().is_empty()
+        && live.active
+        && !live.tool_calls.iter().any(|call| call.success.is_none())
+        && !(live.reasoning.visible() && matches!(thinking_label, ThinkingLabel::Running(_)))
+    {
         body = body.child(
             text(if !live.reasoning.visible() {
                 "正在生成…"
@@ -1234,24 +1924,43 @@ pub fn stopped_row(root: &Root, reply: &StoppedReply, width: f32) -> El {
         body = body.child(thinking(
             "stopped",
             Disclosure::from_turn(Some(&reply.turn_id), &reply.reasoning),
+            ThinkingLabel::Default,
             false,
         ));
     }
-    if !reply.tool_calls.is_empty() {
-        body = body.child(tools::group(
-            root,
-            Some(&reply.turn_id),
-            tools::Calls::Stream(&reply.tool_calls, false),
-        ));
-    }
-    if !reply.message.trim().is_empty() {
-        body = body.child(crate::ui::annotations::selectable(col().w_full().child(kit::markdown_block(
-            &reply.turn_id,
-            &reply.message,
-            width,
-            false,
-            false,
-        )), format!("turn:{}",reply.turn_id), None));
+    if let Some(interleaved) = render_live_segments(
+        root,
+        &reply.turn_id,
+        Some(&reply.turn_id),
+        &reply.message,
+        &reply.tool_calls,
+        &reply.segments,
+        width,
+        false,
+        false,
+    ) {
+        body = body.child(interleaved);
+    } else {
+        if !reply.tool_calls.is_empty() {
+            body = body.child(tools::group(
+                root,
+                Some(&reply.turn_id),
+                tools::Calls::Stream(&reply.tool_calls, false),
+            ));
+        }
+        if !reply.message.trim().is_empty() {
+            body = body.child(render_assistant_text_block(
+                root,
+                &reply.turn_id,
+                format!("turn:{}", reply.turn_id),
+                &reply.message,
+                width,
+                false,
+                false,
+                true,
+                true,
+            ));
+        }
     }
     let failed = matches!(
         reply.reason,
@@ -1274,8 +1983,51 @@ pub fn stopped_row(root: &Root, reply: &StoppedReply, width: f32) -> El {
     body.child(status)
 }
 
-fn sanitize_save_name(raw: &str) -> String {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+pub(in crate::ui) fn image_ext(mime_type: &str) -> &'static str {
+    match mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        _ => "png",
+    }
+}
+
+fn image_tab_name(artifact_id: &str, mime_type: &str) -> String {
+    let ext = image_ext(mime_type);
+    let short: String = artifact_id.chars().take(12).collect();
+    format!("image-{short}.{ext}")
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let bytes = stem.as_bytes();
+    match bytes.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("CON")
+                || stem.eq_ignore_ascii_case("PRN")
+                || stem.eq_ignore_ascii_case("AUX")
+                || stem.eq_ignore_ascii_case("NUL")
+        }
+        4 => {
+            (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+                && matches!(bytes[3], b'1'..=b'9')
+        }
+        _ => false,
+    }
+}
+
+pub(in crate::ui) fn sanitize_save_name(raw: &str, fallback: &str) -> String {
+    let base = raw
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.len() == 2 && base.as_bytes()[0].is_ascii_alphabetic() && base.as_bytes()[1] == b':' {
+        return fallback.into();
+    }
     let cleaned: String = base
         .chars()
         .map(|c| match c {
@@ -1284,9 +2036,11 @@ fn sanitize_save_name(raw: &str) -> String {
             other => other,
         })
         .collect();
-    let trimmed = cleaned.trim_matches(['.', ' ']);
-    if trimmed.is_empty() {
-        "attachment".into()
+    let trimmed = cleaned.trim_start_matches(' ').trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed.bytes().all(|b| b == b'.') {
+        fallback.into()
+    } else if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_owned()
     }

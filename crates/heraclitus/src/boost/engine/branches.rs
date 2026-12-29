@@ -641,9 +641,17 @@ impl<F: Fn(EventMsg)> merge::ExecutionRound<'_, F> {
             } else if !uses_pro_branches(self.state) {
                 return Ok(());
             }
+            let (wf_u, wf_c) = self.supervisor.take_workflow_usage();
+            *self.usage += wf_u;
+            *self.calls += wf_c;
+            if let Some(parent) = self.wf_parent_usage {
+                *parent
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = *self.usage;
+            }
             self.state.accumulated_usage = *self.usage;
             self.state.accumulated_tool_calls = *self.calls;
-            save_checkpoint(checkpoints, self.state);
+            save_orchestrated_checkpoint(checkpoints, self.state, self.injections);
             if queue.is_none() {
                 return Ok(());
             }

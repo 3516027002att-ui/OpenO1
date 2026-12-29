@@ -25,6 +25,19 @@ fn busy(root: &Root) -> bool {
         return false;
     }
     if root.app.nav.right_tab != RightTab::Editor {
+        if root.app.nav.right_tab == RightTab::Canvas {
+            let active_id = root.app.openui.active_canvas().map(|d| d.doc_id.as_str());
+            let editing_canvas = root.app.openui.annotation.is_some()
+                || !root.ui.openui.patch_in_flight.is_empty()
+                || active_id.is_some_and(|id| {
+                    root.ui.openui.docs.get(id).is_some_and(|doc| {
+                        doc.annotate_mode
+                            || doc.edit_draft.focused
+                            || doc.edit_draft.is_composing()
+                    })
+                });
+            return editing_canvas;
+        }
         return root.app.nav.right_tab == RightTab::Approvals;
     }
     matches!(ed.space, Space::Search | Space::Terminal)
@@ -63,6 +76,7 @@ pub(in crate::ui) fn pending(root: &Root) -> Option<El> {
         PanelContent::Text { .. } => ("file", "查看文本"),
         PanelContent::Html { .. } => ("browser", "查看网页"),
         PanelContent::File { .. } => ("file", "查看文件"),
+        PanelContent::OpenUi { .. } => ("canvas", "打开画布"),
     };
     let unavailable =
         matches!(item.content, PanelContent::File { .. }) && workspace(root).is_none();
@@ -131,6 +145,9 @@ fn present(root: &mut Root, key: u64, tx: &mut Tx) {
         PanelContent::Text { text } => document(root, &item.title, text, false, tx),
         PanelContent::Html { html } => document(root, &item.title, html, true, tx),
         PanelContent::File { path } => open(root, PathBuf::from(path), key, tx),
+        PanelContent::OpenUi { doc_id, .. } => {
+            crate::ui::openui::open_canvas(root, doc_id);
+        }
     }
 }
 

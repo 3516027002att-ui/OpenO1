@@ -74,6 +74,11 @@ fn pending(root: &Root) -> Option<&PendingQuote> {
         return None;
     }
     let valid = match &q.work {
+        None if q.node_id == "terminal:agent" => {
+            crate::ui::workdesk::work_conversation_visible(root)
+                && root.ui.workspace.meta_for == Some(root.app.works.selection_generation())
+                && q.generation == root.app.works.selection_generation()
+        }
         None if q.node_id.starts_with("terminal:") => {
             !root.app.prefs.right_collapsed
                 && root.app.nav.right_tab == crate::app::RightTab::Editor
@@ -87,9 +92,7 @@ fn pending(root: &Root) -> Option<&PendingQuote> {
         }
         Some(id) => {
             (crate::ui::workdesk::conversation::central_node(root, &q.node_id)
-                || (!root.app.prefs.right_collapsed
-                && root.app.nav.right_tab == crate::app::RightTab::Work
-                && root.ui.workspace.list_for != Some(q.generation)))
+                || crate::ui::workdesk::conversation::panel_node(root, &q.node_id))
                 && root.app.works.selected.as_ref() == Some(id)
                 && q.generation == root.app.works.selection_generation()
         }
@@ -216,14 +219,15 @@ pub(in crate::ui) fn toolbar(root: &Root, cx: &Cx<Root>) -> Option<El> {
     };
     let (rects, backward, viewport) = if let Some(q) = message {
         let parent = match (&q.work, q.node_id.as_str()) {
-            (_, "terminal:local") => "terminal-output".into(),
-            (_, "terminal:agent") => "terminal-agent-commands".into(),
-            (Some(_), id) if crate::ui::workdesk::conversation::central_node(root,id) =>
-                crate::ui::workdesk::conversation::SCROLL.into(),
-            (Some(w), _) => format!("work-detail-{w}"),
-            _ => "messages-scroll".into(),
+            (_, "terminal:local") => "terminal-output",
+            (_, "terminal:agent") => "terminal-agent-commands",
+            (Some(_), id) if crate::ui::workdesk::conversation::central_node(root, id) => {
+                crate::ui::workdesk::conversation::SCROLL
+            }
+            (Some(_), _) => crate::ui::workdesk::conversation::PANEL_SCROLL,
+            _ => "messages-scroll",
         };
-        (cx.selection_rects(), q.backward, cx.window_layout(&parent))
+        (cx.selection_rects(), q.backward, cx.window_layout(parent))
     } else if let Some(file) = source {
         (
             cx.field_selection_rects(&format!("editor-text-{}", file.id)),

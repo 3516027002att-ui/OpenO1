@@ -65,6 +65,10 @@ pub(crate) struct Live {
     pub reasoning: Reasoning,
     pub message: String,
     pub streaming: bool,
+    step_has_delta: bool,
+    /// `(sse_seq, reasoning_byte_len)` recorded at each committed `AgentReasoning`.
+    /// Lets the UI hide already-fetched `Kind::Reasoning` steps without duplication or flicker.
+    committed_steps: std::collections::VecDeque<(u64, usize)>,
     turn: Option<String>,
     gap: bool,
 }
@@ -88,24 +92,6 @@ impl Live {
         self.message = String::new();
         if !self.reasoning.visible() {
             *self = Self::default();
-        }
-    }
-
-    pub fn observe_parked(&mut self, scope: &EventScope, event: &EventMsg) {
-        if self.owner.as_ref() != Some(scope) {
-            return;
-        }
-        match event {
-            EventMsg::TurnStarted { .. } => *self = Self::default(),
-            EventMsg::AgentReasoningDelta { delta } if !delta.trim().is_empty() => {
-                // The off-screen text isn't collected. A missed prefix cannot
-                // be filled by a history request when the user returns.
-                self.reasoning.incomplete = true;
-                self.reasoning.end_step();
-            }
-            EventMsg::AgentMessage { .. } | EventMsg::ToolCallEnd { .. } => self.reasoning.end_step(),
-            EventMsg::TurnComplete { .. } | EventMsg::TurnAborted { .. } => self.streaming = false,
-            _ => {}
         }
     }
 
@@ -149,6 +135,21 @@ impl Live {
         }
     }
 
+    pub fn unpersisted_reasoning(&self, observed_signal: Option<u64>) -> &str {
+        let full = self.reasoning.text();
+        let Some(observed) = observed_signal else {
+            return full;
+        };
+        let committed_len = self
+            .committed_steps
+            .iter()
+            .rev()
+            .find(|(seq, _)| *seq <= observed)
+            .map_or(0, |(_, len)| *len);
+        let start = full.floor_char_boundary(committed_len.min(full.len()));
+        full[start..].trim_start()
+    }
+
     pub fn observe(&mut self, scope: &EventScope, seq: u64, event: &EventMsg) {
         use EventMsg::*;
         // Only committed events can invalidate the durable page. Never
@@ -156,6 +157,7 @@ impl Live {
         match event {
             AgentMessageDelta { .. } | AgentReasoningDelta { .. } => {}
             AgentMessage { .. }
+            | AgentReasoning { .. }
             | ToolCallEnd { .. }
             | WorkStateChanged { .. }
             | OrchestrationPhaseChanged { .. }
@@ -195,21 +197,46 @@ impl Live {
                 }
                 self.streaming = true;
                 if matches!(event, AgentReasoningDelta { .. }) {
+                    self.step_has_delta = true;
                     self.reasoning.append(delta);
                 } else {
                     self.message.push_str(delta);
                 }
             }
+            AgentReasoning { text } if !text.trim().is_empty() => {
+                if self.owner.as_ref() != Some(scope) || self.gap {
+                    *self = Self {
+                        owner: Some(scope.clone()),
+                        signal: seq,
+                        streaming: true,
+                        ..Default::default()
+                    };
+                }
+                if !std::mem::take(&mut self.step_has_delta) {
+                    self.reasoning.append(text);
+                }
+                self.reasoning.end_step();
+                if self.committed_steps.len() >= 128 {
+                    self.committed_steps.pop_front();
+                }
+                self.committed_steps
+                    .push_back((seq, self.reasoning.text().len()));
+            }
             AgentMessage { .. } if self.owner.as_ref() == Some(scope) => {
                 self.message.clear();
+                self.step_has_delta = false;
                 self.reasoning.end_step();
             }
-            ToolCallEnd { .. } if self.owner.as_ref() == Some(scope) => self.reasoning.end_step(),
+            ToolCallEnd { .. } if self.owner.as_ref() == Some(scope) => {
+                self.step_has_delta = false;
+                self.reasoning.end_step();
+            }
             TurnComplete { turn_id, .. } | TurnAborted { turn_id, .. }
                 if self.owner.as_ref() == Some(scope)
                     && self.turn.as_ref().is_none_or(|id| id == turn_id) =>
             {
                 self.streaming = false;
+                self.step_has_delta = false;
                 self.message.clear();
             }
             _ => {}

@@ -326,6 +326,7 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
             let Some(node) = visible(&root.app, &chat_id, &node_id) else { return; };
             if node.role != ChatRole::User || root.ui.editing_node.as_ref() != Some(&node_id)
                 || root.ui.edit_draft.is_composing() || root.ui.edit_draft.text != req.content
+                || crate::ui::slash::is_compact_command(&req.content)
                 || crate::ui::slash::Field::Chat.issue_for(root, &req.content).is_some()
                 || req.content.trim().is_empty() || idem.is_empty() { return; }
             let (parent, depth, branch) = (node.parent_id.clone(), node.depth, node.branch_id.clone());
@@ -361,6 +362,41 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                 let response = chat::undo_revert(c, &chat_id, &group_id)?;
                 validate_undo(response, &chat_id, &group_id, expected)
             }, move |root, result| finish_undo(&ticket, root, &requested, result))
+        }
+        C::CompactChat { chat_id, expected_branch_id } => {
+            if app.chat.chat_id.as_deref() != Some(chat_id.as_str()) || app.chat.compacting {
+                return;
+            }
+            if app.visible_live().is_some_and(|l| l.active) {
+                app.toast(ToastKind::Info, "回复结束后即可压缩上下文");
+                return;
+            }
+            if app.health.as_ref().is_none_or(|h| !h.chat_compact) {
+                app.toast(ToastKind::Warning, "请更新本机服务后再使用 /compact");
+                return;
+            }
+            let Some(ticket) = Ticket::start(app, &chat_id, ChatWrite::Tree) else { return; };
+            app.chat.compacting = true;
+            let requested_branch = expected_branch_id.clone();
+            super::spawn_job(root, client, move |c| {
+                let response = chat::compact(c, &chat_id, expected_branch_id)?;
+                if response.chat_id != chat_id {
+                    return Err(mismatch());
+                }
+                Ok(response)
+            }, move |root, result| {
+                ticket.finish(root, result, |root, res| {
+                    let is_same_branch = requested_branch.is_none()
+                        || root.app.chat.branch_id.as_deref() == Some(res.branch_id.as_str());
+                    if is_same_branch
+                        && crate::ui::slash::is_compact_only(&root.ui.composer.text)
+                        && !root.ui.composer.is_composing()
+                    {
+                        root.ui.composer = rune::TextEdit::new("");
+                        root.ui.slash = None;
+                    }
+                }, apply::compacted)
+            })
         }
         C::ActivateBranch { chat_id, branch_id } => {
             if branch_id.is_empty() || app.chat.branch_id.as_ref() == Some(&branch_id)

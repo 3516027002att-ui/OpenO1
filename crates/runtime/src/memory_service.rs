@@ -27,6 +27,34 @@ use crate::error::RuntimeError;
 use crate::error::RuntimeResult;
 use crate::event_bus::EventBus;
 
+/// Explicit attribution tag for Chat's live `save_explicit_memory` tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryAttribution {
+    UserStated,
+    UserConfirmedChoice,
+    ExplicitRemember,
+}
+
+impl MemoryAttribution {
+    pub const fn as_tag(self) -> &'static str {
+        match self {
+            Self::UserStated => "attribution:user_stated",
+            Self::UserConfirmedChoice => "attribution:user_confirmed_choice",
+            Self::ExplicitRemember => "attribution:explicit_remember",
+        }
+    }
+}
+
+/// Scope guard preventing one-off task remarks from polluting long-term L-A2 memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScope {
+    #[default]
+    LongTerm,
+    CurrentTask,
+}
+
 /// Input for Chat's live `save_explicit_memory` tool (`L-A2` Append-Only version chain).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveExplicitMemoryInput {
@@ -37,6 +65,12 @@ pub struct SaveExplicitMemoryInput {
     pub detail_text: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional attribution confirming the fact originated from the user rather than assistant inference.
+    #[serde(default)]
+    pub attribution: Option<MemoryAttribution>,
+    /// Optional scope guard; `CurrentTask` is refused from persisting into long-term L-A2.
+    #[serde(default)]
+    pub scope: Option<MemoryScope>,
     /// Optional existing memory ID or `[mem:a2_xxxx]` anchor handle to supersede.
     #[serde(default)]
     pub supersede_memory_id: Option<String>,
@@ -178,11 +212,23 @@ impl MemoryService {
         &self,
         input: SaveExplicitMemoryInput,
     ) -> RuntimeResult<SaveExplicitMemoryOutcome> {
+        if input.scope == Some(MemoryScope::CurrentTask) {
+            return Err(RuntimeError::InvalidArgument(
+                "current_task scope notes must not be saved into long-term L-A2 memory".to_string(),
+            ));
+        }
         let summary = input.summary_text.trim().to_string();
         if summary.is_empty() {
             return Err(RuntimeError::InvalidArgument(
                 "summary_text cannot be empty when saving explicit memory".to_string(),
             ));
+        }
+        let mut tags = input.tags;
+        if let Some(attr) = input.attribution {
+            let tag = attr.as_tag();
+            if !tags.iter().any(|t| t == tag) {
+                tags.push(tag.to_string());
+            }
         }
         let title = input.title.trim().to_string();
 
@@ -245,10 +291,10 @@ impl MemoryService {
                     } else {
                         Some(input.detail_text)
                     },
-                    tags: if input.tags.is_empty() {
+                    tags: if tags.is_empty() {
                         None
                     } else {
-                        Some(input.tags)
+                        Some(tags.clone())
                     },
                     user_locked: None,
                     source_chat_id: input.source_chat_id.clone().map(Some),
@@ -290,7 +336,7 @@ impl MemoryService {
                     title,
                     summary_text: summary,
                     detail_text: input.detail_text,
-                    tags: input.tags,
+                    tags,
                     user_locked: false,
                     source_chat_id: input.source_chat_id,
                     source_node_range: input.source_node_range,

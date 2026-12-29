@@ -56,19 +56,29 @@ pub(super) fn model_label(root: &Root) -> &str {
 
 pub(super) fn effort_label(root: &Root) -> &'static str {
     let app = &root.app;
-    let active = app.models.chat_choice().and_then(|choice| {
-        choice
-            .capabilities()
-            .normalize(app.composer.effort)
-            .or_else(|| choice.inherited(app.active_chat().and_then(|c| c.reasoning_effort)))
-    });
-    picker::effort_label(active)
+    let Some(choice) = app.models.chat_choice() else {
+        return "思考强度";
+    };
+    let raw = app.effective_chat_effort();
+    match choice.capabilities().normalize(raw) {
+        None if raw.is_some() => "默认(回退)",
+        None => "思考强度",
+        Some(crate::api::dto::ReasoningEffort::Off) => "关闭思考",
+        Some(value) => super::effort_name(value),
+    }
 }
 
 pub(super) fn trigger(root: &Root, menu: Menu, label: Option<&str>, max: f32) -> El {
     let open = root.ui.compose.menu == Some(menu);
     let help = match (menu, label) {
-        (Menu::Effort, _) => effort_label(root).to_owned(),
+        (Menu::Effort, _) => {
+            let current = effort_label(root);
+            if current == menu.title() {
+                current.to_owned()
+            } else {
+                format!("{} · {current}", menu.title())
+            }
+        }
         (_, Some(label)) if label != menu.title() => format!("{} · {label}", menu.title()),
         _ => menu.title().to_owned(),
     };
@@ -76,7 +86,7 @@ pub(super) fn trigger(root: &Root, menu: Menu, label: Option<&str>, max: f32) ->
         menu.key(),
         label,
         if menu == Menu::Add {
-            "paperclip"
+            "plus"
         } else {
             "sliders-horizontal"
         },
@@ -265,26 +275,63 @@ fn effort(root: &Root, mut list: El) -> El {
         return list.child(heading("此接口未开放强度设置。"));
     }
     let session = app.active_chat().and_then(|chat| chat.reasoning_effort);
-    let inherited = choice.inherited(session);
-    let current = caps.normalize(app.composer.effort);
-    let source = if session.is_some() && inherited.is_some() {
+    let model_key = app.chat_model_key();
+    let per_model_mem = model_key
+        .as_deref()
+        .and_then(|k| app.prefs.chat_reasoning_effort_by_model.get(k).copied());
+    let binding_default = choice.binding.and_then(|b| b.reasoning_effort);
+    let raw_effective = app.effective_chat_effort();
+    let current = caps.normalize(raw_effective);
+    let fell_back = raw_effective.is_some() && current.is_none();
+    let source = if fell_back {
+        if app.composer.effort.is_some() {
+            "当前输入不受支持"
+        } else if session.is_some() && caps.normalize(session).is_none() {
+            "会话设置不受支持"
+        } else if per_model_mem.is_some() || app.prefs.display.chat_reasoning_effort.is_some() {
+            "已记忆项不受支持"
+        } else {
+            "角色默认不受支持"
+        }
+    } else if app.composer.effort.is_some() {
+        "当前输入"
+    } else if session.is_some() && caps.normalize(session).is_some() {
         "沿用会话"
-    } else if inherited.is_some() {
+    } else if per_model_mem.is_some() && caps.normalize(per_model_mem).is_some() {
+        "已记忆（此模型）"
+    } else if app.prefs.display.chat_reasoning_effort.is_some()
+        && caps.normalize(app.prefs.display.chat_reasoning_effort).is_some()
+    {
+        "已记忆（默认）"
+    } else if binding_default.is_some() && caps.normalize(binding_default).is_some() {
         "沿用角色"
     } else {
         "模型默认"
     };
-    let default_label = inherited.map_or_else(
-        || source.to_owned(),
-        |v| format!("{source} · {}", super::effort_name(v)),
-    );
+    let default_label = if let Some(v) = current {
+        if session.is_some() && app.composer.effort.is_none() {
+            format!("清除记忆（此会话仍沿用 {}）", super::effort_name(v))
+        } else {
+            format!("模型默认（生效：{source} · {}）", super::effort_name(v))
+        }
+    } else if fell_back {
+        format!("模型默认（{source}，已回退）")
+    } else {
+        "模型默认".to_owned()
+    };
+    let reset_active = current.is_none();
     list = list.child(heading("思考强度")).child(entry(
         &default_label,
         0,
-        Some(current.is_none()),
+        Some(reset_active),
         move |r, _| {
             if r.app.composer.branch_from.is_none() {
                 r.app.composer.effort = None;
+                if !r.app.prefs.display_loading {
+                    r.app.remember_chat_effort(None);
+                    adapter::display::save(r);
+                    adapter::display::save_effort_memory(r);
+                }
             }
         },
     ));
@@ -299,6 +346,11 @@ fn effort(root: &Root, mut list: El) -> El {
                     && r.app.models.chat_effort(Some(value)) == Some(value)
                 {
                     r.app.composer.effort = Some(value);
+                    if !r.app.prefs.display_loading {
+                        r.app.remember_chat_effort(Some(value));
+                        adapter::display::save(r);
+                        adapter::display::save_effort_memory(r);
+                    }
                 }
             },
         ));

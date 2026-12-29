@@ -8,8 +8,8 @@ use crate::api::dto::{
     CreateMemory, CreateProject, CreateProjectMemory, DreamConfig, EditNodeRequest,
     MemoryLayer, MemoryStatus, PatchThinkingThreadRequest, PutModelBindingsRequest, RecallRequest,
     ResolveApprovalRequest, ResumeWorkRequest, RevertNodeRequest, RollbackWorkRequest,
-    StartWorkRequest, UpdateChat, UpdateMemoryPatch, UpdateProject, UpdateProjectMemory,
-    UpsertModelProvider, WorkInjection, WorkerControlAction,
+    StartWorkRequest, UpdateArtifactRequest, UpdateChat, UpdateMemoryPatch, UpdateProject,
+    UpdateProjectMemory, UpsertModelProvider, WorkInjection, WorkerControlAction,
 };
 
 #[derive(Debug, Clone)]
@@ -80,6 +80,10 @@ pub enum Command {
         chat_id: String,
         turn_id: String,
     },
+    CompactChat {
+        chat_id: String,
+        expected_branch_id: Option<String>,
+    },
     EditNode {
         chat_id: String,
         node_id: String,
@@ -112,6 +116,15 @@ pub enum Command {
     },
 
     // ---- artifacts -----------------------------------------------------------------
+    /// List artifacts saved to the library (cursor-paginated).
+    LoadLibrary {
+        reset: bool,
+    },
+    /// Rename or archive/restore a library artifact.
+    UpdateArtifact {
+        artifact_id: String,
+        req: UpdateArtifactRequest,
+    },
     /// Fetch an artifact's bytes so the UI can show an image preview.
     LoadArtifactImage {
         artifact_id: String,

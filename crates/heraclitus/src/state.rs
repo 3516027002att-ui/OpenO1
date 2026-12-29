@@ -433,6 +433,10 @@ pub struct SharedState {
     pub workflow_checkpoint: Option<Box<crate::workflow::WorkflowCheckpoint>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workflow_invocations: BTreeMap<String, crate::workflow::WorkflowInvocation>,
+    /// Persisted IDs of mid-run `work_injections` already applied to this orchestrated run,
+    /// deduplicated across crash-resume just like `StandardRunCheckpoint::consumed_injection_ids`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumed_injection_ids: Vec<String>,
 }
 
 impl SharedState {
@@ -501,6 +505,7 @@ impl SharedState {
             work_project_policy: None,
             workflow_checkpoint: None,
             workflow_invocations: BTreeMap::new(),
+            consumed_injection_ids: Vec::new(),
         }
     }
 

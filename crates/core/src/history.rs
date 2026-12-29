@@ -6,6 +6,7 @@ use openo1_protocol::ResponseItem;
 use openo1_protocol::Role;
 use openo1_protocol::ToolOutputPayload;
 use openo1_protocol::approx_token_count;
+use openo1_protocol::take_bytes_at_char_boundary;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -14,9 +15,309 @@ pub const DEFAULT_COMPACTION_HIGH_WATER_BPS: u16 = 8_000;
 /// Default compaction target after compacting (40% of `max_tokens` in basis points),
 /// preserving a wide append-only runway for Prefix Cache hits (PRD §4.2).
 pub const DEFAULT_COMPACTION_LOW_WATER_BPS: u16 = 4_000;
+/// Hard UTF-8 byte ceiling for deterministic `HandoffLedger` rendering inside `CompactionView`.
+pub const MAX_HANDOFF_LEDGER_BYTES: usize = 4_096;
 
 /// Conservative token estimate for an image artifact handle when estimating context budget.
 const ESTIMATED_IMAGE_ARTIFACT_TOKENS: usize = 768;
+
+/// Deterministic, zero-reasoning handoff ledger extracted in single-pass O(N) over a compacted
+/// history prefix. Safe to rebuild from checkpoints that intentionally strip `summary_item`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffLedger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_up_corrections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_milestones: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_receipt_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_plan_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_blockers: Vec<String>,
+}
+
+impl HandoffLedger {
+    /// Extracts a strictly bounded, reasoning-free handoff ledger in O(N) time over `prefix`.
+    pub fn from_prefix(prefix: &[ResponseItem]) -> Self {
+        let mut ledger = Self::default();
+        let mut pending_calls: HashMap<&str, (&str, &str)> = HashMap::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut seen_urls: HashSet<String> = HashSet::new();
+        let mut seen_receipts: HashSet<String> = HashSet::new();
+
+        for item in prefix {
+            match item {
+                // Never read private reasoning into summaries that cross model/checkpoint boundaries.
+                ResponseItem::Reasoning { .. } => {}
+                ResponseItem::Message {
+                    role: Role::User,
+                    content,
+                } => {
+                    let raw = first_message_snippet(content, 400);
+                    if raw.is_empty() || raw.starts_with("[Context Compaction Summary]") {
+                        continue;
+                    }
+                    if ledger.original_goal.is_none() {
+                        ledger.original_goal = Some(raw);
+                    } else {
+                        push_ring(&mut ledger.follow_up_corrections, raw, 4);
+                    }
+                }
+                ResponseItem::Message { .. } => {}
+                ResponseItem::FunctionCall {
+                    call_id,
+                    name,
+                    arguments,
+                } => {
+                    pending_calls.insert(call_id.as_str(), (name.as_str(), arguments.as_str()));
+                }
+                ResponseItem::CustomToolCall {
+                    call_id,
+                    name,
+                    input,
+                } => {
+                    pending_calls.insert(call_id.as_str(), (name.as_str(), input.as_str()));
+                }
+                ResponseItem::FunctionCallOutput { call_id, output }
+                | ResponseItem::CustomToolCallOutput { call_id, output } => {
+                    let ok = output.success.unwrap_or(false);
+                    if !ok {
+                        if let Some(tag_start) = output.content.find("[blocker_source=") {
+                            let line = take_bytes_at_char_boundary(
+                                output.content[tag_start..].lines().next().unwrap_or(""),
+                                180,
+                            );
+                            if !line.is_empty() {
+                                push_ring(&mut ledger.known_blockers, line.to_string(), 6);
+                            }
+                        }
+                        pending_calls.remove(call_id.as_str());
+                        continue;
+                    }
+
+                    if let Some(rcpt) = extract_receipt_id(&output.content) {
+                        push_unique_bounded(&mut ledger.verified_receipt_ids, &mut seen_receipts, rcpt, 16);
+                    } else {
+                        push_unique_bounded(
+                            &mut ledger.verified_receipt_ids,
+                            &mut seen_receipts,
+                            call_id.as_str(),
+                            16,
+                        );
+                    }
+
+                    let Some((tool_name, args)) = pending_calls.remove(call_id.as_str()) else {
+                        continue;
+                    };
+                    match tool_name {
+                        "apply_patch" => {
+                            extract_patch_paths(args, &mut ledger.changed_files, &mut seen_files);
+                        }
+                        "emit_milestone" => {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(args) {
+                                let status = val
+                                    .get("status")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("progress");
+                                let phase = val
+                                    .get("phase")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("");
+                                let summary = val
+                                    .get("summary")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("");
+                                if !phase.is_empty() || !summary.is_empty() {
+                                    let entry = take_bytes_at_char_boundary(
+                                        &format!("[{status}] {phase}: {summary}"),
+                                        200,
+                                    )
+                                    .to_string();
+                                    if status == "blocked" {
+                                        push_ring(&mut ledger.known_blockers, entry, 6);
+                                    } else {
+                                        push_ring(&mut ledger.completed_milestones, entry, 8);
+                                    }
+                                }
+                            }
+                        }
+                        "update_plan" => {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(args)
+                                && let Some(steps) = val.get("plan").and_then(serde_json::Value::as_array)
+                            {
+                                ledger.pending_plan_steps.clear();
+                                for s in steps.iter().take(12) {
+                                    let status = s
+                                        .get("status")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("");
+                                    if status != "completed"
+                                        && let Some(step) = s.get("step").and_then(serde_json::Value::as_str)
+                                    {
+                                        ledger.pending_plan_steps.push(
+                                            take_bytes_at_char_boundary(
+                                                &format!("[{status}] {step}"),
+                                                120,
+                                            )
+                                            .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        "web_fetch" | "web_search" => {
+                            extract_urls(args, &mut ledger.key_urls, &mut seen_urls, 12);
+                            extract_urls(&output.content, &mut ledger.key_urls, &mut seen_urls, 12);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ledger
+    }
+
+    pub fn render_bounded(&self, max_bytes: usize) -> String {
+        let mut out = String::with_capacity(max_bytes.min(1024));
+        if let Some(goal) = &self.original_goal {
+            let g = take_bytes_at_char_boundary(goal, 360);
+            let line = format!("\nGoal: {g}");
+            if line.len() <= max_bytes {
+                out.push_str(&line);
+            }
+        }
+        let mut push_section = |header: &str, lines: &[String]| {
+            if lines.is_empty() || out.len() >= max_bytes {
+                return;
+            }
+            let block_hdr = format!("\n{header}: ");
+            if out.len() + block_hdr.len() >= max_bytes {
+                return;
+            }
+            out.push_str(&block_hdr);
+            for (idx, line) in lines.iter().enumerate() {
+                let sep = if idx == 0 { "" } else { " | " };
+                if out.len() + sep.len() + line.len() > max_bytes {
+                    let room = max_bytes.saturating_sub(out.len() + sep.len() + 3);
+                    if room > 8 {
+                        out.push_str(sep);
+                        out.push_str(take_bytes_at_char_boundary(line, room));
+                        out.push_str("...");
+                    }
+                    break;
+                }
+                out.push_str(sep);
+                out.push_str(line);
+            }
+        };
+        push_section("Corrections", &self.follow_up_corrections);
+        push_section("Milestones", &self.completed_milestones);
+        push_section("PendingPlan", &self.pending_plan_steps);
+        push_section("Blockers", &self.known_blockers);
+        push_section("ChangedFiles", &self.changed_files);
+        push_section("Receipts", &self.verified_receipt_ids);
+        push_section("URLs", &self.key_urls);
+        out
+    }
+}
+
+fn first_message_snippet(content: &[ContentItem], max_bytes: usize) -> String {
+    let mut out = String::new();
+    for text in content.iter().filter_map(ContentItem::as_text) {
+        if out.len() >= max_bytes {
+            break;
+        }
+        if !out.is_empty() && !text.is_empty() {
+            out.push(' ');
+        }
+        let room = max_bytes.saturating_sub(out.len());
+        out.push_str(take_bytes_at_char_boundary(text.trim(), room));
+    }
+    out.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn push_ring(target: &mut Vec<String>, item: String, max_len: usize) {
+    if target.last().is_some_and(|prev| prev == &item) {
+        return;
+    }
+    if target.len() >= max_len {
+        target.remove(0);
+    }
+    target.push(item);
+}
+
+fn push_unique_bounded(
+    target: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    value: &str,
+    max_len: usize,
+) {
+    let v = value.trim();
+    if v.is_empty() || target.len() >= max_len || seen.contains(v) {
+        return;
+    }
+    let owned = take_bytes_at_char_boundary(v, 160).to_string();
+    seen.insert(owned.clone());
+    target.push(owned);
+}
+
+fn extract_receipt_id(content: &str) -> Option<&str> {
+    let marker = "[runtime_receipt_id: ";
+    let start = content.find(marker)? + marker.len();
+    let end = content[start..].find(']')?;
+    let id = content[start..start + end].trim();
+    (!id.is_empty()).then_some(id)
+}
+
+fn extract_patch_paths(raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let patch_text = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.get("patch").and_then(serde_json::Value::as_str).map(String::from));
+    let src = patch_text.as_deref().unwrap_or(raw);
+    for line in src.lines() {
+        let trimmed = line.trim();
+        let path = trimmed
+            .strip_prefix("*** Add File:")
+            .or_else(|| trimmed.strip_prefix("*** Update File:"))
+            .or_else(|| trimmed.strip_prefix("*** Delete File:"))
+            .or_else(|| trimmed.strip_prefix("*** Move to:"));
+        if let Some(p) = path {
+            push_unique_bounded(out, seen, p.trim(), 16);
+        }
+    }
+}
+
+fn extract_urls(raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>, max_len: usize) {
+    let mut cursor = 0usize;
+    while out.len() < max_len && cursor < raw.len() {
+        let tail = &raw[cursor..];
+        let next_http = tail.find("http://");
+        let next_https = tail.find("https://");
+        let rel = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let start = cursor + rel;
+        let rest = &raw[start..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+            .unwrap_or(rest.len());
+        let candidate = rest[..end].trim_end_matches(['.', ';']);
+        if candidate.len() > 10 && candidate.len() <= 160 {
+            push_unique_bounded(out, seen, candidate, max_len);
+        }
+        cursor = start + end.max(1);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionView {
@@ -33,27 +334,67 @@ impl CompactionView {
     }
 
     fn with_estimate(prefix: &[ResponseItem], tokens: usize) -> Self {
-        let summary_lines: Vec<String> = if prefix.len() <= 8 {
-            prefix.iter().filter_map(summarize_item_brief).collect()
-        } else {
-            let mut lines: Vec<_> = prefix
-                .iter()
-                .take(4)
-                .filter_map(summarize_item_brief)
-                .collect();
-            lines.push("...".to_string());
-            lines.extend(
-                prefix[prefix.len() - 4..]
-                    .iter()
-                    .filter_map(summarize_item_brief),
-            );
-            lines
-        };
+        Self::with_estimate_and_budget(prefix, tokens, MAX_HANDOFF_LEDGER_BYTES, true)
+    }
+
+    fn with_estimate_and_budget(
+        prefix: &[ResponseItem],
+        tokens: usize,
+        summary_byte_cap: usize,
+        include_highlights: bool,
+    ) -> Self {
         let split = prefix.len();
-        let summary = format!(
-            "[Context Compaction Summary]\n[Compacted {split} earlier history items (~{tokens} tokens, non-destructive view through index {split}). Highlights: {}]",
-            summary_lines.join(" | ")
+        let header = format!(
+            "[Context Compaction Summary]\n[Compacted {split} earlier history items (~{tokens} tokens, non-destructive view through index {split}).]"
         );
+        let ledger_budget = summary_byte_cap
+            .saturating_sub(header.len() + 16)
+            .min(MAX_HANDOFF_LEDGER_BYTES);
+        let ledger = HandoffLedger::from_prefix(prefix);
+        let ledger_text = if ledger_budget >= 32 {
+            ledger.render_bounded(ledger_budget)
+        } else {
+            String::new()
+        };
+        let used_with_ledger = header.len() + ledger_text.len();
+        let highlights_room = summary_byte_cap.saturating_sub(used_with_ledger + 16);
+        let summary_lines: Vec<String> = if include_highlights && (highlights_room >= 48 || summary_byte_cap == 0) {
+            if prefix.len() <= 8 {
+                prefix.iter().filter_map(summarize_item_brief).collect()
+            } else {
+                let mut lines: Vec<_> = prefix
+                    .iter()
+                    .take(4)
+                    .filter_map(summarize_item_brief)
+                    .collect();
+                lines.push("...".to_string());
+                lines.extend(
+                    prefix[prefix.len() - 4..]
+                        .iter()
+                        .filter_map(summarize_item_brief),
+                );
+                lines
+            }
+        } else {
+            Vec::new()
+        };
+        let mut summary = header;
+        if !ledger_text.is_empty() {
+            summary.push_str(&ledger_text);
+        }
+        if !summary_lines.is_empty() {
+            let joined = summary_lines.join(" | ");
+            let clipped = if summary_byte_cap == 0 {
+                joined.as_str()
+            } else {
+                take_bytes_at_char_boundary(&joined, highlights_room)
+            };
+            if !clipped.is_empty() {
+                summary.push_str("\n[Highlights: ");
+                summary.push_str(clipped);
+                summary.push(']');
+            }
+        }
         // The user role keeps Zone 0 + Zone 1 byte-identical for prefix caching.
         Self {
             compacted_through_idx: split,
@@ -345,11 +686,80 @@ impl ContextManager {
             .compaction
             .as_ref()
             .map_or(0, |v| v.compacted_token_estimate);
-        self.compaction = Some(CompactionView::with_estimate(
+        let remaining = active_tokens.saturating_sub(consumed);
+        let summary_token_budget = low_water.saturating_sub(remaining);
+        let summary_byte_cap = summary_token_budget
+            .saturating_mul(4)
+            .min(MAX_HANDOFF_LEDGER_BYTES + 1024);
+        self.compaction = Some(CompactionView::with_estimate_and_budget(
             &self.items[..start + split],
             archived.saturating_add(consumed),
+            summary_byte_cap,
+            summary_token_budget == 0 || summary_token_budget >= 256,
         ));
-        self.active_tokens = Some(active_tokens.saturating_sub(consumed));
+        self.active_tokens = Some(remaining);
+        true
+    }
+
+    /// Non-destructive manual compaction that ignores the automatic high-water
+    /// trigger and compacts earlier complete exchanges down to `target_tokens`
+    /// (bounded by keeping at least `keep_last_items` raw tail items).
+    /// Returns `true` when the compaction boundary advanced.
+    pub fn force_compact(&mut self, target_tokens: usize, keep_last_items: usize) -> bool {
+        let min_keep = keep_last_items.max(2);
+        let start = self
+            .compaction
+            .as_ref()
+            .map_or(0, |v| v.compacted_through_idx.min(self.items.len()));
+        let active = &self.items[start..];
+        if active.len() <= min_keep {
+            return false;
+        }
+        let active_tokens = *self
+            .active_tokens
+            .get_or_insert_with(|| Self::estimate_prompt_tokens(active));
+
+        const SUMMARY_OVERHEAD_ESTIMATE: usize = 128;
+        let suffix_budget = target_tokens.saturating_sub(SUMMARY_OVERHEAD_ESTIMATE);
+        let max_split = active.len() - min_keep;
+        let mut split = 0;
+        let mut consumed = 0usize;
+        for b in compute_safe_exchange_boundaries(active) {
+            if b > max_split {
+                break;
+            }
+            if b == 0 || start + b <= 1 {
+                continue;
+            }
+            consumed = consumed.saturating_add(Self::estimate_prompt_tokens(&active[split..b]));
+            split = b;
+            if target_tokens > 0 && active_tokens.saturating_sub(consumed) <= suffix_budget {
+                break;
+            }
+        }
+        if split == 0 {
+            return false;
+        }
+        let archived = self
+            .compaction
+            .as_ref()
+            .map_or(0, |v| v.compacted_token_estimate);
+        let remaining = active_tokens.saturating_sub(consumed);
+        let summary_token_budget = if target_tokens > 0 {
+            target_tokens.saturating_sub(remaining)
+        } else {
+            MAX_HANDOFF_LEDGER_BYTES / 4
+        };
+        let summary_byte_cap = summary_token_budget
+            .saturating_mul(4)
+            .min(MAX_HANDOFF_LEDGER_BYTES + 1024);
+        self.compaction = Some(CompactionView::with_estimate_and_budget(
+            &self.items[..start + split],
+            archived.saturating_add(consumed),
+            summary_byte_cap,
+            summary_token_budget == 0 || summary_token_budget >= 256,
+        ));
+        self.active_tokens = Some(remaining);
         true
     }
 }

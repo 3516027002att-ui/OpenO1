@@ -30,7 +30,7 @@ where
 pub use openo1_protocol::OrchestrationProfileKind;
 pub use openo1_protocol::ReasoningEffort;
 pub use openo1_protocol::WorkModelSelection;
-pub use openo1_protocol::{WorkHistoryEvent, WorkHistoryKind, WorkHistoryPage};
+pub use openo1_protocol::{WorkContextStats, WorkHistoryEvent, WorkHistoryKind, WorkHistoryPage};
 
 /// An omitted route delegates classification to the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,6 +329,14 @@ pub struct HealthResponse {
     pub chat_branch_notifications: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub temporary_chat_in_memory: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_compact: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_dynamic_workflow: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub artifact_library: bool,
+    #[serde(default)]
+    pub library_v2: bool,
     pub pid: u32,
     pub uptime_ms: u64,
     pub latest_event_seq: u64,
@@ -438,6 +446,7 @@ pub enum StoredProviderDialect {
     Brave,
     Exa,
     Searxng,
+    Keenable,
     CustomHttp,
 }
 
@@ -588,9 +597,335 @@ pub struct ArtifactMetadata {
     pub vision_caption: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perceptual_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_node_id: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_source: Option<String>,
     pub metadata: Value,
     pub created_at_ms: u64,
     pub last_accessed_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactCategory {
+    #[default]
+    All,
+    Document,
+    Image,
+}
+
+impl ArtifactCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Document => "document",
+            Self::Image => "image",
+        }
+    }
+}
+
+/// Response of `GET /v1/artifacts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactLibraryPage {
+    pub items: Vec<ArtifactMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_ts_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_id: Option<String>,
+}
+
+/// Request body for `PATCH /v1/artifacts/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateArtifactRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+}
+
+/// Option A storage policy (`smart` = <= 1 MiB managed_blob / > 1 MiB external_ref).
+pub const SMART_INLINE_THRESHOLD_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoragePolicy {
+    #[default]
+    Smart,
+    AlwaysManaged,
+    AlwaysExternal,
+}
+
+impl StoragePolicy {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Smart => "智能",
+            Self::AlwaysManaged => "始终托管副本",
+            Self::AlwaysExternal => "始终仅引用",
+        }
+    }
+
+    pub const fn choose_external(self, byte_len: u64, dirty_or_scratch: bool, temporary: bool) -> bool {
+        if dirty_or_scratch || temporary {
+            return false;
+        }
+        match self {
+            Self::Smart => byte_len > SMART_INLINE_THRESHOLD_BYTES,
+            Self::AlwaysManaged => false,
+            Self::AlwaysExternal => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryStorageMode {
+    #[default]
+    ManagedBlob,
+    ExternalRef,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalRefStatus {
+    #[default]
+    Ok,
+    Relocated,
+    Modified,
+    ModifiedByAgent,
+    Missing,
+    InRecycleBin,
+    OfflineVolume,
+    CloudPlaceholder,
+}
+
+impl ExternalRefStatus {
+    pub const fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::Ok => None,
+            Self::Relocated => Some("已迁移"),
+            Self::Modified => Some("已修改"),
+            Self::ModifiedByAgent => Some("Agent 已修改"),
+            Self::Missing => Some("文件缺失"),
+            Self::InRecycleBin => Some("在回收站"),
+            Self::OfflineVolume => Some("离线卷"),
+            Self::CloudPlaceholder => Some("云端占位符"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalFileRef {
+    pub id: String,
+    pub canonical_path: String,
+    pub display_name: String,
+    pub mime_type: String,
+    #[serde(default)]
+    pub volume_guid_path: Option<String>,
+    #[serde(default)]
+    pub file_id_128: Option<String>,
+    pub byte_len: u64,
+    #[serde(default)]
+    pub mtime_ns: Option<i64>,
+    #[serde(default)]
+    pub partial_hash: Option<String>,
+    #[serde(default)]
+    pub content_sha256: Option<String>,
+    pub status: ExternalRefStatus,
+    #[serde(default)]
+    pub last_verified_at_ms: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryEntry {
+    pub id: String,
+    pub storage_mode: LibraryStorageMode,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    #[serde(default)]
+    pub external_ref_id: Option<String>,
+    #[serde(default)]
+    pub fallback_artifact_id: Option<String>,
+    pub display_name: String,
+    pub mime_type: String,
+    pub byte_len: u64,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    #[serde(default)]
+    pub external_ref: Option<ExternalFileRef>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct LibraryEntryPage {
+    pub items: Vec<LibraryEntry>,
+    #[serde(default)]
+    pub next_before_ts_ms: Option<u64>,
+    #[serde(default)]
+    pub next_before_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateLibraryEntryRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RegisterExternalRefRequest {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_chat_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_work_id: Option<String>,
+    pub add_to_library: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegisterExternalRefResponse {
+    pub external_ref: ExternalFileRef,
+    #[serde(default)]
+    pub entry: Option<LibraryEntry>,
+    #[serde(default)]
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LibraryEntryResponse {
+    pub entry: LibraryEntry,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExternalRefLocateResponse {
+    pub external_ref: ExternalFileRef,
+    pub layer: u8,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExternalRefResponse {
+    pub external_ref: ExternalFileRef,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct LibraryStorageUsage {
+    pub managed_blob_count: u64,
+    pub managed_blob_bytes: u64,
+    pub library_entry_count: u64,
+    pub managed_entry_count: u64,
+    #[serde(default)]
+    pub managed_entry_bytes: u64,
+    pub external_ref_count: u64,
+    pub external_ref_bytes: u64,
+    pub pinned_fallback_count: u64,
+    pub pinned_fallback_bytes: u64,
+    #[serde(default)]
+    pub internal_blob_count: u64,
+    #[serde(default)]
+    pub internal_blob_bytes: u64,
+    pub unreferenced_blob_count: u64,
+    pub unreferenced_blob_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GcReport {
+    pub live_refs_reconciled: u64,
+    pub deleted_artifact_rows: u64,
+    pub deleted_blob_files: u64,
+    pub reclaimed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeleteLibraryEntryResponse {
+    pub deleted: bool,
+    pub gc: GcReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoragePolicyBody {
+    pub policy: StoragePolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposerDraft {
+    pub draft_key: String,
+    pub scope_kind: String,
+    #[serde(default)]
+    pub scope_id: String,
+    #[serde(default)]
+    pub content_text: String,
+    #[serde(default)]
+    pub attachments: serde_json::Value,
+    #[serde(default)]
+    pub annotations: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ComposerDraftsResponse {
+    #[serde(default)]
+    pub drafts: Vec<ComposerDraft>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatTurnStatus {
+    Pending,
+    Streaming,
+    Completed,
+    Interrupted,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChatTurnRecord {
+    pub turn_id: String,
+    pub chat_id: String,
+    pub branch_id: String,
+    pub user_node_id: String,
+    #[serde(default)]
+    pub assistant_node_id: Option<String>,
+    pub status: ChatTurnStatus,
+    #[serde(default)]
+    pub partial_text: String,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InterruptedTurnResponse {
+    #[serde(default)]
+    pub turn: Option<ChatTurnRecord>,
 }
 
 /// JSON base64 upload body for `POST /v1/artifacts` (`Content-Type: application/json`).
@@ -993,8 +1328,8 @@ pub struct ChatNode {
     pub role: ChatRole,
     pub content_text: String,
     pub preview_text: String,
-    /// Only synthetic debug scenes may provide this field. Ignore legacy wire data.
-    #[serde(skip)]
+    /// Public display reasoning persisted for non-temporary chats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_text: Option<String>,
     pub attachments: Vec<ContentItem>,
     pub annotations: Vec<InlineAnnotation>,
@@ -1056,6 +1391,36 @@ pub struct ChatBranchHead {
     pub updated_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatContextStats {
+    pub used_tokens: u64,
+    pub full_tokens: u64,
+    pub max_tokens: u64,
+    pub auto_compact_at_tokens: u64,
+    pub total_items: usize,
+    pub active_items: usize,
+    pub compacted_items: usize,
+    pub compacted_tokens: u64,
+    pub summary_tokens: u64,
+    pub percent: u8,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompactChatRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_branch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactChatResponse {
+    pub chat_id: String,
+    pub branch_id: String,
+    pub compacted: bool,
+    pub before: ChatContextStats,
+    pub after: ChatContextStats,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatTreeView {
     pub chat_id: String,
@@ -1065,6 +1430,10 @@ pub struct ChatTreeView {
     /// Older daemons and turns still publishing their start can omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streaming_turn_start_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_usage: Option<TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_stats: Option<ChatContextStats>,
     pub active_branch_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_leaf_node_id: Option<String>,
@@ -1924,12 +2293,50 @@ pub struct WorkDetailResponse {
     /// Only the daemon can identify verified workflows stored under the legacy tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub independent_workflow: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_stats: Option<WorkContextStats>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkInjectResponse {
     pub work_id: String,
     pub accepted: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkInjectionState {
+    #[default]
+    Queued,
+    InContext,
+    Delivered,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkInjectionRecord {
+    pub id: String,
+    pub work_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_worker_id: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub artifact_ids: Vec<String>,
+    #[serde(default)]
+    pub external_ref_ids: Vec<String>,
+    pub state: WorkInjectionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_seq: Option<u64>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkInjectionsResponse {
+    #[serde(default)]
+    pub injections: Vec<WorkInjectionRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2178,6 +2585,21 @@ pub enum EventMsg {
         title: String,
         content: openo1_protocol::PanelContent,
     },
+    OpenUiUpdated {
+        doc_id: String,
+        owner_kind: String,
+        #[serde(default)]
+        node_id: Option<String>,
+        title: String,
+        surface: String,
+        library_id: String,
+        revision: u64,
+    },
+    OpenUiStateChanged {
+        doc_id: String,
+        revision: u64,
+        state_json: String,
+    },
     SessionConfigured {
         session_id: String,
         model: String,
@@ -2189,11 +2611,16 @@ pub enum EventMsg {
     AgentReasoningDelta {
         delta: String,
     },
+    AgentReasoning {
+        text: String,
+    },
     AgentMessageDelta {
         delta: String,
     },
     AgentMessage {
         message: String,
+        #[serde(alias = "r", default, skip_serializing_if = "Option::is_none")]
+        role: Option<openo1_protocol::TimelineTextRole>,
     },
     ToolCallBegin {
         call_id: String,
@@ -2307,6 +2734,7 @@ pub enum EventMsg {
     },
     PlanUpdate(UpdatePlanArgs),
     TokenCount(TokenUsage),
+    WorkContextStats(WorkContextStats),
     Warning {
         message: String,
     },
@@ -2332,10 +2760,13 @@ impl EventMsg {
     pub fn type_tag(&self) -> &'static str {
         match self {
             Self::PanelRequested { .. } => "panel_requested",
+            Self::OpenUiUpdated { .. } => "open_ui_updated",
+            Self::OpenUiStateChanged { .. } => "open_ui_state_changed",
             Self::QuestionsChanged { .. } => "questions_changed",
             Self::SessionConfigured { .. } => "session_configured",
             Self::TurnStarted { .. } => "turn_started",
             Self::AgentReasoningDelta { .. } => "agent_reasoning_delta",
+            Self::AgentReasoning { .. } => "agent_reasoning",
             Self::AgentMessageDelta { .. } => "agent_message_delta",
             Self::AgentMessage { .. } => "agent_message",
             Self::ToolCallBegin { .. } => "tool_call_begin",
@@ -2357,6 +2788,7 @@ impl EventMsg {
             Self::VerificationRecorded { .. } => "verification_recorded",
             Self::PlanUpdate(_) => "plan_update",
             Self::TokenCount(_) => "token_count",
+            Self::WorkContextStats(_) => "work_context_stats",
             Self::Warning { .. } => "warning",
             Self::Error { .. } => "error",
             Self::TurnAborted { .. } => "turn_aborted",
@@ -2471,4 +2903,103 @@ pub struct ChatProjectMemory {
 #[derive(serde::Deserialize)]
 pub struct ChatProjectMemoriesResponse {
     pub memories: Vec<ChatProjectMemory>,
+}
+
+// ---------------------------------------------------------------------------
+// OpenUI Lang DTOs (`/v1/openui/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenUiDocument {
+    pub doc_id: String,
+    pub owner_kind: String,
+    #[serde(default)]
+    pub chat_id: Option<String>,
+    #[serde(default)]
+    pub branch_id: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub work_id: Option<String>,
+    pub title: String,
+    pub surface: String,
+    pub library_id: String,
+    pub library_version: String,
+    pub source_text: String,
+    pub state_json: String,
+    pub saved_queries_json: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub archived: bool,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenUiDocumentResponse {
+    pub document: OpenUiDocument,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenUiDocumentsResponse {
+    pub documents: Vec<OpenUiDocument>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenUiPatchStateRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    pub expected_revision: u64,
+    pub state_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpenUiPatchSourceRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    pub expected_revision: u64,
+    pub patch_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_slice_hash: Option<String>,
+    pub root_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OpenUiSubmitEventRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<serde_json::Value>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenUiSubmitEventResponse {
+    pub doc_id: String,
+    pub chat_id: String,
+    pub turn_id: String,
+    pub user_node_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenUiQueryRequest {
+    pub doc_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    pub tool_name: String,
+    pub args: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenUiQueryResponse {
+    #[allow(dead_code)]
+    pub doc_id: String,
+    #[allow(dead_code)]
+    pub tool_name: String,
+    pub data: serde_json::Value,
 }

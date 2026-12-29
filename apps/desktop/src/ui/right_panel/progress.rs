@@ -91,6 +91,16 @@ fn sampling_summary(sampling: SamplingSnapshot) -> String {
     }
 }
 
+/// Filter legacy Boost stop reasons duplicated into `gaps` (including records
+/// where `repair_reason` was clipped at 1200 B while `gap` was clipped at 800 B).
+pub(super) fn is_duplicate_stop_gap(repair_reason: Option<&str>, gap: &str) -> bool {
+    let Some(reason) = repair_reason else {
+        return false;
+    };
+    reason == gap
+        || (reason.len() > gap.len() && gap.len() >= 796 && reason.starts_with(gap))
+}
+
 fn boost_detail(root: &Root, work: &WorkRecord, boost: &Boost, check: Option<&Verification>) -> El {
     let selection = root.app.works.selection_generation();
     let open = root.ui.workspace.progress_for == Some(selection);
@@ -192,8 +202,13 @@ fn boost_detail(root: &Root, work: &WorkRecord, boost: &Boost, check: Option<&Ve
             pane = pane.child(detail("核验说明", &check.summary, open, &mut clipped));
         }
     }
-    if !boost.gaps.is_empty() {
-        let count = boost.gaps.len();
+    let gaps: Vec<&String> = boost
+        .gaps
+        .iter()
+        .filter(|gap| !is_duplicate_stop_gap(boost.repair_reason.as_deref(), gap))
+        .collect();
+    if !gaps.is_empty() {
+        let count = gaps.len();
         pane = pane.child(
             text(format!("待解决 · {count} 项"))
                 .font(tokens::tabular(tokens::caption()))
@@ -201,7 +216,7 @@ fn boost_detail(root: &Root, work: &WorkRecord, boost: &Boost, check: Option<&Ve
         );
         let visible = if open { count } else { count.min(2) };
         clipped |= visible < count;
-        for (i, gap) in boost.gaps.iter().take(visible).enumerate() {
+        for (i, gap) in gaps.iter().take(visible).enumerate() {
             pane = pane.child(detail(&format!("{}.", i + 1), gap, open, &mut clipped));
         }
     }
@@ -237,6 +252,7 @@ fn steering(work: &WorkRecord, s: Steering) -> Option<El> {
         .w_full()
         .gap(4.0)
         .role("status")
+        .child(widgets::divider())
         .child(text("补充指令").font(tokens::section()).color(t.text));
     let line = |count: u64, label: &str, color: Color| {
         text(format!("{count} 条{label}"))

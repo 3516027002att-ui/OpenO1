@@ -303,6 +303,7 @@ impl Client {
         let req = self
             .req("POST", path, query)
             .set("Content-Type", mime)
+            .set("X-Artifact-Encoding", "raw")
             .set("Content-Length", &len.to_string());
         finish_json(req.send(handle.take(len)))
     }
@@ -317,6 +318,7 @@ impl Client {
         let req = self
             .req("POST", path, query)
             .set("Content-Type", mime)
+            .set("X-Artifact-Encoding", "raw")
             .set("Content-Length", &bytes.len().to_string());
         finish_json(req.send_bytes(bytes))
     }

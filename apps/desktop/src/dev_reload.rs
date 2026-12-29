@@ -11,6 +11,8 @@ struct Layout {
     sidebar_collapsed: bool,
     right_collapsed: bool,
     right_tab: RightTab,
+    #[serde(default)]
+    panel_swapped: bool,
 }
 
 pub fn save(root: &Root) -> Vec<u8> {
@@ -19,6 +21,7 @@ pub fn save(root: &Root) -> Vec<u8> {
         sidebar_collapsed: root.app.prefs.sidebar_collapsed,
         right_collapsed: root.app.prefs.right_collapsed,
         right_tab: root.app.nav.right_tab,
+        panel_swapped: root.app.prefs.display.panel_swapped,
     })
     .unwrap_or_default()
 }
@@ -31,4 +34,5 @@ pub fn restore(root: &mut Root, bytes: Vec<u8>) {
     root.app.prefs.sidebar_collapsed = layout.sidebar_collapsed;
     root.app.prefs.right_collapsed = layout.right_collapsed;
     root.app.nav.right_tab = layout.right_tab;
+    root.app.prefs.display.panel_swapped = layout.panel_swapped;
 }

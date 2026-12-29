@@ -5,9 +5,10 @@
 //! must stay cheap and must not touch Rune.
 
 use crate::api::dto::{
-    ApprovalResolution, ApprovalsListResponse, ArtifactUploadResponse, CapabilitiesResponse,
+    ApprovalResolution, ApprovalsListResponse, ArtifactLibraryPage, ArtifactMetaResponse,
+    ArtifactUploadResponse, CapabilitiesResponse,
     ChatDeleteResponse, ChatNodeMutationResult, ChatNodeWindow, ChatOutlineResponse, ChatResponse,
-    ChatRevertResult, DesktopLeaseResponse, DreamCancelResponse,
+    ChatRevertResult, CompactChatResponse, DesktopLeaseResponse, DreamCancelResponse,
     DreamConfigEnvelope, DreamConfigResponse, DreamRunsResponse, DreamTriggerResponse,
     HealthResponse, MemoriesResponse, MemoryDeleteResponse, MemoryMeshResponse, MemoryResponse,
     ModelBindingDeleteResponse, ModelBindingsResponse, ModelProviderDeleteResponse,
@@ -422,6 +423,33 @@ pub fn tree(state: &mut AppState, res: Result<super::branches::IndexedTree, ApiE
     }
 }
 
+pub fn compacted(state: &mut AppState, res: Result<CompactChatResponse, ApiError>) -> UiHint {
+    state.chat.compacting = false;
+    match res {
+        Ok(outcome) => {
+            if state.chat.chat_id.as_deref() == Some(outcome.chat_id.as_str())
+                && state.chat.branch_id.as_deref() == Some(outcome.branch_id.as_str())
+            {
+                state.chat.context_stats = Some(outcome.after.clone());
+                if let Some(tree) = state.chat.tree.as_mut() {
+                    tree.context_stats = Some(outcome.after);
+                }
+            }
+            let kind = if outcome.compacted {
+                ToastKind::Success
+            } else {
+                ToastKind::Info
+            };
+            state.toast(kind, outcome.message);
+            UiHint::Instant
+        }
+        Err(e) => {
+            fail(state, "压缩上下文失败", &e);
+            UiHint::None
+        }
+    }
+}
+
 // ---- chat turn & tree mutations ----------------------------------------------------
 
 /// HTTP acceptance can follow SSE output or even a complete, persisted turn.
@@ -437,6 +465,7 @@ pub fn accepted_turn(state: &mut AppState, response: SendMessageResponse, turn_g
         chat.live = Some(LiveTurn {
             turn_id: Some(response.turn_id),
             active: true,
+            started_at: Some(std::time::Instant::now()),
             ..Default::default()
         });
     }
@@ -664,6 +693,17 @@ pub fn work_detail(state: &mut AppState, res: Result<WorkDetailResponse, ApiErro
             }
             // Global approvals are owned by the pending queue and its SSE
             // events. A slower detail snapshot cannot resurrect a decision.
+            if r.context_stats.is_some()
+                && (state.works.context_stats.is_none()
+                    || !matches!(
+                        r.work.status,
+                        crate::api::dto::WorkStatus::Queued
+                            | crate::api::dto::WorkStatus::Running
+                            | crate::api::dto::WorkStatus::WaitingApproval
+                    ))
+            {
+                state.works.context_stats = r.context_stats;
+            }
             state.works.apply_detail(r.work, r.independent_workflow == Some(true));
             UiHint::None
         }
@@ -1333,6 +1373,85 @@ pub fn dream_runs(state: &mut AppState, res: Result<DreamRunsResponse, ApiError>
         }
         Err(e) => {
             fail(state, "Dream 运行记录加载失败", &e);
+            UiHint::None
+        }
+    }
+}
+
+// ---- artifact library --------------------------------------------------------------
+
+pub fn library_loaded(
+    state: &mut AppState,
+    generation: u64,
+    reset: bool,
+    res: Result<ArtifactLibraryPage, ApiError>,
+) -> UiHint {
+    if state.library.generation != generation {
+        return UiHint::None;
+    }
+    state.library.loading = false;
+    state.library.loading_more = false;
+    match res {
+        Ok(page) => {
+            state.library.error = None;
+            if reset {
+                state.library.items = page.items;
+            } else {
+                for item in page.items {
+                    if !state
+                        .library
+                        .items
+                        .iter()
+                        .any(|existing| existing.artifact_id == item.artifact_id)
+                    {
+                        state.library.items.push(item);
+                    }
+                }
+            }
+            state.library.next_before_ts_ms = page.next_before_ts_ms;
+            state.library.next_before_id = page.next_before_id;
+            UiHint::Instant
+        }
+        Err(e) => {
+            state.library.error = Some(e.user_message());
+            UiHint::None
+        }
+    }
+}
+
+pub fn artifact_updated(
+    state: &mut AppState,
+    artifact_id: &str,
+    res: Result<ArtifactMetaResponse, ApiError>,
+) -> UiHint {
+    state.library.updating.remove(artifact_id);
+    match res {
+        Ok(resp) => {
+            let updated = resp.artifact;
+            let matches_archive_filter = if state.library.only_archived {
+                updated.archived
+            } else {
+                !updated.archived
+            };
+            if matches_archive_filter {
+                if let Some(slot) = state
+                    .library
+                    .items
+                    .iter_mut()
+                    .find(|item| item.artifact_id == updated.artifact_id)
+                {
+                    *slot = updated;
+                }
+            } else {
+                state
+                    .library
+                    .items
+                    .retain(|item| item.artifact_id != updated.artifact_id);
+            }
+            UiHint::Instant
+        }
+        Err(e) => {
+            fail(state, "更新资料库文件失败", &e);
             UiHint::None
         }
     }

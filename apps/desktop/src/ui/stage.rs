@@ -4,7 +4,7 @@ mod entrance;
 
 use rune::{El, TextStyle, col, el, row, text};
 use crate::app::{Command, Screen};
-use crate::ui::{Root, adapter, composer, compress, icons, memory_view, models_view,
+use crate::ui::{Root, adapter, composer, compress, icons, library_view, memory_view, models_view,
     motion, settings_view, shell, tokens, transcript, workdesk};
 
 pub fn view(root: &Root, width: f32, compact: bool, height: f32) -> El {
@@ -12,6 +12,7 @@ pub fn view(root: &Root, width: f32, compact: bool, height: f32) -> El {
     let body = match root.app.nav.screen {
         Screen::Chat => chat(root, width, height, compact),
         Screen::Work => workdesk::view(root, width, height),
+        Screen::Library => library_view::view(root),
         Screen::Memory => memory_view::view(root),
         Screen::Models => models_view::view(root),
         Screen::Settings => settings_view::view(root),
@@ -24,9 +25,6 @@ pub fn view(root: &Root, width: f32, compact: bool, height: f32) -> El {
     }
     if let Some(questions) = crate::ui::questions::view(root, width, height) {
         stage = stage.child(questions);
-    }
-    if let Some(popup) = workdesk::permissions::popup(root) {
-        stage = stage.child(popup);
     }
     stage
 }
@@ -78,6 +76,7 @@ pub(super) fn context(root: &Root) -> El {
             .or_else(|| Some("任务对话".into())),
         Screen::Work => root.app.nav.work_project().as_ref().and_then(|id|
             root.app.visible_projects().iter().find(|p| &p.id == id).map(|p| p.name.clone())) ,
+        Screen::Library => Some("资料库".into()),
         Screen::Memory => Some("记忆".into()),
         Screen::Models => Some("模型".into()),
         Screen::Settings => Some("设置".into()),

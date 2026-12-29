@@ -173,6 +173,17 @@ impl OrchestrationProfile {
                 default_worker_step_limit: 24,
                 stagnation_window: 2,
             },
+            OrchestrationProfileKind::Workflow => Self {
+                kind,
+                allow_fast_path_for_trivial: true,
+                branching_threshold_bps: 7500,
+                verifier_reserve_bps: 2000,
+                max_parallel_workers: crate::dynamic_workflow::default_max_concurrent_agents(),
+                max_reorg_rounds: 2,
+                max_route_forks: 1,
+                default_worker_step_limit: 24,
+                stagnation_window: 3,
+            },
             OrchestrationProfileKind::Pro => Self {
                 kind,
                 allow_fast_path_for_trivial: false,
@@ -287,9 +298,13 @@ pub enum WorkExecutionTier {
 /// Mid-run user injection (steering guidance + optional uploaded artifact IDs) served by `/v1/works/:id/inject`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkInjection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection_id: Option<String>,
     pub message: String,
     #[serde(default)]
     pub artifact_ids: Vec<String>,
+    #[serde(default)]
+    pub external_ref_ids: Vec<String>,
     #[serde(default)]
     pub target_worker_id: Option<String>,
 }

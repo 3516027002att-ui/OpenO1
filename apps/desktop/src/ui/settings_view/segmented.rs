@@ -1,7 +1,7 @@
 //! The thumb follows a drag directly. Only releasing or activating an option
 //! changes the preference. Each setting has a stable, independent thumb.
 
-use super::{Root, display, hint, motion, setting, tokens};
+use super::{Root, display, motion, setting, tokens};
 use crate::app::state::{SendKey, TokenDisplay};
 use rune::{El, Phase, el, row, text};
 
@@ -43,22 +43,16 @@ impl Preference {
 
     pub(super) fn view(self, root: &Root) -> El {
         let prefs = root.app.prefs.display;
-        let (name, label, description, options, right) = match self {
+        let (name, label, options, right) = match self {
             Self::Send => (
                 "send-key",
                 "发送键",
-                if prefs.send_key.enter_newline() {
-                    "Chat 和 Work 中按回车换行。"
-                } else {
-                    "Chat 和 Work 中按 Shift + 回车换行。"
-                },
                 [("send-enter", "回车"), ("send-ctrl-enter", "Ctrl + 回车")],
                 prefs.send_key == SendKey::CtrlEnter,
             ),
             Self::Tokens => (
                 "token-display",
                 "Token 统计",
-                "显示在输入框下方，缓存命中量单独列出。",
                 [("token-total", "总 Token"), ("token-output", "输出 Token")],
                 prefs.token_display == TokenDisplay::Output,
             ),
@@ -134,6 +128,6 @@ impl Preference {
                 .on_press(move |root: &mut Root| self.apply(root, index == 1));
             group = group.child(control);
         }
-        setting(label, Some(hint(description)), group)
+        setting(label, None, group)
     }
 }

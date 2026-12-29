@@ -10,13 +10,23 @@ pub(super) fn append_workspace_guidance(
     instructions: &mut String,
     tools: &ToolRegistry,
     independent_scratch: bool,
+    full_access_read: bool,
 ) {
     if independent_scratch {
-        instructions.push_str(
-            "\n\nThis Work uses its own scratch directory. No project folder is bound. \
-             Use the supplied context and attachments first. If project files are missing, \
-             request them or a Work project with the correct folder. Do not search the host for them.",
-        );
+        if full_access_read {
+            instructions.push_str(
+                "\n\nThis Work uses its own scratch directory as cwd because no project folder is bound, \
+                 but full file access is enabled. If the user provides a host path (for example an absolute path), \
+                 inspect it directly with the native workspace tools instead of asking the user to bind a project folder. \
+                 Do not modify files when the task asks for a read-only review.",
+            );
+        } else {
+            instructions.push_str(
+                "\n\nThis Work uses its own scratch directory. No project folder is bound, and the active \
+                 permission tier restricts file access to that workspace. Use the supplied context and attachments first. \
+                 If host project files are missing, let the user know they can change permissions in Settings or bind a Work project with the correct folder.",
+            );
+        }
     }
     let mut first = true;
     for (name, purpose) in [
@@ -91,12 +101,16 @@ impl PromptAssembler {
         fragments.push(PromptFragment {
             source: "core.runtime_discipline".to_string(),
             priority: 10,
-            content: "\
+            content: format!(
+                "\
 You are operating inside OpenO1's Heraclitus Agentic Reasoning Runtime.
 - The central runtime owns shared state, receipts, verification gates, and completion authority.
 - Never fabricate tool outputs or receipt IDs; cite ONLY `[runtime_receipt_id: rcpt_...]` values observed in tool responses.
-- You cannot self-approve final completion; submit structured outputs via your designated control tool."
-                .to_string(),
+- You cannot self-approve final completion; submit structured outputs via your designated control tool.
+
+{}",
+                openo1_protocol::SPECIALIST_DISCIPLINE_ADDENDUM
+            ),
         });
 
         fragments.push(PromptFragment {
@@ -225,7 +239,7 @@ mod tests {
     fn workspace_guidance_tracks_the_final_tool_set_and_scratch_origin() {
         let mut tools = ToolRegistryBuilder::new().register(ListDirHandler).build();
         let mut text = String::new();
-        append_workspace_guidance(&mut text, &tools, false);
+        append_workspace_guidance(&mut text, &tools, false, false);
         assert!(text.contains("list_dir"));
         for absent in ["grep_files", "read_file", "host commands", "scratch"] {
             assert!(!text.contains(absent));
@@ -233,12 +247,17 @@ mod tests {
         tools.unregister("list_dir");
         tools.register(std::sync::Arc::new(ExecCommandHandler));
         text.clear();
-        append_workspace_guidance(&mut text, &tools, true);
+        append_workspace_guidance(&mut text, &tools, true, false);
         assert!(text.contains("scratch directory"));
+        assert!(text.contains("Settings"));
         assert!(text.contains("host commands"));
         assert!(!text.contains("list_dir"));
         text.clear();
-        append_workspace_guidance(&mut text, &ToolRegistry::new(), false);
+        append_workspace_guidance(&mut text, &tools, true, true);
+        assert!(text.contains("full file access is enabled"));
+        assert!(!text.contains("restricts file access"));
+        text.clear();
+        append_workspace_guidance(&mut text, &ToolRegistry::new(), false, false);
         assert!(text.is_empty());
     }
 }

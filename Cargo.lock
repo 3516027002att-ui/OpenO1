@@ -1045,6 +1045,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "openo1-openui"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "openo1-protocol"
 version = "0.1.0"
 dependencies = [
@@ -1063,6 +1073,7 @@ dependencies = [
  "futures",
  "openo1-core",
  "openo1-heraclitus",
+ "openo1-openui",
  "openo1-protocol",
  "openo1-storage",
  "openo1-tools",
@@ -1085,6 +1096,7 @@ dependencies = [
 name = "openo1-storage"
 version = "0.1.0"
 dependencies = [
+ "openo1-openui",
  "openo1-protocol",
  "pretty_assertions",
  "rusqlite",

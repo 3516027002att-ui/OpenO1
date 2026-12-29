@@ -23,6 +23,7 @@ pub mod artifacts;
 pub mod atomic_fs;
 pub mod db;
 pub mod error;
+pub mod file_locator;
 pub mod fts;
 pub mod migrations;
 pub mod models;
@@ -37,8 +38,20 @@ use std::path::PathBuf;
 
 pub use artifacts::ArtifactBlobRef;
 pub use artifacts::ArtifactStore;
+pub use artifacts::is_text_mime;
+pub use artifacts::read_file_slice_utf8;
 pub use artifacts::sniff_mime_type;
+pub use artifacts::supports_cow_reflink;
 pub use artifacts::validate_artifact_id;
+pub use artifacts::validate_external_ref_id;
+pub use file_locator::FileIdentity;
+pub use file_locator::LocateOutcome;
+pub use file_locator::LocatorRoots;
+pub use file_locator::inspect_file_identity;
+pub use file_locator::is_cloud_placeholder;
+pub use file_locator::is_in_recycle_bin;
+pub use file_locator::locate_external_ref;
+pub use file_locator::normalize_local_path;
 pub use atomic_fs::atomic_replace_file;
 pub use atomic_fs::atomic_write_bytes;
 pub use db::DbConfig;
@@ -55,9 +68,16 @@ pub use openai_import::OpenAiImportOptions;
 pub use openai_import::OpenAiImportReport;
 pub use openai_import::import_openai_export;
 pub use repo::chats::ChatsRepo;
+pub use repo::library::LibraryRepo;
 pub use repo::memory::MemoryRepo;
 pub use repo::memory::dream::project::ChatProjectMemory;
+pub use repo::openui::OpenUiDocument;
+pub use repo::openui::OpenUiOwnerKind;
+pub use repo::openui::OpenUiRepo;
+pub use repo::openui::OpenUiSurface;
+pub use repo::openui::UpsertOpenUiDocument;
 pub use repo::projects::ProjectsRepo;
+pub use repo::recovery::RecoveryRepo;
 pub use repo::settings::SettingsRepo;
 pub use repo::works::WorksRepo;
 pub use secret::FallbackPlainProtector;
@@ -128,6 +148,9 @@ pub struct Storage {
     chats: ChatsRepo,
     memory: MemoryRepo,
     works: WorksRepo,
+    library: LibraryRepo,
+    recovery: RecoveryRepo,
+    openui: OpenUiRepo,
 }
 
 impl Storage {
@@ -144,6 +167,9 @@ impl Storage {
         let chats = ChatsRepo::new(db.clone());
         let memory = MemoryRepo::new(db.clone());
         let works = WorksRepo::new(db.clone());
+        let library = LibraryRepo::new(db.clone(), artifacts.clone());
+        let recovery = RecoveryRepo::new(db.clone());
+        let openui = OpenUiRepo::new(db.clone(), chats.clone());
 
         Ok(Self {
             db,
@@ -154,6 +180,9 @@ impl Storage {
             chats,
             memory,
             works,
+            library,
+            recovery,
+            openui,
         })
     }
 
@@ -197,6 +226,18 @@ impl Storage {
 
     pub fn works(&self) -> &WorksRepo {
         &self.works
+    }
+
+    pub fn library(&self) -> &LibraryRepo {
+        &self.library
+    }
+
+    pub fn recovery(&self) -> &RecoveryRepo {
+        &self.recovery
+    }
+
+    pub fn openui(&self) -> &OpenUiRepo {
+        &self.openui
     }
 
     /// Flushes WAL checkpoint and shuts down the dedicated SQLite writer thread cleanly.

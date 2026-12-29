@@ -1,7 +1,7 @@
 //! Host tools shared by interactive Chat and Work. Pending questions live for
 //! exactly one invocation. Their opaque IDs never double as approval IDs.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use async_trait::async_trait;
 use openo1_protocol::{EventMsg, EventScope, PanelContent};
 use openo1_tools::{ApprovalRequirement, ConcurrencyDomain, FunctionToolSpec, ToolError, ToolHandler,
@@ -58,9 +58,26 @@ impl Pending {
     }
 }
 
+/// Hook allowing `show_in_panel(kind = "openui")` to persist validated OpenUI
+/// documents and emit `EventMsg::OpenUiUpdated` without coupling `Questions`
+/// directly to storage/runtime internals.
+#[async_trait]
+pub trait OpenUiPanelSink: Send + Sync {
+    async fn persist_panel_openui(
+        &self,
+        scope: EventScope,
+        doc_id: Option<String>,
+        title: String,
+        source_text: String,
+        surface: String,
+        library: Option<String>,
+    ) -> RuntimeResult<PanelContent>;
+}
+
 pub struct Questions {
     pending: Mutex<HashMap<String, Pending>>,
     bus: Arc<EventBus>,
+    openui_sink: OnceLock<Arc<dyn OpenUiPanelSink>>,
 }
 
 struct Waiter<'a> {
@@ -81,7 +98,11 @@ impl Drop for Waiter<'_> {
 
 impl Questions {
     pub(crate) fn new(bus: Arc<EventBus>) -> Self {
-        Self { pending: Mutex::default(), bus }
+        Self { pending: Mutex::default(), bus, openui_sink: OnceLock::new() }
+    }
+
+    pub(crate) fn set_openui_sink(&self, sink: Arc<dyn OpenUiPanelSink>) {
+        let _ = self.openui_sink.set(sink);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Pending>> {
@@ -120,8 +141,11 @@ impl Questions {
 
     pub(crate) fn tools(self: &Arc<Self>, scope: EventScope) -> ToolRegistry {
         let mut tools = ToolRegistry::new();
-        tools.register(Arc::new(QuestionTool { queue: Arc::clone(self), scope }));
-        tools.register(Arc::new(PanelTool));
+        tools.register(Arc::new(QuestionTool { queue: Arc::clone(self), scope: scope.clone() }));
+        tools.register(Arc::new(PanelTool {
+            scope,
+            openui_sink: self.openui_sink.get().cloned(),
+        }));
         tools.register(Arc::new(openo1_tools::handlers::PlanHandler));
         tools
     }
@@ -202,7 +226,10 @@ impl ToolHandler for QuestionTool {
     }
 }
 
-struct PanelTool;
+struct PanelTool {
+    scope: EventScope,
+    openui_sink: Option<Arc<dyn OpenUiPanelSink>>,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Display {
@@ -212,6 +239,10 @@ struct Display {
     text: Option<String>,
     html: Option<String>,
     path: Option<String>,
+    source: Option<String>,
+    doc_id: Option<String>,
+    surface: Option<String>,
+    library: Option<String>,
 }
 
 #[async_trait]
@@ -220,14 +251,18 @@ impl ToolHandler for PanelTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(FunctionToolSpec {
             name: self.name().into(),
-            description: "Open a useful result in the right editor alongside the conversation. Use text for a specific excerpt, draft, or code; html for a complete self-contained offline web page, or file for a readable file under your active Work directory. Prefer showing the actual page or draft proactively. No shell commands or remote navigation.".into(),
+            description: "Open a useful result in the right panel alongside the conversation. Use text for a specific excerpt, draft, or code; html for a complete self-contained offline web page; file for a readable file under your active Work directory; or openui for declarative interactive OpenUI Lang (call ui_load_schema first if needed). No shell commands, JavaScript execution, or remote navigation.".into(),
             parameters: json!({
                 "type":"object","additionalProperties":false,"required":["kind","title"],
                 "properties":{
-                    "kind":{"type":"string","enum":["text","html","file"]},
+                    "kind":{"type":"string","enum":["text","html","file","openui"]},
                     "title":{"type":"string","description":"Short descriptive tab title"},
                     "text":{"type":"string"},"html":{"type":"string"},
-                    "path":{"type":"string","description":"Path relative to the active Work workspace"}
+                    "path":{"type":"string","description":"Path relative to the active Work workspace"},
+                    "source":{"type":"string","description":"Declarative OpenUI Lang source (read-only mode, no openui-js)"},
+                    "doc_id":{"type":"string","description":"Optional existing OpenUI document ID to update"},
+                    "surface":{"type":"string","enum":["inline","canvas"]},
+                    "library":{"type":"string","description":"Optional OpenUI library id (default openo1-core)"}
                 }
             }),
             strict:false,
@@ -240,15 +275,43 @@ impl ToolHandler for PanelTool {
         Ok(ApprovalRequirement::Skip)
     }
     async fn handle(&self, call: ToolInvocation) -> Result<ToolResult, ToolError> {
-        let Display { title, kind, text, html, path } = args(&call)?;
+        let Display { title, kind, text, html, path, source, doc_id, surface, library } = args(&call)?;
         let ctx = &call.context;
         let invalid = || ToolError::RespondToModel(
-            "Provide only the matching nonempty text, html or accessible workspace file path. Chat can display supplied text or HTML.".into()
+            "Provide only the matching nonempty text, html, openui source, or accessible workspace file path. Chat can display supplied text, HTML, or OpenUI.".into()
         );
-        let content = match (kind.as_str(), text, html, path) {
-            ("text", Some(text), None, None) if !text.trim().is_empty() => PanelContent::Text { text },
-            ("html", None, Some(html), None) if !html.trim().is_empty() => PanelContent::Html { html },
-            ("file", None, None, Some(path)) if ctx.work_id.is_some() && ctx.capability_policy.allow_workspace_read => {
+        let content = match (kind.as_str(), text, html, path, source) {
+            ("text", Some(text), None, None, None) if !text.trim().is_empty() => PanelContent::Text { text },
+            ("html", None, Some(html), None, None) if !html.trim().is_empty() => PanelContent::Html { html },
+            ("openui", None, None, None, Some(source)) if !source.trim().is_empty() => {
+                let Some(sink) = &self.openui_sink else {
+                    return Err(ToolError::RespondToModel("OpenUI panel sink is unavailable.".into()));
+                };
+                // Enforce Work/Chat boundary: Work only emits public progress UI docs
+                // scoped to its own work_id, never referencing a chat's private state.
+                let scope = if ctx.work_id.is_some() {
+                    EventScope {
+                        project_id: self.scope.project_id.clone(),
+                        chat_id: None,
+                        work_id: ctx.work_id.clone(),
+                        worker_id: self.scope.worker_id.clone(),
+                    }
+                } else {
+                    self.scope.clone()
+                };
+                let surface_val = surface.unwrap_or_else(|| "canvas".into());
+                sink.persist_panel_openui(
+                    scope,
+                    doc_id,
+                    title.clone(),
+                    source,
+                    surface_val,
+                    library,
+                )
+                .await
+                .map_err(|e| ToolError::RespondToModel(format!("openui display rejected: {e}")))?
+            }
+            ("file", None, None, Some(path), None) if ctx.work_id.is_some() && ctx.capability_policy.allow_workspace_read => {
                 let context = Arc::clone(ctx);
                 let path = tokio::task::spawn_blocking(move || {
                     let root = &context.workspace_root;

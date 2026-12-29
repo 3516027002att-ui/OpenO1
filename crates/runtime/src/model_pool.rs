@@ -143,6 +143,8 @@ impl BinaryArtifactWriter for StorageBinaryArtifactWriter {
             vision_caption: None,
             perceptual_hash: None,
             metadata: serde_json::json!({ "source": "tool_runtime" }),
+            add_to_library: false,
+            ..Default::default()
         };
         let (blob_ref, _) = self
             .storage
@@ -199,6 +201,8 @@ impl RawOutputRecorder for StorageRawOutputRecorder {
                 "call_id": call_id,
                 "tool_name": tool_name,
             }),
+            add_to_library: false,
+            ..Default::default()
         };
         self.storage
             .settings()
@@ -853,6 +857,7 @@ impl ModelPool {
                     query: "OpenO1 Rust".to_string(),
                     max_results: 1,
                     topic: None,
+                    objective: None,
                     include_domains: Vec::new(),
                     exclude_domains: Vec::new(),
                 };
@@ -1123,6 +1128,23 @@ fn build_search_from_stored(
                 Some(api_key)
             },
         },
+        StoredProviderDialect::Keenable => {
+            let mode = provider
+                .search_config
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let disable_cards = provider
+                .search_config
+                .get("disable_cards")
+                .and_then(|v| v.as_bool());
+            SearchProviderConfig::Keenable {
+                api_key: (!api_key.is_empty()).then_some(api_key),
+                base_url,
+                mode,
+                disable_cards,
+            }
+        }
         StoredProviderDialect::CustomHttp
         | StoredProviderDialect::OpenAiCompatible
         | StoredProviderDialect::DeepSeek

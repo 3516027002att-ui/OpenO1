@@ -58,7 +58,7 @@ pub fn linked(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn single_link(file: &File) -> io::Result<bool> {
+pub fn single_link(file: &File) -> io::Result<bool> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;

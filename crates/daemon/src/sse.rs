@@ -94,12 +94,15 @@ pub const fn event_msg_type_name(msg: &EventMsg) -> &'static str {
         EventMsg::SessionConfigured { .. } => "session_configured",
         EventMsg::TurnStarted { .. } => "turn_started",
         EventMsg::AgentReasoningDelta { .. } => "agent_reasoning_delta",
+        EventMsg::AgentReasoning { .. } => "agent_reasoning",
         EventMsg::AgentMessageDelta { .. } => "agent_message_delta",
         EventMsg::AgentMessage { .. } => "agent_message",
         EventMsg::ToolCallBegin { .. } => "tool_call_begin",
         EventMsg::ToolCallEnd { .. } => "tool_call_end",
         EventMsg::QuestionsChanged { .. } => "questions_changed",
         EventMsg::PanelRequested { .. } => "panel_requested",
+        EventMsg::OpenUiUpdated { .. } => "open_ui_updated",
+        EventMsg::OpenUiStateChanged { .. } => "open_ui_state_changed",
         EventMsg::ApprovalRequested { .. } => "approval_requested",
         EventMsg::ApprovalResolved { .. } => "approval_resolved",
         EventMsg::DesktopLeaseChanged { .. } => "desktop_lease_changed",
@@ -117,6 +120,7 @@ pub const fn event_msg_type_name(msg: &EventMsg) -> &'static str {
         EventMsg::VerificationRecorded { .. } => "verification_recorded",
         EventMsg::PlanUpdate(_) => "plan_update",
         EventMsg::TokenCount(_) => "token_count",
+        EventMsg::WorkContextStats(_) => "work_context_stats",
         EventMsg::Warning { .. } => "warning",
         EventMsg::Error { .. } => "error",
         EventMsg::TurnAborted { .. } => "turn_aborted",
@@ -170,7 +174,7 @@ fn encode_frame(
         EventMsg::AgentMessageDelta { delta } | EventMsg::AgentReasoningDelta { delta } => {
             delta.len()
         }
-        EventMsg::AgentMessage { message } => message.len(),
+        EventMsg::AgentMessage { message, .. } => message.len(),
         _ => 0,
     };
     let mut buf = Vec::with_capacity(320 + payload);

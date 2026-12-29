@@ -60,10 +60,15 @@ pub(super) fn view(root: &Root) -> El {
         .gap(8.0)
         .child(icons::button(
             "chevron-left",
-            "返回任务详情",
+            if workdesk::in_conversation(root) {
+                "返回任务列表"
+            } else {
+                "返回任务对话"
+            },
             move |root| {
                 if selection == root.app.works.selection_generation() {
-                    root.ui.workspace.list_for = None;
+                    root.ui.workspace.list_for =
+                        workdesk::in_conversation(root).then_some(selection);
                     root.app.nav.right_tab = RightTab::Work;
                 }
             },

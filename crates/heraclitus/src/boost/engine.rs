@@ -184,6 +184,12 @@ pub struct HeraclitusEngineConfig {
     pub daemon_loopback_port: Option<u16>,
     /// Optional pluggable binary artifact writer (defaults to the Work's [`ArtifactStore`]).
     pub binary_artifact_writer: Option<Arc<dyn BinaryArtifactWriter>>,
+    /// Optional explicit max concurrent subagents cap (`1..=256`) for workflows.
+    pub max_concurrent_agents: Option<usize>,
+    /// Optional resizable daemon/WorkManager concurrency gate shared across live runs.
+    pub concurrency_gate: Option<Arc<crate::dynamic_workflow::ConcurrencyGate>>,
+    /// Optional Work-side observer forwarding `emit_milestone` calls to `WorkCompletionObserver`.
+    pub milestone_observer: Option<Arc<dyn openo1_tools::MilestoneObserver>>,
 }
 
 impl std::fmt::Debug for HeraclitusEngineConfig {
@@ -198,6 +204,7 @@ impl std::fmt::Debug for HeraclitusEngineConfig {
             .field("execution_tier", &self.execution_tier)
             .field("capability_policy", &self.capability_policy)
             .field("daemon_loopback_port", &self.daemon_loopback_port)
+            .field("max_concurrent_agents", &self.max_concurrent_agents)
             .field(
                 "has_capability_registry",
                 &self.capability_registry.is_some(),
@@ -237,6 +244,9 @@ impl HeraclitusEngineConfig {
             resource_coordinator: None,
             daemon_loopback_port: None,
             binary_artifact_writer: None,
+            max_concurrent_agents: None,
+            concurrency_gate: None,
+            milestone_observer: None,
         }
     }
 }
@@ -306,9 +316,61 @@ struct StandardHookState {
     // Even a net-zero pair that leaves no ledger entry invalidates an older scan.
     receipt_revision: u64,
     step_baseline_hashes: Option<BTreeMap<String, String>>,
+    consumed_injection_ids: Vec<String>,
+    pending_delivery_ids: Vec<String>,
 }
 
 type InjectionSeal = Arc<dyn Fn(&mut mpsc::UnboundedReceiver<WorkInjection>) + Send + Sync>;
+pub type InjectionStateObserver = Arc<dyn Fn(&str, &str, Option<u64>) + Send + Sync>;
+
+/// Tracks mid-run `work_injections` in orchestrated (`Boost`/`Pro`/`Workflow`) mode:
+/// deduplicates against `SharedState::consumed_injection_ids`, emits `in_context`
+/// on admission, and emits `delivered` only after a checkpoint save succeeds.
+#[derive(Default)]
+pub(super) struct InjectionTracker {
+    observer: Option<InjectionStateObserver>,
+    pending_delivery_ids: Vec<String>,
+}
+
+impl InjectionTracker {
+    fn new(observer: Option<InjectionStateObserver>) -> Self {
+        Self {
+            observer,
+            pending_delivery_ids: Vec::new(),
+        }
+    }
+
+    pub(super) fn record_in_context(&mut self, state: &mut SharedState, iid: &str) -> bool {
+        if state
+            .consumed_injection_ids
+            .iter()
+            .any(|existing| existing == iid)
+        {
+            return false;
+        }
+        state.consumed_injection_ids.push(iid.to_owned());
+        if !self
+            .pending_delivery_ids
+            .iter()
+            .any(|existing| existing == iid)
+        {
+            self.pending_delivery_ids.push(iid.to_owned());
+        }
+        if let Some(ref observer) = self.observer {
+            observer(iid, "in_context", None);
+        }
+        true
+    }
+
+    pub(super) fn mark_delivered(&mut self, checkpoint_seq: u64) {
+        let ids = std::mem::take(&mut self.pending_delivery_ids);
+        if let Some(ref observer) = self.observer {
+            for iid in &ids {
+                observer(iid, "delivered", Some(checkpoint_seq));
+            }
+        }
+    }
+}
 
 /// Per-step checkpoint, receipt, budget, injection, and file-change-ledger hook for
 /// `Standard` (`FastPathSingleAgent`) single-loop Work.
@@ -328,10 +390,13 @@ pub struct CheckpointTurnHook {
     constraints: StandardConstraints,
     daemon_loopback_port: Option<u16>,
     binary_artifact_writer: Option<Arc<dyn BinaryArtifactWriter>>,
+    valid_receipt_ids: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+    milestone_observer: Option<Arc<dyn openo1_tools::MilestoneObserver>>,
     compacted_instructions: StdMutex<standard::CompactedInstructions>,
     checkpoint_cursor: Mutex<Option<standard::CheckpointCursor>>,
     inject_rx: Mutex<Option<mpsc::UnboundedReceiver<WorkInjection>>>,
     injection_seal: Option<InjectionSeal>,
+    injection_observer: Option<InjectionStateObserver>,
     state: Arc<StdMutex<StandardHookState>>,
     steering_tx: Option<mpsc::UnboundedSender<Event>>,
     pending_steering: std::sync::atomic::AtomicU64,
@@ -358,6 +423,7 @@ impl CheckpointTurnHook {
         initial_usage: TokenUsage,
         initial_tool_calls: usize,
         initial_receipts: Vec<ExecutionReceipt>,
+        initial_consumed_injection_ids: Vec<String>,
         initial_ledger: WorkFileChangeLedger,
     ) -> Self {
         Self {
@@ -383,10 +449,23 @@ impl CheckpointTurnHook {
             },
             daemon_loopback_port,
             binary_artifact_writer,
+            valid_receipt_ids: {
+                let mut set = std::collections::HashSet::with_capacity(initial_receipts.len() * 2);
+                for r in &initial_receipts {
+                    set.insert(r.receipt_id.clone());
+                    set.insert(r.call_id.clone());
+                    if let Some(ref aid) = r.raw_output_artifact_id {
+                        set.insert(aid.clone());
+                    }
+                }
+                Arc::new(std::sync::RwLock::new(set))
+            },
+            milestone_observer: None,
             compacted_instructions: StdMutex::default(),
             checkpoint_cursor: Mutex::default(),
             inject_rx: Mutex::new(inject_rx),
             injection_seal: None,
+            injection_observer: None,
             steering_tx: None,
             pending_steering: std::sync::atomic::AtomicU64::new(0),
             state: Arc::new(StdMutex::new(StandardHookState {
@@ -402,8 +481,52 @@ impl CheckpointTurnHook {
                 changed_paths: Default::default(),
                 receipt_revision: 0,
                 step_baseline_hashes: None,
+                consumed_injection_ids: initial_consumed_injection_ids,
+                pending_delivery_ids: Vec::new(),
             })),
         }
+    }
+
+    fn emit_context_stats_locked(&self, ctx: &ContextManager) {
+        let Some(tx) = &self.steering_tx else {
+            return;
+        };
+        const MAX_WORK_HISTORY_TOKENS: u64 = 100_000;
+        let auto_compact_at_tokens = (MAX_WORK_HISTORY_TOKENS
+            * u64::from(openo1_core::DEFAULT_COMPACTION_HIGH_WATER_BPS)
+            / 10_000)
+            .min(MAX_WORK_HISTORY_TOKENS);
+        let used_tokens = ctx.estimated_tokens() as u64;
+        let full_tokens = ctx.full_estimated_tokens() as u64;
+        let total_items = ctx.items().len();
+        let (compacted_items, compacted_tokens, summary_tokens) = match ctx.compaction_view() {
+            Some(view) => (
+                view.compacted_through_idx.min(total_items),
+                view.compacted_token_estimate as u64,
+                ContextManager::estimate_prompt_tokens(std::slice::from_ref(&view.summary_item))
+                    as u64,
+            ),
+            None => (0, 0, 0),
+        };
+        let active_items = total_items.saturating_sub(compacted_items);
+        let percent = (((used_tokens as f64) / (MAX_WORK_HISTORY_TOKENS as f64)) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        let _ = tx.send(Event {
+            id: self.run_id.clone(),
+            msg: EventMsg::WorkContextStats(openo1_protocol::WorkContextStats {
+                used_tokens,
+                full_tokens,
+                max_tokens: MAX_WORK_HISTORY_TOKENS,
+                auto_compact_at_tokens,
+                total_items,
+                active_items,
+                compacted_items,
+                compacted_tokens,
+                summary_tokens,
+                percent,
+            }),
+        });
     }
 
     pub async fn persist_checkpoint(
@@ -458,6 +581,7 @@ impl CheckpointTurnHook {
             );
             ckpt.constraints = Some(self.constraints.clone());
             ckpt.goal_plan = goal_plan;
+            ckpt.consumed_injection_ids = st.consumed_injection_ids.clone();
             ckpt.completed = completed;
             ckpt.abort_reason = abort_reason;
             ckpt.final_message = final_message;
@@ -469,6 +593,9 @@ impl CheckpointTurnHook {
                 tracing::warn!(run_id = %self.run_id, seq = ckpt.seq, %err, "checkpoint write failed");
             }).ok()
         });
+        if let Some(ref saved) = meta {
+            self.mark_pending_injections_delivered(saved.seq);
+        }
         (ckpt, meta)
     }
 
@@ -590,6 +717,8 @@ impl TurnHook for CheckpointTurnHook {
         ctx.capability_policy = self.constraints.capabilities.clone();
         ctx.work_project = self.work_project;
         ctx.daemon_loopback_port = self.daemon_loopback_port;
+        ctx.valid_receipt_ids = Some(Arc::clone(&self.valid_receipt_ids));
+        ctx.milestone_observer = self.milestone_observer.clone();
         if let Some(ref writer) = self.binary_artifact_writer {
             ctx.binary_artifact_writer = Some(Arc::clone(writer));
         } else if let Some(ref store) = self.artifact_store {
@@ -598,8 +727,10 @@ impl TurnHook for CheckpointTurnHook {
     }
 
     async fn before_model_step(&self, _step: usize, req: &mut ModelRequest) {
-        // 1. Drain any pending mid-run user injections (`/v1/works/:id/inject`).
+        // 1. Drain any pending mid-run user injections (`/v1/works/:id/inject`),
+        //    deduplicating against `consumed_injection_ids` persisted in checkpoints.
         let mut injected_items = Vec::new();
+        let mut in_context_ids = Vec::new();
         {
             let mut rx_guard = self.inject_rx.lock().await;
             if let Some(rx) = rx_guard.as_mut() {
@@ -611,7 +742,40 @@ impl TurnHook for CheckpointTurnHook {
                     {
                         continue;
                     }
+                    if let Some(ref iid) = inj.injection_id {
+                        let already_consumed = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .consumed_injection_ids
+                            .contains(iid);
+                        if already_consumed {
+                            continue;
+                        }
+                        in_context_ids.push(iid.clone());
+                    }
                     injected_items.push(format_injection_text(&inj));
+                }
+            }
+        }
+        if !in_context_ids.is_empty() {
+            {
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for iid in &in_context_ids {
+                    if !st.consumed_injection_ids.contains(iid) {
+                        st.consumed_injection_ids.push(iid.clone());
+                    }
+                    if !st.pending_delivery_ids.contains(iid) {
+                        st.pending_delivery_ids.push(iid.clone());
+                    }
+                }
+            }
+            if let Some(ref observer) = self.injection_observer {
+                for iid in &in_context_ids {
+                    observer(iid, "in_context", None);
                 }
             }
         }
@@ -630,6 +794,7 @@ impl TurnHook for CheckpointTurnHook {
                 req.input.push(item.clone());
                 h.record_item(item);
             }
+            self.emit_context_stats_locked(&h);
         }
 
         // 2. Enforce 3-mode BudgetMode remaining output token cap (never sending Some(0)).
@@ -688,15 +853,19 @@ impl TurnHook for CheckpointTurnHook {
         } else {
             None
         };
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Count the response even when cancellation during its tool batch
-        // skips should_stop_after_step, and include the final answer itself.
-        st.current_step = st.step_offset.saturating_add(step).saturating_add(1);
-        st.usage += resp.usage;
-        st.step_baseline_hashes = baseline;
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Count the response even when cancellation during its tool batch
+            // skips should_stop_after_step, and include the final answer itself.
+            st.current_step = st.step_offset.saturating_add(step).saturating_add(1);
+            st.usage += resp.usage;
+            st.step_baseline_hashes = baseline;
+        }
+        let h = self.history.lock().await;
+        self.emit_context_stats_locked(&h);
     }
 
     async fn on_tool_result(
@@ -760,6 +929,17 @@ impl TurnHook for CheckpointTurnHook {
             available = st.output_index.insert(&self.run_id, position, &receipt);
             st.receipts.push(receipt);
         }
+        if let Ok(mut set) = self.valid_receipt_ids.write() {
+            set.insert(receipt_id.clone());
+            set.insert(call.call_id.clone());
+            if let Some(art_ref) = result
+                .metadata
+                .get("raw_artifact_ref")
+                .and_then(serde_json::Value::as_str)
+            {
+                set.insert(art_ref.to_owned());
+            }
+        }
         let mut footer = format!("[runtime_receipt_id: {receipt_id}]");
         if truncated && available {
             footer.push_str(&format!("\n[Full result available via read_tool_output, receipt_id={receipt_id}, start_byte=0]"));
@@ -782,20 +962,57 @@ impl TurnHook for CheckpointTurnHook {
     }
 
     async fn continue_after_answer(&self, step: usize) -> bool {
-        let updates = {
+        let consumed_snapshot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consumed_injection_ids
+            .clone();
+        let raw_updates = {
             let mut rx = self.inject_rx.lock().await;
             let Some(rx) = rx.as_mut() else { return false };
-            specialist::final_updates(rx, self.steering_target(), self.injection_seal.as_ref())
-                .await
+            specialist::final_updates(
+                rx,
+                self.steering_target(),
+                self.injection_seal.as_ref(),
+                &consumed_snapshot,
+            )
+            .await
         };
-        if updates.is_empty() {
+        let mut messages = Vec::new();
+        let mut in_context_ids = Vec::new();
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for inj in raw_updates {
+                if let Some(ref iid) = inj.injection_id {
+                    if st.consumed_injection_ids.contains(iid) {
+                        continue;
+                    }
+                    st.consumed_injection_ids.push(iid.clone());
+                    if !st.pending_delivery_ids.contains(iid) {
+                        st.pending_delivery_ids.push(iid.clone());
+                    }
+                    in_context_ids.push(iid.clone());
+                }
+                messages.push(format_injection_text(&inj));
+            }
+        }
+        if messages.is_empty() {
             return false;
         }
+        if let Some(ref observer) = self.injection_observer {
+            for iid in &in_context_ids {
+                observer(iid, "in_context", None);
+            }
+        }
         self.pending_steering
-            .fetch_add(updates.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(messages.len() as u64, std::sync::atomic::Ordering::Relaxed);
         {
             let mut history = self.history.lock().await;
-            for message in updates {
+            for message in messages {
                 history.record_item(ResponseItem::message(Role::User, message));
             }
         }
@@ -810,15 +1027,20 @@ impl TurnHook for CheckpointTurnHook {
 }
 
 fn format_injection_text(inj: &WorkInjection) -> String {
-    if inj.artifact_ids.is_empty() {
-        format!("[User Steering Injection]\n{}", inj.message)
-    } else {
-        format!(
-            "[User Steering Injection]\n{}\n[Attached Artifacts: {}]",
-            inj.message,
+    let mut text = format!("[User Steering Injection]\n{}", inj.message);
+    if !inj.artifact_ids.is_empty() {
+        text.push_str(&format!(
+            "\n[Attached Artifacts: {}]",
             inj.artifact_ids.join(", ")
-        )
+        ));
     }
+    if !inj.external_ref_ids.is_empty() {
+        text.push_str(&format!(
+            "\n[Attached Local Refs: {}]",
+            inj.external_ref_ids.join(", ")
+        ));
+    }
+    text
 }
 
 #[derive(Debug, Clone)]
@@ -856,6 +1078,7 @@ impl HeraclitusRunOutcome {
 pub struct HeraclitusEngine {
     config: HeraclitusEngineConfig,
     injection_seal: Option<InjectionSeal>,
+    injection_observer: Option<InjectionStateObserver>,
     interactive_tools: openo1_tools::ToolRegistry,
     project_memory_tool: Option<Arc<dyn openo1_tools::ToolHandler>>,
     model_router: Arc<ModelRouter>,
@@ -896,6 +1119,7 @@ impl HeraclitusEngine {
         Self {
             config,
             injection_seal: None,
+            injection_observer: None,
             interactive_tools: Default::default(),
             project_memory_tool: None,
             model_router,
@@ -921,6 +1145,7 @@ impl HeraclitusEngine {
         Self {
             config,
             injection_seal: None,
+            injection_observer: None,
             interactive_tools: Default::default(),
             project_memory_tool: None,
             model_router,
@@ -946,6 +1171,11 @@ impl HeraclitusEngine {
     /// The daemon holds this same lock for send + admission accounting.
     /// Closing only an empty queue under it leaves the channel available
     /// when a concurrent send requires another execution round.
+    pub fn with_injection_observer(mut self, observer: InjectionStateObserver) -> Self {
+        self.injection_observer = Some(observer);
+        self
+    }
+
     pub fn with_injection_barrier<T: Send + 'static>(
         mut self,
         admission: Arc<StdMutex<T>>,
@@ -1005,6 +1235,14 @@ impl HeraclitusEngine {
         if let Some(max_turns) = self.config.max_turns_override {
             profile.default_worker_step_limit = max_turns.max(1);
         }
+        if self.config.workflow.is_some()
+            || matches!(
+                profile_kind,
+                OrchestrationProfileKind::Pro | OrchestrationProfileKind::Workflow
+            )
+        {
+            profile.max_parallel_workers = self.effective_concurrency_gate().limit();
+        }
 
         let (base_runtime_dir, artifact_dir, checkpoint_dir, scratch_dir) =
             self.runtime_paths(&run_id);
@@ -1018,6 +1256,49 @@ impl HeraclitusEngine {
                 turn_id: run_id.clone(),
             },
         });
+
+        // Dedicated Dynamic Workflow mode bypasses heuristic triage and enters
+        // the checkpointed orchestrator loop with `workflow` tool opted in.
+        if self.config.workflow.is_none()
+            && profile_kind == OrchestrationProfileKind::Workflow
+        {
+            let reason = "User selected Dynamic Workflow mode; orchestrating via `workflow` tool."
+                .to_owned();
+            let _ = event_tx.send(Event {
+                id: run_id.clone(),
+                msg: EventMsg::OrchestrationPhaseChanged {
+                    run_id: run_id.clone(),
+                    from_phase: OrchestrationPhase::Intake.as_str().to_string(),
+                    to_phase: OrchestrationPhase::FastPath.as_str().to_string(),
+                    reason,
+                },
+            });
+            return self
+                .run_standard_loop(
+                    run_id.clone(),
+                    prompt.clone(),
+                    vec![UserInputItem::text(prompt)],
+                    profile.kind,
+                    None,
+                    None,
+                    ContextManager::new(),
+                    0,
+                    0,
+                    TokenUsage::default(),
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                    WorkFileChangeLedger::new(run_id),
+                    artifact_dir,
+                    checkpoint_dir,
+                    artifact_store,
+                    checkpoint_store,
+                    event_tx,
+                    inject_rx,
+                    cancel,
+                )
+                .await;
+        }
 
         let boost = self.config.workflow.is_none()
             && profile_kind == OrchestrationProfileKind::Boost
@@ -1063,6 +1344,7 @@ impl HeraclitusEngine {
                     0,
                     TokenUsage::default(),
                     0,
+                    Vec::new(),
                     Vec::new(),
                     WorkFileChangeLedger::new(run_id),
                     artifact_dir,
@@ -1398,6 +1680,70 @@ impl HeraclitusEngine {
         (base_runtime_dir, artifact_dir, checkpoint_dir, scratch_dir)
     }
 
+    fn effective_concurrency_gate(&self) -> Arc<crate::dynamic_workflow::ConcurrencyGate> {
+        if let Some(ref gate) = self.config.concurrency_gate {
+            return Arc::clone(gate);
+        }
+        let limit = self
+            .config
+            .max_concurrent_agents
+            .unwrap_or_else(crate::dynamic_workflow::default_max_concurrent_agents);
+        crate::dynamic_workflow::ConcurrencyGate::new(limit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn build_workflow_tool(
+        &self,
+        run_id: &str,
+        artifact_dir: &Path,
+        artifact_store: Option<Arc<ArtifactStore>>,
+        capability_policy: CapabilityPolicy,
+        budget_mode: BudgetMode,
+        event_tx: mpsc::UnboundedSender<Event>,
+        cancel: CancellationToken,
+        default_step_limit: usize,
+        usage_sink: Option<crate::dynamic_workflow::UsageSink>,
+        parent_usage: Option<crate::dynamic_workflow::UsageReader>,
+        skill_registry: Option<openo1_tools::SkillRegistry>,
+        valid_receipt_ids: Option<Arc<std::sync::RwLock<std::collections::HashSet<String>>>>,
+        milestone_observer: Option<Arc<dyn openo1_tools::MilestoneObserver>>,
+    ) -> Arc<crate::dynamic_workflow::WorkflowTool> {
+        let runtime_dir = artifact_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.runtime_paths(run_id).0);
+        let project_instructions = self.config.project_instructions(&capability_policy);
+        let host = crate::dynamic_workflow::DynamicWorkflowHost {
+            run_id: run_id.to_owned(),
+            runtime_dir,
+            workspace_root: self.config.workspace_root.clone(),
+            model_router: Arc::clone(&self.model_router),
+            capabilities: Arc::clone(&self.capabilities),
+            capability_policy,
+            approvals: Arc::clone(&self.approvals),
+            approval_broker: Arc::clone(&self.approval_broker),
+            concurrency_gate: self.effective_concurrency_gate(),
+            budget_mode,
+            event_tx,
+            parent_cancel: cancel,
+            default_step_limit,
+            work_project: self.config.work_project,
+            independent_scratch: self.config.independent_scratch,
+            project_instructions,
+            daemon_loopback_port: self.config.daemon_loopback_port,
+            binary_artifact_writer: self.config.binary_artifact_writer.clone(),
+            artifact_store,
+            usage_sink,
+            parent_usage,
+            cell_manager: Some(crate::dynamic_workflow::exec_ext::WorkflowCellManager::new()),
+            skill_registry,
+            valid_receipt_ids,
+            milestone_observer,
+        };
+        Arc::new(crate::dynamic_workflow::WorkflowTool::new(host))
+    }
+
     fn resolve_artifact_store(&self, artifact_dir: &Path) -> Option<Arc<ArtifactStore>> {
         if let Some(ref shared) = self.config.artifact_store {
             return Some(Arc::clone(shared));
@@ -1422,6 +1768,7 @@ impl HeraclitusEngine {
         initial_usage: TokenUsage,
         initial_tool_calls: usize,
         initial_receipts: Vec<ExecutionReceipt>,
+        initial_consumed_injection_ids: Vec<String>,
         initial_ledger: WorkFileChangeLedger,
         artifact_dir: PathBuf,
         checkpoint_dir: PathBuf,
@@ -1469,7 +1816,19 @@ impl HeraclitusEngine {
         {
             registry.register(Arc::clone(tool));
         }
-        let mut instructions = openo1_core::DEFAULT_INSTRUCTIONS.to_string();
+        let skill_registry =
+            openo1_tools::SkillRegistry::for_workspace(Some(&self.config.workspace_root));
+        let skill_index = skill_registry.render_index();
+        let mut instructions = format!(
+            "{}\n\n{}\n\n{}",
+            openo1_protocol::OPENO1_AGENT_CORE_PROMPT,
+            openo1_protocol::SKILLS_PROTOCOL_PROMPT,
+            openo1_protocol::MILESTONE_AND_BLOCKER_PROMPT,
+        );
+        if !skill_index.is_empty() {
+            instructions.push_str("\n\n");
+            instructions.push_str(&skill_index);
+        }
         if let Some(project) = self.config.project_instructions(&effective_cap_policy) {
             instructions.push_str("\n\n");
             instructions.push_str(&project);
@@ -1478,6 +1837,8 @@ impl HeraclitusEngine {
             &mut instructions,
             &registry,
             self.config.independent_scratch,
+            matches!(constraints.sandbox, SandboxPolicy::DangerFullAccess)
+                && effective_cap_policy.allow_workspace_read,
         );
         let cap_appendix = self.capabilities.render_prompt_appendix(
             &effective_cap_policy,
@@ -1488,6 +1849,19 @@ impl HeraclitusEngine {
             instructions.push_str("\n\n");
             instructions.push_str(&cap_appendix);
         }
+        if profile_kind == OrchestrationProfileKind::Workflow {
+            instructions.push_str(&format!(
+                "\n\n## Dynamic Workflow Mode (Active)\nThe user explicitly selected **Dynamic Workflow** mode for this Work. Treat multi-agent orchestration as opted in: prefer designing and calling the built-in `workflow` tool (no Node/Bun required) to run deterministic plain-JavaScript orchestration scripts (`export const meta = {{ name, description, phases }}`) with `agent()`, `pipeline()`, `parallel()`, `phase()`, `log()`, `budget`, and single-level `workflow()`, or invoke built-ins (`deep-research`, `review-changes`). Current concurrency cap is {} simultaneous subagents (configured in Settings, range 1-256). Subagents inherit your exact permission and sandbox ceiling and persist `script.js`, `journal.jsonl` (positional resume cache), and `result.json`.\n\n{}",
+                self.effective_concurrency_gate().limit(),
+                openo1_protocol::DYNAMIC_WORKFLOW_UPGRADE_PROMPT,
+            ));
+        } else {
+            instructions.push_str(&format!(
+                "\n\n## Dynamic Workflow (`workflow` tool)\nYou have access to the built-in `workflow` tool for deterministic multi-agent orchestration inside Work (no Node/Bun required; built-ins: `deep-research`, `review-changes`). ONLY call `workflow` when the user explicitly requests a workflow, multi-agent orchestration, parallel fan-out, or deep research — otherwise execute directly. Concurrency is capped at {} simultaneous subagents (configurable in Settings). Subagents inherit your exact permission and sandbox ceiling and persist `script.js`, `journal.jsonl` (positional resume cache), and `result.json`.\n\n{}",
+                self.effective_concurrency_gate().limit(),
+                openo1_protocol::DYNAMIC_WORKFLOW_UPGRADE_PROMPT,
+            ));
+        }
 
         let history = Arc::new(Mutex::new(initial_history));
         let mut hook = CheckpointTurnHook::new(
@@ -1497,9 +1871,9 @@ impl HeraclitusEngine {
             self.config.workspace_root.clone(),
             Arc::clone(&history),
             checkpoint_store,
-            artifact_store,
+            artifact_store.clone(),
             &self.config.budget,
-            effective_cap_policy,
+            effective_cap_policy.clone(),
             self.config.daemon_loopback_port,
             self.config.binary_artifact_writer.clone(),
             started_at,
@@ -1509,14 +1883,52 @@ impl HeraclitusEngine {
             initial_usage,
             initial_tool_calls,
             initial_receipts,
+            initial_consumed_injection_ids.clone(),
             initial_ledger,
         );
         hook.constraints = constraints;
         hook.intent = self.config.work_intent;
         hook.plan_state = Arc::new(Mutex::new(saved_plan));
         hook.work_project = self.config.work_project;
+        hook.milestone_observer = self.config.milestone_observer.clone();
         hook.steering_tx = Some(event_tx.clone());
         hook.injection_seal = self.injection_seal.clone();
+        hook.injection_observer = self.injection_observer.clone();
+        if !initial_consumed_injection_ids.is_empty() {
+            hook.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .consumed_injection_ids = initial_consumed_injection_ids;
+        }
+        let wf_state = Arc::clone(&hook.state);
+        let wf_parent_state = Arc::clone(&hook.state);
+        let wf_tool = self.build_workflow_tool(
+            &run_id,
+            &artifact_dir,
+            artifact_store,
+            effective_cap_policy,
+            hook.constraints.budget_mode,
+            event_tx.clone(),
+            cancel.clone(),
+            self.config.max_turns_override.unwrap_or(16),
+            Some(Arc::new(move |usage, calls| {
+                let mut st = wf_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.usage += usage;
+                st.tool_calls_count += calls;
+            })),
+            Some(Arc::new(move || {
+                wf_parent_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .usage
+            })),
+            Some(skill_registry),
+            Some(Arc::clone(&hook.valid_receipt_ids)),
+            hook.milestone_observer.clone(),
+        );
+        registry.register(wf_tool);
         let raw_recorder = tool_output::register(&hook, &mut registry);
         let runtime = ToolCallRuntime::with_coordinator(
             Arc::new(ToolRouter::new(registry)),
@@ -1525,8 +1937,12 @@ impl HeraclitusEngine {
         let ckpt_hook = Arc::new(hook);
 
         // Keep the initial task and constraints recoverable during the first model call.
-        if initial_seq == 0 {
-            ckpt_hook.persist_step(0).await;
+        // Do NOT silently swallow a failed initial checkpoint write.
+        if initial_seq == 0 && !ckpt_hook.persist_step(0).await {
+            tracing::error!(run_id = %run_id, "initial checkpoint write (step 0) failed; work may not be crash-recoverable");
+            emit(EventMsg::Warning {
+                message: "任务初始检查点写入失败，若应用意外退出可能无法完整恢复进度。".into(),
+            });
         }
 
         if ckpt_hook.constraints.budget_mode.is_exceeded(initial_usage) {
@@ -1723,12 +2139,76 @@ impl HeraclitusEngine {
             event_tx.clone(),
             cancel.clone(),
         );
-        if let Some(instructions) = self.config.project_instructions(&self.config.capability_policy) {
+        let mut boost_cap_policy = if self.config.work_project {
+            work_project_policy(
+                self.config.capability_policy.clone(),
+                state.work_project_policy.as_ref(),
+            )
+        } else {
+            self.config.capability_policy.clone()
+        };
+        if matches!(self.config.sandbox_policy, SandboxPolicy::ReadOnly)
+            || boost_cap_policy.permission_tier == openo1_protocol::PermissionTier::ReadOnly
+        {
+            boost_cap_policy.permission_tier = openo1_protocol::PermissionTier::ReadOnly;
+            boost_cap_policy.allow_workspace_write = false;
+            boost_cap_policy.allow_web_write = false;
+            boost_cap_policy.allow_browser_interact = false;
+            boost_cap_policy.allow_shell = false;
+            boost_cap_policy.allow_computer_use = false;
+        }
+        if let Some(instructions) = self.config.project_instructions(&boost_cap_policy) {
             supervisor.bind_work_project(instructions);
         }
         supervisor.independent_scratch = self.config.independent_scratch;
         supervisor.interactive_tools = self.interactive_tools.clone();
         supervisor.work_intent = self.config.work_intent;
+        let boost_skill_registry =
+            openo1_tools::SkillRegistry::for_workspace(Some(&self.config.workspace_root));
+        supervisor.skill_registry = Some(boost_skill_registry.clone());
+        supervisor.milestone_observer = self.config.milestone_observer.clone();
+        let wf_usage_acc = Arc::clone(&supervisor.wf_usage_acc);
+        let wf_parent_usage = Arc::new(StdMutex::new(state.accumulated_usage));
+        let sync_wf_parent_usage = |usage: TokenUsage| {
+            *wf_parent_usage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = usage;
+        };
+        if self.config.workflow.is_none() {
+            let wf_acc = Arc::clone(&wf_usage_acc);
+            let wf_acc_reader = Arc::clone(&wf_usage_acc);
+            let wf_parent_reader = Arc::clone(&wf_parent_usage);
+            supervisor.workflow_tool = Some(self.build_workflow_tool(
+                &run_id,
+                &artifact_dir,
+                artifact_store.clone(),
+                boost_cap_policy,
+                state.budget.effective_mode(),
+                event_tx.clone(),
+                cancel.clone(),
+                profile.default_worker_step_limit,
+                Some(Arc::new(move |usage, calls| {
+                    let mut acc = wf_acc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    acc.0 += usage;
+                    acc.1 += calls;
+                })),
+                Some(Arc::new(move || {
+                    let mut total = *wf_parent_reader
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    total += wf_acc_reader
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0;
+                    total
+                })),
+                Some(boost_skill_registry),
+                Some(Arc::clone(&supervisor.valid_receipt_ids)),
+                self.config.milestone_observer.clone(),
+            ));
+        }
 
         let raw_recorder: Option<Arc<dyn RawOutputRecorder>> = artifact_store
             .as_ref()
@@ -1739,6 +2219,7 @@ impl HeraclitusEngine {
         }
         let mut total_usage = state.accumulated_usage;
         let mut total_tool_calls = state.accumulated_tool_calls;
+        let mut injections = InjectionTracker::new(self.injection_observer.clone());
 
         // ===== Phase 1: Decomposition =====
         let mut decomp_passed = skip_decomposition || ordinary_boost;
@@ -1786,9 +2267,10 @@ impl HeraclitusEngine {
                 },
                 context_brief: match &self.config.workflow {
                     Some(runtime) => format!(
-                        "Planning attempt {}\n{}",
+                        "Planning attempt {}\n{}\n\n{}",
                         attempt + 1,
-                        runtime.planning_brief()
+                        runtime.planning_brief(),
+                        state.goal.raw_prompt
                     ),
                     None if ordinary_pro => format!(
                         "Planning attempt {}. Each independent_branches item needs a unique, nonblank branch_id, title, objective, archetype (investigator, implementer or math_prover), target_paths and depends_on. Use only declared branch IDs in depends_on. No cycles. The runtime verifies and synthesizes separately.",
@@ -1837,6 +2319,7 @@ impl HeraclitusEngine {
                     &self.capabilities,
                     &lease_manager,
                     &checkpoint_store,
+                    &mut injections,
                     TurnAbortReason::BudgetExhausted,
                     total_usage,
                     total_tool_calls,
@@ -1859,6 +2342,8 @@ impl HeraclitusEngine {
                 negative_memory: state.negative_memory.clone(),
                 approval_policy: self.config.approval_policy,
                 sandbox_policy: SandboxPolicy::ReadOnly,
+                allow_host_read: matches!(self.config.sandbox_policy, SandboxPolicy::DangerFullAccess)
+                    && self.config.capability_policy.allow_workspace_read,
                 capability_policy: self.config.observer_policy(false),
                 truncation_policy: self.config.truncation_policy,
                 verification_shell_policy: None,
@@ -1878,6 +2363,7 @@ impl HeraclitusEngine {
                 &self.config.workspace_root,
                 &mut worker_control_rx,
                 &mut inject_rx,
+                &mut injections,
                 &mut total_usage,
                 &mut total_tool_calls,
                 &emit,
@@ -1898,6 +2384,7 @@ impl HeraclitusEngine {
                     &self.capabilities,
                     &lease_manager,
                     &checkpoint_store,
+                    &mut injections,
                     RunStop::goal(reason, message),
                     total_usage,
                     total_tool_calls,
@@ -1916,6 +2403,7 @@ impl HeraclitusEngine {
                     &self.capabilities,
                     &lease_manager,
                     &checkpoint_store,
+                    &mut injections,
                     TurnAbortReason::BudgetExhausted,
                     total_usage,
                     total_tool_calls,
@@ -1947,6 +2435,7 @@ impl HeraclitusEngine {
                 &self.capabilities,
                 &lease_manager,
                 &checkpoint_store,
+                &mut injections,
                 TurnAbortReason::Interrupted,
                 total_usage,
                 total_tool_calls,
@@ -1964,6 +2453,7 @@ impl HeraclitusEngine {
                 &self.capabilities,
                 &lease_manager,
                 &checkpoint_store,
+                &mut injections,
                 TurnAbortReason::VerificationFailed,
                 total_usage,
                 total_tool_calls,
@@ -1976,8 +2466,9 @@ impl HeraclitusEngine {
         if !skip_decomposition && !ordinary_boost {
             state.accumulated_usage = total_usage;
             state.accumulated_tool_calls = total_tool_calls;
-            save_checkpoint(&checkpoint_store, &mut state);
+            save_orchestrated_checkpoint(&checkpoint_store, &mut state, &mut injections);
         }
+        sync_wf_parent_usage(total_usage);
 
         // ===== Phase 2: Execution / Verification / Reorganization Loop =====
         let (candidate, display) = 'delivery: loop {
@@ -2000,7 +2491,8 @@ impl HeraclitusEngine {
                 if !ordinary_boost && state.current_round > profile.max_reorg_rounds {
                     break;
                 }
-                let pending = specialist::drain_updates(&mut state, &mut inject_rx);
+                let pending =
+                    specialist::drain_updates(&mut state, &mut inject_rx, &mut injections);
                 if pending && state.specialist_report().is_some() {
                     specialist::request_revision(
                         &mut state,
@@ -2030,6 +2522,8 @@ impl HeraclitusEngine {
                         state: &mut state,
                         supervisor: &mut supervisor,
                         controls: &mut worker_control_rx,
+                        inject_rx: &mut inject_rx,
+                        injections: &mut injections,
                         leases: &lease_manager,
                         artifacts: artifact_store.as_deref(),
                         artifact_arc: artifact_store.clone(),
@@ -2050,6 +2544,7 @@ impl HeraclitusEngine {
                             &self.capabilities,
                             &lease_manager,
                             &checkpoint_store,
+                            &mut injections,
                             stop,
                             total_usage,
                             total_tool_calls,
@@ -2059,6 +2554,10 @@ impl HeraclitusEngine {
                         )
                         .await;
                     }
+                    let (wf_u, wf_c) = supervisor.take_workflow_usage();
+                    total_usage += wf_u;
+                    total_tool_calls += wf_c;
+                    sync_wf_parent_usage(total_usage);
                 } else if !resume_verification {
                     if ordinary_boost {
                         specialist::begin_round(&mut state, &emit);
@@ -2094,17 +2593,20 @@ impl HeraclitusEngine {
                         },
                         &emit,
                     );
+                    sync_wf_parent_usage(total_usage);
                     let mut execution = merge::ExecutionRound {
                         config: &self.config,
                         state: &mut state,
                         supervisor: &mut supervisor,
                         controls: &mut worker_control_rx,
                         inject_rx: &mut inject_rx,
+                        injections: &mut injections,
                         leases: &lease_manager,
                         artifacts: artifact_store.as_ref(),
                         recorder: raw_recorder.as_ref(),
                         usage: &mut total_usage,
                         calls: &mut total_tool_calls,
+                        wf_parent_usage: Some(&wf_parent_usage),
                         started: started_at,
                         emit: &emit,
                         cancel: &cancel,
@@ -2119,6 +2621,7 @@ impl HeraclitusEngine {
                             &self.capabilities,
                             &lease_manager,
                             &checkpoint_store,
+                            &mut injections,
                             stop,
                             total_usage,
                             total_tool_calls,
@@ -2128,6 +2631,10 @@ impl HeraclitusEngine {
                         )
                         .await;
                     }
+                    let (wf_u, wf_c) = supervisor.take_workflow_usage();
+                    total_usage += wf_u;
+                    total_tool_calls += wf_c;
+                    sync_wf_parent_usage(total_usage);
                 }
                 if cancel.is_cancelled() {
                     break;
@@ -2141,12 +2648,16 @@ impl HeraclitusEngine {
                     if resume_verification {
                         specialist::progress(&state, round + 1, &emit);
                     }
-                    if specialist::drain_updates(&mut state, &mut inject_rx) {
+                    if specialist::drain_updates(&mut state, &mut inject_rx, &mut injections) {
                         specialist::request_revision(
                             &mut state,
                             "专员提交后收到新的用户要求，继续处理。",
                         );
-                        save_checkpoint(&checkpoint_store, &mut state);
+                        save_orchestrated_checkpoint(
+                            &checkpoint_store,
+                            &mut state,
+                            &mut injections,
+                        );
                         continue;
                     }
                 }
@@ -2173,6 +2684,7 @@ impl HeraclitusEngine {
                     cancel.clone(),
                 )
                 .await;
+                sync_wf_parent_usage(total_usage);
 
                 if enforce_budget && cancel.is_cancelled() {
                     break;
@@ -2195,7 +2707,7 @@ impl HeraclitusEngine {
                     break;
                 }
                 if ordinary_boost {
-                    specialist::drain_updates(&mut state, &mut inject_rx);
+                    specialist::drain_updates(&mut state, &mut inject_rx, &mut injections);
                 }
                 emit_verification(&state, &emit);
 
@@ -2210,7 +2722,7 @@ impl HeraclitusEngine {
                     let next = specialist::evaluate(&mut state, source_keys, &emit);
                     state.accumulated_usage = total_usage;
                     state.accumulated_tool_calls = total_tool_calls;
-                    save_checkpoint(&checkpoint_store, &mut state);
+                    save_orchestrated_checkpoint(&checkpoint_store, &mut state, &mut injections);
                     match next {
                         specialist::Next::Synthesize => {
                             verified_round = true;
@@ -2264,7 +2776,7 @@ impl HeraclitusEngine {
                             | ReorganizationAction::TerminateForBudget { .. }
                     )
                 {
-                    save_checkpoint(&checkpoint_store, &mut state);
+                    save_orchestrated_checkpoint(&checkpoint_store, &mut state, &mut injections);
                 }
 
                 match reorg_action {
@@ -2336,6 +2848,7 @@ impl HeraclitusEngine {
                                 &self.capabilities,
                                 &lease_manager,
                                 &checkpoint_store,
+                                &mut injections,
                                 stop,
                                 total_usage,
                                 total_tool_calls,
@@ -2356,9 +2869,9 @@ impl HeraclitusEngine {
                 if let Some(saved) = &mut state.workflow_checkpoint {
                     saved.current_root = None;
                     saved.accepted_workspace_fingerprint = None;
-                    save_checkpoint(&checkpoint_store, &mut state);
+                    save_orchestrated_checkpoint(&checkpoint_store, &mut state, &mut injections);
                 } else if ordinary_pro {
-                    save_checkpoint(&checkpoint_store, &mut state);
+                    save_orchestrated_checkpoint(&checkpoint_store, &mut state, &mut injections);
                 }
             }
 
@@ -2369,6 +2882,7 @@ impl HeraclitusEngine {
                     &self.capabilities,
                     &lease_manager,
                     &checkpoint_store,
+                    &mut injections,
                     TurnAbortReason::Interrupted,
                     total_usage,
                     total_tool_calls,
@@ -2407,6 +2921,7 @@ impl HeraclitusEngine {
                     &self.capabilities,
                     &lease_manager,
                     &checkpoint_store,
+                    &mut injections,
                     reason,
                     total_usage,
                     total_tool_calls,
@@ -2417,12 +2932,14 @@ impl HeraclitusEngine {
                 .await;
             }
 
-            if ordinary_boost && specialist::drain_updates(&mut state, &mut inject_rx) {
+            if ordinary_boost
+                && specialist::drain_updates(&mut state, &mut inject_rx, &mut injections)
+            {
                 specialist::request_revision(
                     &mut state,
                     "核验后收到新的用户要求，返回原专员处理。",
                 );
-                save_checkpoint(&checkpoint_store, &mut state);
+                save_orchestrated_checkpoint(&checkpoint_store, &mut state, &mut injections);
                 continue 'delivery;
             }
             transition_phase(
@@ -2458,6 +2975,7 @@ impl HeraclitusEngine {
                     &self.capabilities,
                     &lease_manager,
                     &checkpoint_store,
+                    &mut injections,
                     reason,
                     total_usage,
                     total_tool_calls,
@@ -2475,6 +2993,7 @@ impl HeraclitusEngine {
                     &self.capabilities,
                     &lease_manager,
                     &checkpoint_store,
+                    &mut injections,
                     TurnAbortReason::Interrupted,
                     total_usage,
                     total_tool_calls,
@@ -2484,12 +3003,14 @@ impl HeraclitusEngine {
                 )
                 .await;
             }
+            sync_wf_parent_usage(total_usage);
 
             if ordinary_boost
                 && specialist::close_updates(
                     &mut state,
                     &mut inject_rx,
                     self.injection_seal.as_ref(),
+                    &mut injections,
                 )
                 .await
             {
@@ -2499,7 +3020,7 @@ impl HeraclitusEngine {
                 );
                 state.accumulated_usage = total_usage;
                 state.accumulated_tool_calls = total_tool_calls;
-                save_checkpoint(&checkpoint_store, &mut state);
+                save_orchestrated_checkpoint(&checkpoint_store, &mut state, &mut injections);
                 continue 'delivery;
             }
             break 'delivery candidate;
@@ -2518,6 +3039,7 @@ impl HeraclitusEngine {
                 &self.capabilities,
                 &lease_manager,
                 &checkpoint_store,
+                &mut injections,
                 reason,
                 total_usage,
                 total_tool_calls,
@@ -2589,6 +3111,7 @@ impl HeraclitusEngine {
                 &self.capabilities,
                 &lease_manager,
                 &checkpoint_store,
+                &mut injections,
                 TurnAbortReason::VerificationFailed,
                 total_usage,
                 total_tool_calls,
@@ -2609,9 +3132,13 @@ impl HeraclitusEngine {
             "All verification and termination gates passed",
             &emit,
         );
+        let (wf_u, wf_c) = supervisor.take_workflow_usage();
+        total_usage += wf_u;
+        total_tool_calls += wf_c;
         state.accumulated_usage = total_usage;
         state.accumulated_tool_calls = total_tool_calls;
-        let final_checkpoint = save_checkpoint(&checkpoint_store, &mut state);
+        let final_checkpoint =
+            save_orchestrated_checkpoint(&checkpoint_store, &mut state, &mut injections);
 
         // Only the accepted synthesis can supply the main reply disclosure.
         // Never attach it to a worker report or the durable final candidate.
@@ -2620,6 +3147,7 @@ impl HeraclitusEngine {
         }
         emit(EventMsg::AgentMessage {
             message: candidate.answer_markdown.clone(),
+            role: None,
         });
         emit(EventMsg::TurnComplete {
             turn_id: run_id.clone(),
@@ -2944,6 +3472,8 @@ impl HeraclitusEngine {
             negative_memory: state.negative_memory.clone(),
             approval_policy: self.config.approval_policy,
             sandbox_policy: SandboxPolicy::ReadOnly,
+            allow_host_read: matches!(self.config.sandbox_policy, SandboxPolicy::DangerFullAccess)
+                && self.config.capability_policy.allow_workspace_read,
             capability_policy: self.config.observer_policy(allow_shell),
             truncation_policy: self.config.truncation_policy,
             verification_shell_policy: Some(ver_policy),
@@ -3226,6 +3756,8 @@ impl HeraclitusEngine {
             negative_memory: state.negative_memory.clone(),
             approval_policy: self.config.approval_policy,
             sandbox_policy: SandboxPolicy::ReadOnly,
+            allow_host_read: matches!(self.config.sandbox_policy, SandboxPolicy::DangerFullAccess)
+                && self.config.capability_policy.allow_workspace_read,
             capability_policy: self.config.observer_policy(false),
             truncation_policy: self.config.truncation_policy,
             verification_shell_policy: None,
@@ -3386,6 +3918,8 @@ fn build_dispatch_spec(
         negative_memory: state.negative_memory.clone(),
         approval_policy: config.approval_policy,
         sandbox_policy,
+        allow_host_read: matches!(config.sandbox_policy, SandboxPolicy::DangerFullAccess)
+            && config.capability_policy.allow_workspace_read,
         capability_policy,
         truncation_policy: config.truncation_policy,
         verification_shell_policy: None,
@@ -3412,7 +3946,7 @@ async fn next_supervisor_or_control(
     supervisor: &mut SubagentSupervisor,
     control_rx: &mut mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
 ) -> Option<SupervisorEvent> {
-    next_supervisor_or_control_with_inject(supervisor, control_rx, &mut None, None).await
+    next_supervisor_or_control_with_inject(supervisor, control_rx, &mut None, None, None).await
 }
 
 async fn next_supervisor_or_control_with_inject(
@@ -3420,6 +3954,7 @@ async fn next_supervisor_or_control_with_inject(
     control_rx: &mut mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
     inject_rx: &mut Option<mpsc::UnboundedReceiver<WorkInjection>>,
     mut state: Option<&mut SharedState>,
+    mut injections: Option<&mut InjectionTracker>,
 ) -> Option<SupervisorEvent> {
     let mut control_open = true;
     loop {
@@ -3446,21 +3981,61 @@ async fn next_supervisor_or_control_with_inject(
             }, if inject_rx.is_some() => {
                 match maybe_inj {
                     Some(inj) => {
+                        if let (Some(iid), Some(s)) = (inj.injection_id.as_deref(), state.as_deref())
+                            && s.consumed_injection_ids.iter().any(|existing| existing == iid)
+                        {
+                            continue;
+                        }
                         let text = format_injection_text(&inj);
-                        if let Some(session) = state.as_deref_mut().and_then(|s| s.boost.as_deref_mut()) {
-                            if inj.target_worker_id.as_deref().is_none_or(|target| target == session.worker_id) {
-                                supervisor.steer_work(Some(&session.worker_id), &text);
+                        if let Some(session) = state.as_deref().and_then(|s| s.boost.as_deref()) {
+                            if inj
+                                .target_worker_id
+                                .as_deref()
+                                .is_some_and(|target| target != session.worker_id)
+                            {
+                                continue;
+                            }
+                            let worker_id = session.worker_id.clone();
+                            if let (Some(iid), Some(s), Some(tracker)) = (
+                                inj.injection_id.as_deref(),
+                                state.as_deref_mut(),
+                                injections.as_deref_mut(),
+                            ) && !tracker.record_in_context(s, iid)
+                            {
+                                continue;
+                            }
+                            supervisor.steer_work(Some(&worker_id), &text);
+                            if let Some(session) =
+                                state.as_deref_mut().and_then(|s| s.boost.as_deref_mut())
+                            {
                                 session.steering.push(text);
                             }
-                        } else {
-                            if let Some(ref target) = inj.target_worker_id {
-                                supervisor.steer(target, text.clone());
-                            } else {
-                                supervisor.steer_all(&text);
+                        } else if let Some(ref target) = inj.target_worker_id {
+                            if !supervisor.steer(target, text) {
+                                continue;
                             }
+                            if let (Some(iid), Some(s), Some(tracker)) = (
+                                inj.injection_id.as_deref(),
+                                state.as_deref_mut(),
+                                injections.as_deref_mut(),
+                            ) {
+                                tracker.record_in_context(s, iid);
+                            }
+                        } else {
+                            if let (Some(iid), Some(s), Some(tracker)) = (
+                                inj.injection_id.as_deref(),
+                                state.as_deref_mut(),
+                                injections.as_deref_mut(),
+                            ) && !tracker.record_in_context(s, iid)
+                            {
+                                continue;
+                            }
+                            supervisor.steer_all(&text);
                             if let Some(state) = state.as_deref_mut() {
                                 let guidance = state.round_guidance.get_or_insert_with(String::new);
-                                if !guidance.is_empty() { guidance.push('\n'); }
+                                if !guidance.is_empty() {
+                                    guidance.push('\n');
+                                }
                                 guidance.push_str(&text);
                             }
                         }
@@ -3484,6 +4059,7 @@ async fn drain_supervisor_until_idle(
     workspace_root: &Path,
     control_rx: &mut mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
     inject_rx: &mut Option<mpsc::UnboundedReceiver<WorkInjection>>,
+    injections: &mut InjectionTracker,
     total_usage: &mut TokenUsage,
     total_tool_calls: &mut usize,
     emit: &impl Fn(EventMsg),
@@ -3491,9 +4067,14 @@ async fn drain_supervisor_until_idle(
 ) -> Option<(TurnAbortReason, String)> {
     let mut goal_stop = None;
     while supervisor.has_active_workers() {
-        let Some(evt) =
-            next_supervisor_or_control_with_inject(supervisor, control_rx, inject_rx, Some(state))
-                .await
+        let Some(evt) = next_supervisor_or_control_with_inject(
+            supervisor,
+            control_rx,
+            inject_rx,
+            Some(state),
+            Some(injections),
+        )
+        .await
         else {
             break;
         };
@@ -3796,6 +4377,18 @@ fn save_checkpoint(
     }).ok()
 }
 
+fn save_orchestrated_checkpoint(
+    store: &Option<CheckpointStore>,
+    state: &mut SharedState,
+    injections: &mut InjectionTracker,
+) -> Option<CheckpointMeta> {
+    let meta = save_checkpoint(store, state);
+    if let Some(ref saved) = meta {
+        injections.mark_delivered(saved.seq);
+    }
+    meta
+}
+
 async fn lock_workspace(
     leases: &WorkspaceLeaseManager,
     cancel: &CancellationToken,
@@ -4050,6 +4643,7 @@ async fn abort_run(
     capabilities: &CapabilityRegistry,
     lease_manager: &WorkspaceLeaseManager,
     checkpoint_store: &Option<CheckpointStore>,
+    injections: &mut InjectionTracker,
     stop: impl Into<RunStop>,
     usage: TokenUsage,
     tool_calls_count: usize,
@@ -4094,9 +4688,13 @@ async fn abort_run(
         &format!("Run aborted: {reason:?}"),
         emit,
     );
+    let (wf_u, wf_c) = supervisor.take_workflow_usage();
+    let mut usage = usage;
+    usage += wf_u;
+    let tool_calls_count = tool_calls_count + wf_c;
     state.accumulated_usage = usage;
     state.accumulated_tool_calls = tool_calls_count;
-    let final_checkpoint = save_checkpoint(checkpoint_store, &mut state);
+    let final_checkpoint = save_orchestrated_checkpoint(checkpoint_store, &mut state, injections);
     if let Some(message) = review.as_mut() {
         if final_checkpoint.is_none() {
             message.push_str("最终检查点写入失败，无法从本次停止位置恢复。");

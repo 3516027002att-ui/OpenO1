@@ -94,8 +94,7 @@ fn brand(root: &Root, width: f32, layout: Layout, inset: f32) -> El {
         )
 }
 
-pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) -> El {
-    let t = tokens::tokens();
+fn chrome_metrics(layout: Layout, insets: rune::ChromeInsets) -> (f32, f32, f32, bool) {
     let total = layout.left + layout.stage + layout.panel;
     // Size the two sides of the switcher independently. Caption buttons,
     // history, a long conversation title and badges must never move the tabs.
@@ -104,12 +103,29 @@ pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) ->
     } else {
         98.0 + insets.leading
     };
-    let center = layout.left + layout.stage * 0.5;
+    let center = if layout.swapped && layout.panel > 0.0 {
+        layout.left + layout.panel + layout.stage * 0.5
+    } else {
+        layout.left + layout.stage * 0.5
+    };
     let end = total - insets.trailing - 12.0;
     let compact = center - leading < 236.0 || end - center < 242.0;
     let tab = if compact { 66.0 } else { 88.0 };
+    // Clamp only when caption or leading chrome physically invades the switcher.
+    let center = if end - leading >= 2.0 * tab {
+        center.clamp(leading + tab, end - tab)
+    } else {
+        (leading + end) * 0.5
+    };
     let before = (center - leading - tab).max(0.0);
     let after = (end - center - tab).max(0.0);
+    (leading, before, after, compact)
+}
+
+pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) -> El {
+    let t = tokens::tokens();
+    let (leading, before, after, compact) = chrome_metrics(layout, insets);
+    let tab = if compact { 66.0 } else { 88.0 };
     let history = &root.ui.shell.history;
     let epoch = root.app.conn.daemon_generation;
     let has_history = history.can_travel(false, epoch) || history.can_travel(true, epoch);
@@ -139,7 +155,13 @@ pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) ->
             });
         }
     }
-    let branch_on_right = before < if has_history { 112.0 } else { 50.0 };
+    let chrome_on_right = layout.left == 0.0 && after >= 64.0;
+    let chrome_on_left = layout.left == 0.0 && !chrome_on_right;
+    let panel_on_left = after < if chrome_on_right { 102.0 } else { 38.0 };
+    let mut space = after
+        - if panel_on_left { 0.0 } else { 42.0 }
+        - if chrome_on_right { 64.0 } else { 0.0 };
+    let branch_on_right = before < if has_history { 112.0 } else { 50.0 } && space >= 32.0;
     if !branch_on_right {
         left = left.child(crate::ui::stage::context(root));
     }
@@ -152,23 +174,22 @@ pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) ->
         .items_center()
         .gap(4.0)
         .child(el().grow(1.0).min_w(0.0));
-    let mut space = after - 42.0;
-    if layout.left == 0.0 {
-        space -= 64.0;
-    }
     if in_chat {
         if branch_on_right {
             right = right.child(crate::ui::stage::branch_button(root));
             space -= 32.0;
         }
         if root.app.prefs.compress_collapsed {
-            right = right.child(
-                icons::button("chevron-left", "展开压缩导航", |root| {
-                    root.app.prefs.compress_collapsed = false
-                })
-                .key("stage-navigation"),
-            );
-            space -= 32.0;
+            let expand_nav = icons::button("chevron-left", "展开压缩导航", |root| {
+                root.app.prefs.compress_collapsed = false
+            })
+            .key("stage-navigation");
+            if space >= 32.0 {
+                right = right.child(expand_nav);
+                space -= 32.0;
+            } else {
+                left = left.child(expand_nav);
+            }
         }
         if space >= 36.0 && (space >= 68.0 || root.app.visible_approvals().is_empty()) {
             right = right.child(
@@ -217,17 +238,20 @@ pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) ->
         }
     }
     if layout.left == 0.0 {
-        right = right
-            .child(if root.app.nav.screen == Screen::Work {
-                icons::control("compose", "新建任务", true)
-                    .key("chrome-compose")
-                    .on_press(new_work)
-            } else {
-                icons::button("compose", "新对话", new_chat).key("chrome-compose")
-            })
-            .child(
-                icons::button("settings", "偏好设置", preferences_menu).key("chrome-preferences"),
-            );
+        let compose = if root.app.nav.screen == Screen::Work {
+            icons::control("compose", "新建任务", true)
+                .key("chrome-compose")
+                .on_press(new_work)
+        } else {
+            icons::button("compose", "新对话", new_chat).key("chrome-compose")
+        };
+        let prefs =
+            icons::button("settings", "偏好设置", preferences_menu).key("chrome-preferences");
+        if chrome_on_left {
+            left = left.child(compose).child(prefs);
+        } else {
+            right = right.child(compose).child(prefs);
+        }
     }
     let label = if closed {
         "打开工作面板"
@@ -271,6 +295,11 @@ pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) ->
                 .color(t.text_secondary),
         );
     }
+    let (left, right) = if panel_on_left {
+        (left.child(panel), right)
+    } else {
+        (left, right.child(panel))
+    };
     let nav = row()
         .key("stage-header")
         .h_full()
@@ -279,7 +308,7 @@ pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) ->
         .min_w(0.0)
         .child(left)
         .child(crate::ui::stage::mode_switch(root, tab, compact))
-        .child(right.child(panel));
+        .child(right);
     row()
         .key("chrome")
         .w_full()
@@ -347,12 +376,9 @@ pub(super) fn popup(
     }
     popup = match menu {
         Menu::Preferences if layout.left > 0.0 => popup.pin(Some(10.0), None, None, Some(52.0)),
-        Menu::Preferences => popup.pin(
-            None,
-            Some(tokens::CHROME_H),
-            Some(insets.trailing + 10.0),
-            None,
-        ),
+        Menu::Preferences => popup
+            .anchored_fit("chrome-preferences", rune::Side::Bottom, rune::Align::End, 4.0)
+            .focus_return("chrome-preferences"),
         Menu::Scope => popup
             .anchored_fit("sidebar-filter", rune::Side::Bottom, rune::Align::End, 4.0)
             .focus_return("sidebar-filter"),

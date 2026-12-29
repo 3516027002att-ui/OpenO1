@@ -10,7 +10,9 @@
 //!   cursor back to the adapter, which re-fetches REST snapshots first.
 
 use crate::api::dto::{DaemonEventEnvelope, EventMsg};
-use crate::app::state::{AppState, ConnPhase, LiveTurn, StoppedReply, ToastKind, ToolCallView};
+use crate::app::state::{
+    AppState, ConnPhase, LiveSegment, LiveTurn, StoppedReply, ToastKind, ToolCallView,
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EventOutcome {
@@ -87,6 +89,28 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
         // ---- global control events ------------------------------------------------
         EventMsg::ResyncRequired { .. } => unreachable!("handled before ordinary event ordering"),
         EventMsg::PanelRequested { title, content } => state.queue_panel(scope, title, content),
+        EventMsg::OpenUiUpdated {
+            doc_id,
+            surface,
+            revision,
+            ..
+        } => {
+            state
+                .openui
+                .note_remote_update(doc_id.clone(), revision, scope.chat_id.clone());
+            if surface == "canvas" && (for_active_chat || scope.work_id.is_some()) {
+                state.openui.active_canvas_doc = Some(doc_id);
+            }
+        }
+        EventMsg::OpenUiStateChanged {
+            doc_id,
+            revision,
+            state_json,
+        } => {
+            state
+                .openui
+                .apply_state_snapshot(&doc_id, revision, state_json);
+        }
         EventMsg::ShutdownComplete => {
             state.conn.phase = ConnPhase::Offline;
             state.conn.last_error = Some(crate::api::error::ConnectionIssue::Missing);
@@ -127,12 +151,9 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
                     run.status = parsed;
                 }
             }
-            if status == "failed" {
-                state.toast(
-                    ToastKind::Error,
-                    format!("Dream 运行失败：{}", summary.unwrap_or_default()),
-                );
-            }
+            // Background Dream failures surface silently in Settings / Dream status
+            // instead of firing intrusive Error Toasts every cycle.
+            let _ = summary;
         }
         EventMsg::Warning { message } => state.toast(ToastKind::Warning, message),
         EventMsg::Error { message } => state.toast(ToastKind::Error, message),
@@ -166,15 +187,83 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
                     if let Some(pending) = &mut state.works.pending_start {
                         pending.observe(wid, &scope, seq, &other);
                     }
-                    if state.works.selected.is_none() && state.works.transcript.for_task(wid) {
-                        state.works.transcript.observe_parked(&scope, &other);
-                    }
                 }
                 if for_work_project && !wid.is_empty()
                     && (state.work_chat_filter().is_none() || for_active_chat)
                 {
                     if state.works.selected.as_deref() == Some(wid) {
                         state.works.transcript.observe(&scope, seq, &other);
+                    } else {
+                        let slot = match &other {
+                            EventMsg::TurnStarted { .. }
+                            | EventMsg::AgentMessageDelta { .. }
+                            | EventMsg::AgentReasoningDelta { .. }
+                            | EventMsg::AgentReasoning { .. }
+                            | EventMsg::TokenCount(_)
+                            | EventMsg::PlanUpdate(_)
+                            | EventMsg::ToolCallBegin { .. } => {
+                                Some(state.works.active_cache.entry_mut(wid))
+                            }
+                            EventMsg::WorkContextStats(_) => scope
+                                .worker_id
+                                .is_none()
+                                .then(|| state.works.active_cache.entry_mut(wid)),
+                            EventMsg::ToolCallEnd { .. }
+                            | EventMsg::TurnComplete { .. }
+                            | EventMsg::TurnAborted { .. } => {
+                                state.works.active_cache.get_mut(wid)
+                            }
+                            _ => None,
+                        };
+                        if let Some(slot) = slot {
+                            slot.transcript.observe(&scope, seq, &other);
+                            match &other {
+                                EventMsg::TokenCount(usage) => {
+                                    let cur = slot.live_usage.get_or_insert_default();
+                                    cur.input_tokens =
+                                        cur.input_tokens.saturating_add(usage.input_tokens);
+                                    cur.output_tokens =
+                                        cur.output_tokens.saturating_add(usage.output_tokens);
+                                    cur.cached_input_tokens = cur
+                                        .cached_input_tokens
+                                        .saturating_add(usage.cached_input_tokens);
+                                    cur.total_tokens =
+                                        cur.total_tokens.saturating_add(usage.display_total());
+                                }
+                                EventMsg::WorkContextStats(stats) if scope.worker_id.is_none() => {
+                                    slot.context_stats = Some(stats.clone());
+                                }
+                                EventMsg::PlanUpdate(plan) => {
+                                    slot.plan = plan.plan.clone();
+                                    slot.plan_explanation = plan.explanation.clone();
+                                }
+                                EventMsg::ToolCallBegin {
+                                    call_id,
+                                    tool_name,
+                                    arguments_preview,
+                                } => {
+                                    let summary = crate::app::work::summarize_tool_args(
+                                        tool_name,
+                                        arguments_preview,
+                                    );
+                                    slot.insert_tool(crate::app::work::ActiveToolCall {
+                                        call_id: call_id.clone(),
+                                        worker_id: scope.worker_id.clone(),
+                                        tool_name: tool_name.clone(),
+                                        summary,
+                                        started_at: std::time::Instant::now(),
+                                    });
+                                }
+                                EventMsg::ToolCallEnd { call_id, .. } => {
+                                    slot.remove_tool(scope.worker_id.clone(), call_id);
+                                }
+                                EventMsg::TurnComplete { .. } | EventMsg::TurnAborted { .. } => {
+                                    slot.active_tools.clear();
+                                }
+                                _ => {}
+                            }
+                            state.works.active_cache.recompute_bytes();
+                        }
                     }
                     apply_work_event(state, wid, seq, ts_ms, scope.worker_id, other);
                 }
@@ -211,6 +300,91 @@ fn ensure_live(state: &mut AppState) -> &mut LiveTurn {
     state.chat.live.as_mut().expect("live turn just created")
 }
 
+fn push_live_text_delta(live: &mut LiveTurn, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    if let Some(LiveSegment::Text {
+        end,
+        finalized: false,
+        role: openo1_protocol::TimelineTextRole::Body,
+        ..
+    }) = live.segments.last_mut()
+    {
+        live.message.push_str(delta);
+        *end = live.message.len();
+    } else {
+        if !live.message.is_empty() {
+            live.message.push_str("\n\n");
+        }
+        let start = live.message.len();
+        live.message.push_str(delta);
+        let end = live.message.len();
+        live.segments.push(LiveSegment::Text {
+            start,
+            end,
+            finalized: false,
+            role: openo1_protocol::TimelineTextRole::Body,
+        });
+    }
+}
+
+fn finalize_live_text(live: &mut LiveTurn, message: &str, role: openo1_protocol::TimelineTextRole) {
+    if message.trim().is_empty() {
+        return;
+    }
+    if role != openo1_protocol::TimelineTextRole::Milestone
+        && let Some(LiveSegment::Text {
+            start,
+            end,
+            finalized,
+            role: prev_role,
+        }) = live.segments.last_mut()
+    {
+        if !*finalized && *prev_role == openo1_protocol::TimelineTextRole::Body {
+            live.message.truncate(*start);
+            live.message.push_str(message);
+            *end = live.message.len();
+            *finalized = true;
+            *prev_role = role;
+            return;
+        }
+        if *prev_role == role && live.message.get(*start..*end) == Some(message) {
+            return;
+        }
+    }
+    if !live.message.is_empty() {
+        live.message.push_str("\n\n");
+    }
+    let start = live.message.len();
+    live.message.push_str(message);
+    let end = live.message.len();
+    live.segments.push(LiveSegment::Text {
+        start,
+        end,
+        finalized: true,
+        role,
+    });
+}
+
+fn push_live_tool_call(live: &mut LiveTurn, call: ToolCallView) {
+    if let Some(LiveSegment::Text { finalized, .. }) = live.segments.last_mut() {
+        *finalized = true;
+    }
+    let index = live.tool_calls.len();
+    live.tool_calls.push(call);
+    if let Some(LiveSegment::Tools { end, .. }) = live.segments.last_mut()
+        && *end == index
+    {
+        *end = index + 1;
+    } else {
+        live.segments.push(LiveSegment::Tools {
+            start: index,
+            end: index + 1,
+        });
+    }
+}
+
 fn apply_chat_event(state: &mut AppState, event: EventMsg) {
     match event {
         EventMsg::TurnStarted { turn_id } => {
@@ -224,8 +398,10 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
             // placeholder for that ID must not shadow the actual stream.
             drop(state.chat.recent_reasoning.take_prefix(&turn_id));
             if !state.chat.provisional_turn
-                && state.chat.live.as_ref().and_then(|live| live.turn_id.as_ref()) == Some(&turn_id)
+                && let Some(live) = state.chat.live.as_mut()
+                && live.turn_id.as_ref() == Some(&turn_id)
             {
+                live.started_at.get_or_insert_with(std::time::Instant::now);
                 return;
             }
             state.chat.forget_live();
@@ -233,6 +409,7 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
             state.chat.live = Some(LiveTurn {
                 turn_id: Some(turn_id),
                 active: true,
+                started_at: Some(std::time::Instant::now()),
                 ..Default::default()
             });
         }
@@ -240,16 +417,27 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
             ensure_live(state).model = Some(model);
         }
         EventMsg::AgentMessageDelta { delta } => {
-            ensure_live(state).message.push_str(&delta);
+            push_live_text_delta(ensure_live(state), &delta);
         }
         EventMsg::AgentReasoningDelta { delta } => {
-            ensure_live(state).reasoning.append(&delta);
-        }
-        EventMsg::AgentMessage { message } => {
-            // Tool steps also emit full messages. They do not append a node.
             let live = ensure_live(state);
+            live.step_has_reasoning_delta = true;
+            live.reasoning.append(&delta);
+        }
+        EventMsg::AgentReasoning { text } if !text.trim().is_empty() => {
+            let live = ensure_live(state);
+            if !std::mem::take(&mut live.step_has_reasoning_delta) {
+                live.reasoning.append(&text);
+            }
             live.reasoning.end_step();
-            live.message = message;
+        }
+        EventMsg::AgentMessage { message, role } => {
+            // Tool steps also emit full messages. Finalize only the active segment
+            // so earlier prose stays interleaved with its preceding tool groups.
+            let live = ensure_live(state);
+            live.step_has_reasoning_delta = false;
+            live.reasoning.end_step();
+            finalize_live_text(live, &message, role.unwrap_or_default());
         }
         EventMsg::ToolCallBegin {
             call_id,
@@ -258,12 +446,15 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
         } => {
             let live = ensure_live(state);
             if !live.tool_calls.iter().any(|t| t.call_id == call_id) {
-                live.tool_calls.push(ToolCallView {
-                    call_id,
-                    tool_name,
-                    arguments_preview,
-                    ..Default::default()
-                });
+                push_live_tool_call(
+                    live,
+                    ToolCallView {
+                        call_id,
+                        tool_name,
+                        arguments_preview,
+                        ..Default::default()
+                    },
+                );
             }
         }
         EventMsg::ToolCallEnd {
@@ -274,6 +465,7 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
             output_preview,
         } => {
             let live = ensure_live(state);
+            live.step_has_reasoning_delta = false;
             live.reasoning.end_step();
             if let Some(call) = live.tool_calls.iter_mut().find(|t| t.call_id == call_id) {
                 call.success = Some(success);
@@ -281,11 +473,17 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
                 call.output_preview = Some(output_preview);
             } else {
                 // Connecting during a call may only deliver the completion.
-                live.tool_calls.push(ToolCallView {
-                    call_id, tool_name, arguments_preview: String::new(),
-                    success: Some(success), duration_ms: Some(duration_ms),
-                    output_preview: Some(output_preview),
-                });
+                push_live_tool_call(
+                    live,
+                    ToolCallView {
+                        call_id,
+                        tool_name,
+                        arguments_preview: String::new(),
+                        success: Some(success),
+                        duration_ms: Some(duration_ms),
+                        output_preview: Some(output_preview),
+                    },
+                );
             }
         }
         EventMsg::TokenCount(usage) => {
@@ -305,6 +503,11 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
                 state.chat.recent_reasoning.join_tail(&turn_id, &mut live.reasoning);
                 live.turn_id.get_or_insert_with(|| turn_id.clone());
                 live.active = false;
+                if live.elapsed_ms.is_none() {
+                    live.elapsed_ms = live
+                        .started_at
+                        .map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
+                }
                 state.chat.provisional_turn = false;
             } else {
                 state.chat.recent_reasoning.seal();
@@ -323,7 +526,7 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
             if let Some(live) = state.chat.live.as_mut() {
                 live.final_reply = last_agent_message.as_deref().is_some_and(|m| !m.trim().is_empty());
                 if let Some(message) = last_agent_message {
-                    live.message = message;
+                    finalize_live_text(live, &message, openo1_protocol::TimelineTextRole::Body);
                 }
                 live.usage = usage;
                 // The persisted ChatNodeUpdated event schedules one refresh.
@@ -354,13 +557,13 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
                 state.chat.recent_reasoning.join_tail(&turn_id, &mut live.reasoning);
                 state.chat.stopped = Some(StoppedReply {
                     turn_id, reason, message: live.message, tool_calls: live.tool_calls,
-                    reasoning: live.reasoning,
+                    reasoning: live.reasoning, segments: live.segments,
                 });
                 state.chat.provisional_turn = false;
             } else {
                 drop(state.chat.recent_reasoning.take_prefix(&turn_id));
                 // A late subscriber has no matching body to attach a marker to.
-                let stopped = StoppedReply { turn_id, reason, message: String::new(), tool_calls: Vec::new(), reasoning: Default::default() };
+                let stopped = StoppedReply { turn_id, reason, message: String::new(), tool_calls: Vec::new(), reasoning: Default::default(), segments: Vec::new() };
                 state.toast(ToastKind::Info, stopped.label());
             }
             state.chat.stale = true;
@@ -388,6 +591,9 @@ fn apply_work_event(state: &mut AppState, work_id: &str, seq: u64, ts_ms: u64, w
         }
         EventMsg::TurnStarted { .. } => state.works.refresh.changed(),
         EventMsg::TurnComplete { .. } | EventMsg::TurnAborted { .. } => {
+            if state.works.selected.as_deref() == Some(work_id) {
+                state.works.active_tools.clear();
+            }
             state.works.refresh.finished_turn(work_id);
         }
         EventMsg::OrchestrationPhaseChanged { run_id, reason, .. }
@@ -402,13 +608,34 @@ fn apply_work_event(state: &mut AppState, work_id: &str, seq: u64, ts_ms: u64, w
         }
         _ if state.works.selected.as_deref() != Some(work_id) => {}
         EventMsg::TokenCount(usage) => state.works.observe_usage(usage),
-        EventMsg::ToolCallBegin { tool_name, arguments_preview, .. }
-            if crate::app::work::is_shell(&tool_name) => {
-            state.works.command_events.push(crate::app::work::CommandEvent {
-                seq, ts_ms, worker_id, name: tool_name, preview: arguments_preview, result: None,
-            });
+        EventMsg::WorkContextStats(stats) if worker_id.is_none() => {
+            state.works.context_stats = Some(stats);
         }
-        EventMsg::ToolCallEnd { tool_name, success, duration_ms, output_preview, .. } => {
+        EventMsg::ToolCallBegin { call_id, tool_name, arguments_preview } => {
+            let summary = crate::app::work::summarize_tool_args(&tool_name, &arguments_preview);
+            if state.works.active_tools.len() >= 32
+                && let Some(first_key) = state.works.active_tools.keys().next().cloned()
+            {
+                state.works.active_tools.remove(&first_key);
+            }
+            state.works.active_tools.insert(
+                (worker_id.clone(), call_id.clone()),
+                crate::app::work::ActiveToolCall {
+                    call_id,
+                    worker_id: worker_id.clone(),
+                    tool_name: tool_name.clone(),
+                    summary,
+                    started_at: std::time::Instant::now(),
+                },
+            );
+            if crate::app::work::is_shell(&tool_name) {
+                state.works.command_events.push(crate::app::work::CommandEvent {
+                    seq, ts_ms, worker_id, name: tool_name, preview: arguments_preview, result: None,
+                });
+            }
+        }
+        EventMsg::ToolCallEnd { call_id, tool_name, success, duration_ms, output_preview } => {
+            state.works.active_tools.remove(&(worker_id.clone(), call_id));
             if crate::app::work::is_shell(&tool_name) {
                 state.works.command_events.push(crate::app::work::CommandEvent {
                     seq, ts_ms, worker_id, name: tool_name.clone(), preview: output_preview.clone(),
@@ -805,7 +1032,7 @@ mod tests {
         let mut state = AppState::default();
         apply_chat_event(&mut state, EventMsg::TurnStarted { turn_id: "t".into() });
         for text in ["tool step one", "tool step two"] {
-            apply_chat_event(&mut state, EventMsg::AgentMessage { message: text.into() });
+            apply_chat_event(&mut state, EventMsg::AgentMessage { message: text.into(), role: None });
             assert!(!state.chat.stale);
         }
         apply_chat_event(&mut state, EventMsg::TurnAborted {
@@ -872,9 +1099,9 @@ mod tests {
             reply.role = ChatRole::Assistant;
             reply.metadata = serde_json::json!({"turn_id": "t"});
             let mut wire = serde_json::to_value(&reply).unwrap();
-            wire["reasoning_text"] = serde_json::json!("legacy");
+            wire["reasoning_text"] = serde_json::json!("persisted");
             let reply: crate::api::dto::ChatNode = serde_json::from_value(wire).unwrap();
-            assert!(reply.reasoning_text.is_none());
+            assert_eq!(reply.reasoning_text.as_deref(), Some("persisted"));
             let page = ChatNodeWindow {
                 chat_id: "a".into(), branch_id: "main".into(), nodes: vec![reply],
                 total_in_lineage: 1, has_more_before: false, has_more_after: false,
@@ -914,7 +1141,7 @@ mod tests {
         };
         for id in ["A", "B"] {
             emit(&mut state, id, EventMsg::AgentReasoningDelta { delta: "private".into() });
-            emit(&mut state, id, EventMsg::AgentMessage { message: "work only".into() });
+            emit(&mut state, id, EventMsg::AgentMessage { message: "work only".into(), role: None });
             for success in [true, false] {
                 emit(&mut state, id, EventMsg::ToolCallEnd {
                     call_id: "reused".into(), tool_name: "list_dir".into(),
@@ -950,7 +1177,9 @@ mod tests {
         });
         assert!(state.chat.inbox.refresh && state.chat.inbox.notes.is_empty());
         state.works.select("B".into());
-        assert!(state.works.plan.is_empty() && state.works.evidence.is_empty());
+        assert_eq!(state.works.plan.len(), 1);
+        assert_eq!(state.works.plan[0].step, "B");
+        assert!(state.works.evidence.is_empty());
         assert!(state.works.tool_receipts.is_empty());
     }
 
@@ -999,5 +1228,67 @@ mod tests {
         assert!(outcome.reconnect_required);
         assert_eq!(state.conn.applied_seq, 10);
         assert!(state.toasts.is_empty());
+    }
+
+    #[test]
+    fn accepted_turn_keeps_timer_and_interleaves_prose_and_tools_in_order() {
+        use crate::api::dto::SendMessageResponse;
+        use crate::app::apply;
+        use crate::app::window::fixture_node;
+
+        let mut state = AppState::default();
+        state.chat.select(Some("c1".into()), Some("main".into()));
+        let turn_gen = state.chat.turn_generation;
+        apply::accepted_turn(
+            &mut state,
+            SendMessageResponse {
+                chat_id: "c1".into(),
+                chat_title: None,
+                turn_id: "t1".into(),
+                user_node: fixture_node(0),
+                memory_snapshot_version: 0,
+            },
+            turn_gen,
+        );
+        assert!(state.chat.live.as_ref().unwrap().started_at.is_some());
+
+        apply_chat_event(&mut state, EventMsg::TurnStarted { turn_id: "t1".into() });
+        assert!(state.chat.live.as_ref().unwrap().started_at.is_some());
+
+        apply_chat_event(&mut state, EventMsg::AgentMessageDelta { delta: "先看".into() });
+        apply_chat_event(&mut state, EventMsg::AgentMessage { message: "先看根目录。".into(), role: None });
+        apply_chat_event(&mut state, EventMsg::ToolCallBegin {
+            call_id: "call_1".into(),
+            tool_name: "list_dir".into(),
+            arguments_preview: "C:\\".into(),
+        });
+        apply_chat_event(&mut state, EventMsg::ToolCallEnd {
+            call_id: "call_1".into(),
+            tool_name: "list_dir".into(),
+            success: true,
+            duration_ms: 12,
+            output_preview: "ok".into(),
+        });
+        apply_chat_event(&mut state, EventMsg::AgentMessageDelta { delta: "再查".into() });
+        apply_chat_event(&mut state, EventMsg::AgentMessage { message: "再查子目录。".into(), role: None });
+        apply_chat_event(&mut state, EventMsg::ToolCallBegin {
+            call_id: "call_2".into(),
+            tool_name: "list_dir".into(),
+            arguments_preview: "D:\\".into(),
+        });
+        apply_chat_event(&mut state, EventMsg::TurnComplete {
+            turn_id: "t1".into(),
+            last_agent_message: Some("已完成汇总。".into()),
+            usage: Default::default(),
+            tool_calls_count: 2,
+        });
+
+        let live = state.chat.live.as_ref().unwrap();
+        assert_eq!(live.segments.len(), 5);
+        assert!(matches!(live.segments[0], LiveSegment::Text { start, end, finalized: true, .. } if &live.message[start..end] == "先看根目录。"));
+        assert_eq!(live.segments[1], LiveSegment::Tools { start: 0, end: 1 });
+        assert!(matches!(live.segments[2], LiveSegment::Text { start, end, finalized: true, .. } if &live.message[start..end] == "再查子目录。"));
+        assert_eq!(live.segments[3], LiveSegment::Tools { start: 1, end: 2 });
+        assert!(matches!(live.segments[4], LiveSegment::Text { start, end, finalized: true, .. } if &live.message[start..end] == "已完成汇总。"));
     }
 }

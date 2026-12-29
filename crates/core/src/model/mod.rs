@@ -333,6 +333,8 @@ pub enum ModelError {
     Http(#[source] reqwest::Error),
     #[error("api error ({status}): {message}")]
     Api { status: u16, message: String },
+    #[error("stream parse error: {}", Self::TRUNCATED)]
+    Truncated { usage: Option<TokenUsage> },
     #[error("stream parse error: {0}")]
     Parse(String),
     #[error("request cancelled")]
@@ -375,6 +377,7 @@ impl ModelError {
                 ..
             } => "模型服务未接受请求，请检查接口、模型名称和请求参数",
             Self::Api { .. } => "模型服务返回错误，请稍后重试",
+            Self::Truncated { .. } => Self::TRUNCATED,
             Self::Parse(message) => match message.as_str() {
                 Self::EMPTY => Self::EMPTY,
                 Self::BAD_TOOL => Self::BAD_TOOL,
@@ -384,6 +387,22 @@ impl ModelError {
                 _ => "模型响应格式异常，请检查接口格式或重试",
             },
         }
+    }
+
+    pub fn truncated_usage(&self) -> Option<TokenUsage> {
+        match self {
+            Self::Truncated { usage } => *usage,
+            _ => None,
+        }
+    }
+
+    pub fn is_truncated(&self) -> bool {
+        matches!(self, Self::Truncated { .. })
+            || matches!(self, Self::Parse(msg) if msg == Self::TRUNCATED)
+    }
+
+    pub fn truncated(usage: Option<TokenUsage>) -> Self {
+        Self::Truncated { usage }
     }
 
     fn invalid_tool() -> Self {

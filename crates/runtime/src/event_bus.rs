@@ -29,6 +29,7 @@ const EVENT_WRITE_GAP: &str = "durable event log write failed; refresh snapshots
 
 /// Callback invoked for every `EventMsg` passing through [`EventBus::spawn_event_bridge`].
 pub type EventObserver = Box<dyn FnMut(&EventMsg) + Send + 'static>;
+pub(crate) type ScopedEventObserver = Box<dyn FnMut(&EventScope, &EventMsg) + Send + 'static>;
 
 /// Subscription / replay scope filter matching `GET /v1/events?project_id=&chat_id=&work_id=`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,9 +220,7 @@ impl RingState {
             self.ring.pop_front();
             self.evicted_any = true;
         }
-        let replay = if self.temporary(env.scope.chat_id.as_deref())
-            || matches!(env.event, EventMsg::AgentReasoningDelta { .. })
-        {
+        let replay = if self.temporary(env.scope.chat_id.as_deref()) {
             Self::live_only_marker(&env)
         } else {
             Arc::clone(&env)
@@ -457,6 +456,19 @@ impl EventBus {
 
     /// Synchronously publishes a non-durable (or callback-originated) event into the ring and broadcast.
     pub fn publish_ephemeral(&self, scope: EventScope, event: EventMsg) -> DaemonEventEnvelope {
+        if matches!(&event, EventMsg::AgentReasoningDelta { delta } if delta.is_empty()) {
+            let latest_seq = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .latest_seq;
+            return DaemonEventEnvelope {
+                seq: latest_seq,
+                ts_ms: now_epoch_ms(),
+                scope,
+                event,
+            };
+        }
         let state = self
             .state
             .lock()
@@ -700,7 +712,7 @@ impl EventBus {
                         if !filter.matches_envelope(env) {
                             continue;
                         }
-                        if matches!(env.event, EventMsg::AgentReasoningDelta { .. }) {
+                        if matches!(&env.event, EventMsg::AgentReasoningDelta { delta } if delta.is_empty()) {
                             return Ok(live_only_gap(ring_start));
                         }
                         if out.len() >= max_limit {
@@ -764,10 +776,9 @@ impl EventBus {
                         .take(max_limit + 1)
                         .cloned()
                         .collect();
-                    if ring_tail
-                        .iter()
-                        .any(|env| matches!(env.event, EventMsg::AgentReasoningDelta { .. }))
-                    {
+                    if ring_tail.iter().any(|env| {
+                        matches!(&env.event, EventMsg::AgentReasoningDelta { delta } if delta.is_empty())
+                    }) {
                         return Ok(live_only_gap(ring_start));
                     }
                     ReplayDecision::NeedSqlite {
@@ -921,14 +932,21 @@ impl EventBus {
         approval_broker: Arc<ApprovalBroker>,
         on_event: Option<EventObserver>,
     ) -> (mpsc::UnboundedSender<Event>, tokio::task::JoinHandle<()>) {
-        self.spawn_tracked_event_bridge(base_scope, approval_broker, on_event, None)
+        self.spawn_tracked_event_bridge(
+            base_scope,
+            approval_broker,
+            on_event.map(|mut cb| {
+                Box::new(move |_: &EventScope, msg: &EventMsg| cb(msg)) as ScopedEventObserver
+            }),
+            None,
+        )
     }
 
     pub(crate) fn spawn_tracked_event_bridge(
         self: &Arc<Self>,
         base_scope: EventScope,
         approval_broker: Arc<ApprovalBroker>,
-        mut on_event: Option<EventObserver>,
+        mut on_event: Option<ScopedEventObserver>,
         permit: Option<TaskPermit>,
     ) -> (mpsc::UnboundedSender<Event>, tokio::task::JoinHandle<()>) {
         let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
@@ -951,8 +969,9 @@ impl EventBus {
                         None => break,
                     }
                 };
+                let scope = resolve_event_scope(&base_scope, &ev);
                 if let Some(ref mut cb) = on_event {
-                    cb(&ev.msg);
+                    cb(&scope, &ev.msg);
                 }
                 match &ev.msg {
                     EventMsg::ApprovalRequested {
@@ -978,22 +997,6 @@ impl EventBus {
                     // produce a terminal approval receipt.
                     EventMsg::ApprovalResolved { .. } => {}
                     _ => {
-                        let mut scope = base_scope.clone();
-                        if let EventMsg::WorkerLifecycle { worker_id, .. } = &ev.msg {
-                            scope.worker_id = Some(worker_id.clone());
-                        } else if scope.worker_id.is_none()
-                            && matches!(ev.msg, EventMsg::ToolCallBegin { .. }
-                                | EventMsg::ToolCallEnd { .. } | EventMsg::PlanUpdate(_))
-                            && let Some(work) = scope.work_id.as_deref()
-                            && let Some(worker) = ev.id.strip_prefix(work)
-                                .and_then(|suffix| suffix.strip_prefix(':'))
-                                .filter(|worker| !worker.trim().is_empty())
-                        {
-                            // WorkerSupervisor sends tool/plan events through
-                            // ChannelEventEmitter with submission_id=run:worker.
-                            // A bare run ID belongs to the solo Work agent.
-                            scope.worker_id = Some(worker.to_owned());
-                        }
                         bus.publish(scope, ev.msg).await;
                     }
                 }
@@ -1014,6 +1017,34 @@ impl EventBus {
         });
         (tx, drained)
     }
+}
+
+fn resolve_event_scope(base_scope: &EventScope, ev: &Event) -> EventScope {
+    let mut scope = base_scope.clone();
+    if let EventMsg::WorkerLifecycle { worker_id, .. } = &ev.msg {
+        scope.worker_id = Some(worker_id.clone());
+    } else if scope.worker_id.is_none()
+        && matches!(
+            ev.msg,
+            EventMsg::ToolCallBegin { .. }
+                | EventMsg::ToolCallEnd { .. }
+                | EventMsg::PlanUpdate(_)
+                | EventMsg::AgentReasoning { .. }
+                | EventMsg::WorkContextStats(_)
+        )
+        && let Some(work) = scope.work_id.as_deref()
+        && let Some(worker) = ev
+            .id
+            .strip_prefix(work)
+            .and_then(|suffix| suffix.strip_prefix(':'))
+            .filter(|worker| !worker.trim().is_empty())
+    {
+        // WorkerSupervisor sends tool/plan events through
+        // ChannelEventEmitter with submission_id=run:worker.
+        // A bare run ID belongs to the solo Work agent.
+        scope.worker_id = Some(worker.to_owned());
+    }
+    scope
 }
 
 // Separate from the broker's recent-decision cache. Normal traffic cannot
@@ -1376,7 +1407,7 @@ mod tests {
             (work.id.clone(), EventMsg::AgentMessageDelta { delta: "partial".into() }),
             (format!("{}:reader", work.id), tool()),
             (work.id.clone(), tool()),
-            (work.id.clone(), EventMsg::AgentMessage { message: "public".into() }),
+            (work.id.clone(), EventMsg::AgentMessage { message: "public".into(), role: None }),
         ] {
             tx.send(Event { id, msg }).unwrap();
         }
@@ -1385,7 +1416,7 @@ mod tests {
         let page = storage.works().work_history(&work.id, None, 2).await.unwrap();
         assert_eq!(page.events.len(), 2);
         assert!(page.events[0].worker_id.is_none());
-        assert!(matches!(&page.events[1].kind, WorkHistoryKind::AgentMessage { message } if message == "public"));
+        assert!(matches!(&page.events[1].kind, WorkHistoryKind::AgentMessage { message, .. } if message == "public"));
         let prior = storage.works().work_history(&work.id, page.next_before, 2).await.unwrap();
         assert_eq!(prior.events.len(), 1);
         assert_eq!(prior.events[0].worker_id.as_deref(), Some("reader"));
@@ -1513,25 +1544,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reasoning_is_live_only_for_ring_and_sqlite_prefix_without_cross_scope_gaps() {
+    async fn reasoning_replays_from_ring_for_normal_chats_and_stays_live_only_for_temporary_chats() {
         let dir = tempdir().unwrap();
         let storage = Storage::open_in_dir(dir.path()).unwrap();
+        let temp_chat = storage
+            .chats()
+            .create_chat(openo1_storage::CreateChat {
+                temporary: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         let first = EventBus::new(storage.clone(), 64).await.unwrap();
         let old = first.publish(scope("a"), EventMsg::ShutdownComplete).await;
         let bus = EventBus::new(storage.clone(), 64).await.unwrap();
         let mut live = bus.subscribe(EventFilter::default());
-        let private = bus
+        let persisted_delta = bus
             .publish(
                 scope("b"),
                 EventMsg::AgentReasoningDelta {
-                    delta: "private 实时片段".to_owned(),
+                    delta: "public 实时片段".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(live.recv().await.unwrap(), persisted_delta);
+        assert_eq!(storage.works().latest_event_seq().await.unwrap(), old.seq);
+        let (replayed, _) = bus
+            .open_stream_with_epoch(Some(old.seq), Some(bus.epoch()), EventFilter::default())
+            .await
+            .unwrap();
+        assert!(replayed.resync_required.is_none());
+        assert_eq!(replayed.events, [persisted_delta.clone()]);
+
+        let temp_scope = EventScope {
+            chat_id: Some(temp_chat.id.clone()),
+            ..Default::default()
+        };
+        let private = bus
+            .publish(
+                temp_scope,
+                EventMsg::AgentReasoningDelta {
+                    delta: "private 临时片段".to_owned(),
                 },
             )
             .await;
         assert_eq!(live.recv().await.unwrap(), private);
         {
             let guard = bus.state.lock().unwrap();
-            assert!(matches!(&guard.ring.front().unwrap().event,
+            assert!(matches!(&guard.ring.back().unwrap().event,
                 EventMsg::AgentReasoningDelta { delta } if delta.is_empty()));
         }
         let public = bus.publish_ephemeral(

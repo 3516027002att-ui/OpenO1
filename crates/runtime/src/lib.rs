@@ -21,6 +21,7 @@ mod lifecycle;
 pub mod memory_service;
 pub mod model_pool;
 pub mod interactions;
+pub mod openui_service;
 pub mod work_manager;
 
 use std::collections::BTreeMap;
@@ -39,6 +40,8 @@ use openo1_protocol::DesktopLeaseState;
 use openo1_protocol::PendingApprovalView;
 use openo1_protocol::ReviewDecision;
 use openo1_protocol::WorkerControlAction;
+use openo1_storage::ArtifactLibraryPage;
+use openo1_storage::ArtifactLibraryQuery;
 use openo1_storage::ArtifactMetadata;
 use openo1_storage::Chat;
 use openo1_storage::ChatNode;
@@ -71,6 +74,7 @@ use openo1_storage::StorageConfig;
 use openo1_storage::ThinkingThread;
 use openo1_storage::ThinkingThreadEntry;
 use openo1_storage::ThinkingThreadStatus;
+use openo1_storage::UpdateArtifactRequest;
 use openo1_storage::UpdateChat;
 use openo1_storage::UpdateMemoryPatch;
 use openo1_storage::UpdateProject;
@@ -99,9 +103,11 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 pub use chat_engine::BranchNodeRequest;
+pub use chat_engine::ChatContextStats;
 pub use chat_engine::ChatEngine;
 pub use chat_engine::ChatNodeMutationResult;
 pub use chat_engine::ChatRevertResult;
+pub use chat_engine::CompactChatResponse;
 pub use chat_engine::DEFAULT_ZONE1_IDLE_REFRESH_MS;
 pub use chat_engine::EditNodeRequest;
 pub use chat_engine::RevertNodeRequest;
@@ -134,6 +140,15 @@ pub use model_pool::ResolvedModel;
 pub use model_pool::StorageArtifactLoader;
 pub use model_pool::StorageBinaryArtifactWriter;
 pub use model_pool::StorageRawOutputRecorder;
+pub use openui_service::OpenUiService;
+pub use openui_service::PatchSourceInput;
+pub use openui_service::PatchStateInput;
+pub use openui_service::QueryRpcInput;
+pub use openui_service::QueryRpcResponse;
+pub use openui_service::SubmitEventInput;
+pub use openui_service::SubmitEventResponse;
+pub use openui_service::UiToolHandler;
+pub use openui_service::UiToolRegistry;
 pub use work_manager::ApprovalResolution;
 pub use work_manager::ResumeWorkRequest;
 pub use work_manager::RollbackWorkRequest;
@@ -211,6 +226,7 @@ pub struct OpenO1Runtime {
     dream_engine: Arc<DreamEngine>,
     work_manager: Arc<WorkManager>,
     chat_engine: Arc<ChatEngine>,
+    openui_service: Arc<OpenUiService>,
     capabilities: Arc<CapabilityRegistry>,
     approval_broker: Arc<ApprovalBroker>,
     daemon_loopback_port: Arc<AtomicU16>,
@@ -244,10 +260,13 @@ impl OpenO1Runtime {
 
         let memory_service = MemoryService::new(storage.clone(), Arc::clone(&event_bus));
 
-        // WorkManager receives ONLY ProjectsRepo & WorksRepo (type-level memory isolation!).
+        // WorkManager receives ONLY ProjectsRepo, WorksRepo, LibraryRepo & RecoveryRepo
+        // (type-level memory isolation: zero access to MemoryRepo or ChatsRepo!).
         let work_manager = WorkManager::new(
             storage.projects().clone(),
             storage.works().clone(),
+            storage.library().clone(),
+            storage.recovery().clone(),
             Arc::clone(&binary_artifact_writer),
             Arc::clone(&model_pool),
             Arc::clone(&capabilities),
@@ -256,6 +275,48 @@ impl OpenO1Runtime {
             config.home_dir.clone(),
             Arc::clone(&daemon_loopback_port),
         );
+
+        // Initialize the shared Work/workflow agent concurrency gate:
+        // SQLite `work_max_concurrent_agents` -> desktop-display.json -> CPU default.
+        let initial_concurrency = match storage
+            .settings()
+            .get_setting("work_max_concurrent_agents")
+            .await
+            .ok()
+            .flatten()
+        {
+            Some(entry) => work_manager::permissions::parse_max_concurrent_agents_value(&entry.value)
+                .ok()
+                .flatten(),
+            None => work_manager::permissions::load_device_preferences(&config.home_dir)
+                .await
+                .ok()
+                .and_then(|prefs| prefs.work_max_concurrent_agents)
+                .and_then(|n| {
+                    openo1_heraclitus::dynamic_workflow::validate_max_concurrent_agents(u64::from(n))
+                        .ok()
+                }),
+        };
+        if let Some(limit) = initial_concurrency {
+            work_manager.set_max_concurrent_agents(limit);
+        }
+
+        // Seed `library.storage_policy` from desktop-display.json only when SQLite has no
+        // explicit entry yet, matching the single-source startup behavior of concurrency limit.
+        if storage
+            .settings()
+            .get_setting(openo1_storage::SETTING_LIBRARY_STORAGE_POLICY)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+            && let Some(policy) = work_manager::permissions::load_device_preferences(&config.home_dir)
+                .await
+                .ok()
+                .and_then(|prefs| prefs.library_storage_policy)
+        {
+            let _ = storage.library().set_storage_policy(policy).await;
+        }
 
         let dream_engine = DreamEngine::with_lifecycle(
             storage.clone(),
@@ -279,12 +340,31 @@ impl OpenO1Runtime {
             config.zone1_idle_refresh_ms,
         );
 
+        let openui_service = OpenUiService::new(storage.clone(), Arc::clone(&event_bus));
+        openui_service.bind_chat_engine(Arc::downgrade(&chat_engine));
+        work_manager
+            .questions
+            .set_openui_sink(Arc::clone(&openui_service) as Arc<dyn interactions::OpenUiPanelSink>);
+
         work_manager.set_completion_observer(Arc::new(ChatCompletionObserver(Arc::downgrade(
             &chat_engine,
         ))));
+        let dream_weak = Arc::downgrade(&dream_engine);
+        work_manager.set_activity_observer(Arc::new(move || {
+            if let Some(dream) = dream_weak.upgrade() {
+                dream.note_user_activity();
+            }
+        }));
+        let wm_weak = Arc::downgrade(&work_manager);
+        dream_engine.set_active_work_check(Arc::new(move || {
+            wm_weak
+                .upgrade()
+                .is_some_and(|wm| wm.has_active_work())
+        }));
 
         // Execute crash-safe startup recovery (never silently resumes disk-mutating Works).
         let _ = work_manager.recover_on_startup().await?;
+        let _ = chat_engine.recover_on_startup().await?;
         let _ = dream_engine.recover_stale_runs().await?;
 
         Ok(Arc::new(Self {
@@ -295,6 +375,7 @@ impl OpenO1Runtime {
             dream_engine,
             work_manager,
             chat_engine,
+            openui_service,
             capabilities,
             approval_broker,
             daemon_loopback_port,
@@ -364,6 +445,10 @@ impl OpenO1Runtime {
         &self.chat_engine
     }
 
+    pub fn openui(&self) -> &Arc<OpenUiService> {
+        &self.openui_service
+    }
+
     pub fn memory_service(&self) -> &Arc<MemoryService> {
         &self.memory_service
     }
@@ -422,7 +507,19 @@ impl OpenO1Runtime {
         &self,
         entries: BTreeMap<String, Value>,
     ) -> RuntimeResult<BTreeMap<String, Value>> {
+        let updated_limit = if let Some(val) = entries.get("work_max_concurrent_agents") {
+            Some(work_manager::permissions::parse_max_concurrent_agents_value(val)?)
+        } else {
+            None
+        };
         self.storage.settings().put_settings_batch(entries).await?;
+        if let Some(limit_opt) = updated_limit {
+            self.work_manager.set_max_concurrent_agents(
+                limit_opt.unwrap_or_else(
+                    openo1_heraclitus::dynamic_workflow::default_max_concurrent_agents,
+                ),
+            );
+        }
         Ok(self.storage.settings().list_settings().await?)
     }
 
@@ -495,6 +592,25 @@ impl OpenO1Runtime {
                 entity: "artifact",
                 id: artifact_id.to_string(),
             })
+    }
+
+    pub async fn list_library_artifacts(
+        &self,
+        query: ArtifactLibraryQuery,
+    ) -> RuntimeResult<ArtifactLibraryPage> {
+        Ok(self.storage.settings().list_library_artifacts(query).await?)
+    }
+
+    pub async fn update_artifact_meta(
+        &self,
+        artifact_id: &str,
+        patch: UpdateArtifactRequest,
+    ) -> RuntimeResult<ArtifactMetadata> {
+        Ok(self
+            .storage
+            .settings()
+            .update_artifact_meta(artifact_id, patch)
+            .await?)
     }
 
     pub async fn open_artifact_read(
@@ -760,6 +876,30 @@ impl OpenO1Runtime {
         self.chat_engine.refresh_memory_snapshot(chat_id).await
     }
 
+    pub async fn active_chat_branch_usage(
+        &self,
+        chat_id: &str,
+    ) -> RuntimeResult<Option<openo1_protocol::TokenUsage>> {
+        self.chat_engine.active_branch_usage(chat_id).await
+    }
+
+    pub async fn chat_context_stats(
+        &self,
+        chat_id: &str,
+    ) -> RuntimeResult<ChatContextStats> {
+        self.chat_engine.context_stats(chat_id).await
+    }
+
+    pub async fn compact_chat(
+        &self,
+        chat_id: &str,
+        expected_branch_id: Option<&str>,
+    ) -> RuntimeResult<CompactChatResponse> {
+        self.chat_engine
+            .compact_chat(chat_id, expected_branch_id)
+            .await
+    }
+
     pub fn set_chat_typing_state(&self, chat_id: &str, typing: bool) {
         self.chat_engine.set_typing_state(chat_id, typing);
     }
@@ -1017,6 +1157,176 @@ impl OpenO1Runtime {
     ) -> RuntimeResult<(EventReplayBatch, EventSubscription)> {
         self.event_bus.open_stream(since_seq, filter).await
     }
+
+    // -----------------------------------------------------------------------
+    // Schema v12: Library Entries, External Refs, Recovery & GC Facades
+    // -----------------------------------------------------------------------
+
+    pub async fn continue_interrupted_turn(
+        &self,
+        chat_id: &str,
+        turn_id: &str,
+    ) -> RuntimeResult<SendMessageResponse> {
+        self.chat_engine
+            .continue_interrupted_turn(chat_id, turn_id)
+            .await
+    }
+
+    pub async fn latest_interrupted_turn(
+        &self,
+        chat_id: &str,
+        branch_id: Option<&str>,
+    ) -> RuntimeResult<Option<openo1_storage::ChatTurnRecord>> {
+        Ok(self
+            .storage
+            .recovery()
+            .latest_interrupted_turn(chat_id, branch_id)
+            .await?)
+    }
+
+    pub async fn list_library_entries(
+        &self,
+        query: openo1_storage::LibraryEntryQuery,
+    ) -> RuntimeResult<openo1_storage::LibraryEntryPage> {
+        Ok(self.storage.library().list_library_entries(query).await?)
+    }
+
+    pub async fn update_library_entry(
+        &self,
+        entry_id: &str,
+        patch: openo1_storage::UpdateLibraryEntryRequest,
+    ) -> RuntimeResult<openo1_storage::LibraryEntry> {
+        Ok(self
+            .storage
+            .library()
+            .update_library_entry(entry_id, patch)
+            .await?)
+    }
+
+    pub async fn pin_library_entry_fallback(
+        &self,
+        entry_id: &str,
+    ) -> RuntimeResult<openo1_storage::LibraryEntry> {
+        Ok(self
+            .storage
+            .library()
+            .pin_library_entry_fallback(self.storage.settings(), entry_id)
+            .await?)
+    }
+
+    pub async fn delete_library_entry_permanent(
+        &self,
+        entry_id: &str,
+    ) -> RuntimeResult<openo1_storage::GcReport> {
+        Ok(self
+            .storage
+            .library()
+            .delete_library_entry_permanent(entry_id)
+            .await?)
+    }
+
+    pub async fn register_external_ref(
+        &self,
+        input: openo1_storage::RegisterExternalRefInput,
+    ) -> RuntimeResult<(
+        openo1_storage::ExternalFileRef,
+        Option<openo1_storage::LibraryEntry>,
+        bool,
+    )> {
+        Ok(self.storage.library().register_external_ref(input).await?)
+    }
+
+    pub async fn verify_external_ref(
+        &self,
+        ref_id: &str,
+        project_root: Option<PathBuf>,
+    ) -> RuntimeResult<openo1_storage::ExternalRefLocateResponse> {
+        Ok(self
+            .storage
+            .library()
+            .verify_external_ref(ref_id, project_root)
+            .await?)
+    }
+
+    pub async fn relocate_external_ref_manual(
+        &self,
+        ref_id: &str,
+        new_path: &str,
+    ) -> RuntimeResult<openo1_storage::ExternalFileRef> {
+        Ok(self
+            .storage
+            .library()
+            .relocate_external_ref_manual(ref_id, new_path)
+            .await?)
+    }
+
+    pub async fn get_library_storage_policy(
+        &self,
+    ) -> RuntimeResult<openo1_storage::StoragePolicy> {
+        Ok(self.storage.library().get_storage_policy().await?)
+    }
+
+    pub async fn set_library_storage_policy(
+        &self,
+        policy: openo1_storage::StoragePolicy,
+    ) -> RuntimeResult<openo1_storage::StoragePolicy> {
+        Ok(self.storage.library().set_storage_policy(policy).await?)
+    }
+
+    pub async fn library_storage_usage(
+        &self,
+    ) -> RuntimeResult<openo1_storage::LibraryStorageUsage> {
+        Ok(self.storage.library().storage_usage().await?)
+    }
+
+    pub async fn run_artifact_gc(&self) -> RuntimeResult<openo1_storage::GcReport> {
+        Ok(self.storage.library().reconcile_and_gc_artifacts().await?)
+    }
+
+    pub async fn upsert_composer_draft(
+        &self,
+        draft: openo1_storage::ComposerDraft,
+    ) -> RuntimeResult<openo1_storage::ComposerDraft> {
+        Ok(self
+            .storage
+            .recovery()
+            .upsert_composer_draft(draft)
+            .await?)
+    }
+
+    pub async fn list_composer_drafts(&self) -> RuntimeResult<Vec<openo1_storage::ComposerDraft>> {
+        Ok(self.storage.recovery().list_composer_drafts().await?)
+    }
+
+    pub async fn delete_composer_draft(&self, draft_key: &str) -> RuntimeResult<bool> {
+        Ok(self
+            .storage
+            .recovery()
+            .delete_composer_draft(draft_key)
+            .await?)
+    }
+
+    pub async fn list_work_attachments(
+        &self,
+        work_id: &str,
+    ) -> RuntimeResult<Vec<openo1_storage::WorkAttachmentRecord>> {
+        Ok(self
+            .storage
+            .recovery()
+            .list_work_attachments(work_id)
+            .await?)
+    }
+
+    pub async fn list_work_injections(
+        &self,
+        work_id: &str,
+    ) -> RuntimeResult<Vec<openo1_storage::WorkInjectionRecord>> {
+        Ok(self
+            .storage
+            .recovery()
+            .list_work_injections(work_id)
+            .await?)
+    }
 }
 
 #[cfg(test)]
@@ -1081,6 +1391,57 @@ mod tests {
         assert!(chat_engine.upgrade().is_none());
         assert!(work_manager.upgrade().is_none());
         assert!(event_bus.upgrade().is_none());
+        home.close()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn work_max_concurrent_agents_setting_validates_and_hot_updates_gate() -> RuntimeResult<()>
+    {
+        let home = tempfile::tempdir()?;
+        let runtime = OpenO1Runtime::open_in_dir(home.path()).await?;
+        let gate = runtime.work_manager().concurrency_gate();
+
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(257),
+            serde_json::json!(-1),
+            serde_json::json!(3.5),
+            serde_json::json!("8"),
+            serde_json::json!(true),
+        ] {
+            let mut map = BTreeMap::new();
+            map.insert("work_max_concurrent_agents".to_owned(), bad.clone());
+            let err = runtime.put_settings(map).await.expect_err("must reject invalid value");
+            assert_eq!(err.http_status(), 400, "expected 400 for {bad}, got {err:?}");
+        }
+
+        let mut set8 = BTreeMap::new();
+        set8.insert("work_max_concurrent_agents".to_owned(), serde_json::json!(8));
+        let updated = runtime.put_settings(set8).await?;
+        assert_eq!(updated.get("work_max_concurrent_agents"), Some(&serde_json::json!(8)));
+        assert_eq!(gate.limit(), 8);
+        assert_eq!(runtime.work_manager().max_concurrent_agents(), 8);
+
+        let mut reset = BTreeMap::new();
+        reset.insert("work_max_concurrent_agents".to_owned(), serde_json::Value::Null);
+        let cleared = runtime.put_settings(reset).await?;
+        assert_eq!(cleared.get("work_max_concurrent_agents"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            gate.limit(),
+            openo1_heraclitus::dynamic_workflow::default_max_concurrent_agents()
+        );
+
+        runtime.shutdown().await?;
+        drop(runtime);
+        // Re-initializing keeps SQLite's explicit null (CPU default), not stale fallback.
+        let runtime2 = OpenO1Runtime::open_in_dir(home.path()).await?;
+        assert_eq!(
+            runtime2.work_manager().max_concurrent_agents(),
+            openo1_heraclitus::dynamic_workflow::default_max_concurrent_agents()
+        );
+        runtime2.shutdown().await?;
+        drop(runtime2);
         home.close()?;
         Ok(())
     }

@@ -250,6 +250,7 @@ fn attachments(root: &Root, width: f32) -> El {
                 .child(icons::button("x", "移除附件", move |r| {
                     r.app.composer.attachments.retain(|a| a.draft_id != id);
                     r.app.upload_queue.retain(|(queued, _)| *queued != id);
+                    crate::ui::adapter::persist_composer_draft_immediate(r);
                 })),
         );
     }

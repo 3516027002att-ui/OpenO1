@@ -612,7 +612,7 @@ impl ChatOutput {
             match reason.as_str() {
                 Some("stop" | "tool_calls") => self.finished = true,
                 Some("length") => {
-                    return Err(ModelError::Parse(ModelError::TRUNCATED.into()));
+                    return Err(ModelError::truncated(Some(self.usage)));
                 }
                 Some("content_filter") => {
                     return Err(ModelError::Parse(ModelError::FILTERED.into()));

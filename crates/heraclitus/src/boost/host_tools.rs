@@ -122,6 +122,198 @@ fn with_evidence_ids(mut ids: Vec<String>, evidence: &[EvidenceItem]) -> Vec<Str
     ids
 }
 
+fn independent_branch_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "branch_id": { "type": "string" },
+            "title": { "type": "string" },
+            "objective": { "type": "string" },
+            "archetype": {
+                "type": "string",
+                "enum": ["planner", "investigator", "implementer", "verifier", "adversarial_critic", "math_prover", "synthesizer"]
+            },
+            "target_paths": { "type": "array", "items": { "type": "string" } },
+            "depends_on": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["branch_id", "title", "objective", "archetype"]
+    })
+}
+
+fn claim_record_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "claim_id": { "type": "string" },
+            "statement": { "type": "string" },
+            "supporting_evidence_ids": { "type": "array", "items": { "type": "string" } },
+            "confidence_bps": { "type": "integer", "minimum": 0, "maximum": 10000 }
+        },
+        "required": ["claim_id", "statement", "confidence_bps"]
+    })
+}
+
+fn evidence_item_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "evidence_id": { "type": "string" },
+            "receipt_id": { "type": ["string", "null"] },
+            "kind": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "enum": ["file_line_citation"] },
+                            "path": { "type": "string" },
+                            "start_line": { "type": "integer", "minimum": 0 },
+                            "end_line": { "type": "integer", "minimum": 0 },
+                            "excerpt_sha256": { "type": "string" }
+                        },
+                        "required": ["kind", "path", "start_line", "end_line", "excerpt_sha256"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "enum": ["command_receipt"] },
+                            "receipt_id": { "type": "string" },
+                            "command": { "type": "string" },
+                            "exit_code": { "type": "integer" }
+                        },
+                        "required": ["kind", "receipt_id", "command", "exit_code"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "enum": ["patch_diff_receipt"] },
+                            "receipt_id": { "type": "string" },
+                            "affected_paths": { "type": "array", "items": { "type": "string" } },
+                            "diff_artifact_id": { "type": ["string", "null"] }
+                        },
+                        "required": ["kind", "receipt_id", "affected_paths"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "enum": ["math_verification"] },
+                            "level": {
+                                "type": "string",
+                                "enum": ["formal_proof", "symbolic_identity", "numeric_sample"]
+                            },
+                            "tool": { "type": "string" },
+                            "statement": { "type": "string" },
+                            "artifact_id": { "type": ["string", "null"] }
+                        },
+                        "required": ["kind", "level", "tool", "statement"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "enum": ["counterexample"] },
+                            "target_hypothesis": { "type": "string" },
+                            "description": { "type": "string" },
+                            "witness": { "type": "string" }
+                        },
+                        "required": ["kind", "target_hypothesis", "description", "witness"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "enum": ["web_citation"] },
+                            "url": { "type": "string" },
+                            "title": { "type": ["string", "null"] },
+                            "fetched_at_ms": { "type": "integer", "minimum": 0 },
+                            "content_sha256": { "type": "string" },
+                            "artifact_id": { "type": ["string", "null"] }
+                        },
+                        "required": ["kind", "url", "fetched_at_ms", "content_sha256"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "enum": ["visual_observation"] },
+                            "source": { "type": "string" },
+                            "artifact_id": { "type": "string" },
+                            "mime_type": { "type": ["string", "null"] },
+                            "width": { "type": ["integer", "null"], "minimum": 0 },
+                            "height": { "type": ["integer", "null"], "minimum": 0 },
+                            "caption": { "type": ["string", "null"] }
+                        },
+                        "required": ["kind", "source", "artifact_id"]
+                    }
+                ]
+            },
+            "summary": { "type": "string" }
+        },
+        "required": ["evidence_id", "kind", "summary"]
+    })
+}
+
+fn blocker_record_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "blocker_id": { "type": "string" },
+            "route_id": { "type": "string" },
+            "description": { "type": "string" },
+            "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+            "resolved": { "type": "boolean" },
+            "resolution_note": { "type": ["string", "null"] }
+        },
+        "required": ["blocker_id", "route_id", "description", "severity", "resolved"]
+    })
+}
+
+fn next_action_schema() -> serde_json::Value {
+    json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "enum": ["continue_route"] },
+                    "route_id": { "type": "string" },
+                    "note": { "type": "string" }
+                },
+                "required": ["kind", "route_id", "note"]
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "enum": ["request_verification"] },
+                    "route_id": { "type": "string" }
+                },
+                "required": ["kind", "route_id"]
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "enum": ["invoke_repair"] },
+                    "route_id": { "type": "string" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["kind", "route_id", "reason"]
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "enum": ["fork_route"] },
+                    "parent_route_id": { "type": "string" },
+                    "hypothesis": { "type": "string" }
+                },
+                "required": ["kind", "parent_route_id", "hypothesis"]
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "enum": ["propose_final"] },
+                    "route_id": { "type": "string" }
+                },
+                "required": ["kind", "route_id"]
+            }
+        ]
+    })
+}
+
 pub struct SubmitProblemMapTool {
     ctx: HostToolContext,
 }
@@ -145,7 +337,7 @@ impl ToolHandler for SubmitProblemMapTool {
                     "hypotheses": { "type": "array", "items": { "type": "string" } },
                     "evidence_needs": { "type": "array", "items": { "type": "string" } },
                     "dependencies": { "type": "array", "items": { "type": "string" } },
-                    "independent_branches": { "type": "array", "items": { "type": "object" } },
+                    "independent_branches": { "type": "array", "items": independent_branch_schema() },
                     "verification_needs": { "type": "array", "items": { "type": "string" } },
                     "risks": { "type": "array", "items": { "type": "string" } },
                     "single_branch_justification": { "type": ["string", "null"] }
@@ -225,8 +417,8 @@ impl ToolHandler for SubmitWorkerReportTool {
                 "type": "object",
                 "properties": {
                     "summary": { "type": "string" },
-                    "claims": { "type": "array", "items": { "type": "object" } },
-                    "evidence": { "type": "array", "items": { "type": "object" } },
+                    "claims": { "type": "array", "items": claim_record_schema() },
+                    "evidence": { "type": "array", "items": evidence_item_schema() },
                     "evidence_ids": { "type": "array", "items": { "type": "string" } },
                     "receipt_ids": { "type": "array", "items": { "type": "string" } },
                     "remaining_gaps": {
@@ -235,8 +427,8 @@ impl ToolHandler for SubmitWorkerReportTool {
                         "description": "REQUIRED: unresolved gaps or empty list if none."
                     },
                     "artifacts": { "type": "array", "items": { "type": "string" } },
-                    "blockers": { "type": "array", "items": { "type": "object" } },
-                    "proposed_next_actions": { "type": "array", "items": { "type": "object" } }
+                    "blockers": { "type": "array", "items": blocker_record_schema() },
+                    "proposed_next_actions": { "type": "array", "items": next_action_schema() }
                 },
                 "required": ["summary", "remaining_gaps"]
             }),
@@ -337,7 +529,7 @@ impl ToolHandler for SubmitVerificationVerdictTool {
                     "workspace_remained_clean": { "type": "boolean" },
                     "checked_criteria": { "type": "array", "items": { "type": "string" } },
                     "missing_criteria": { "type": "array", "items": { "type": "string" } },
-                    "evidence": { "type": "array", "items": { "type": "object" } },
+                    "evidence": { "type": "array", "items": evidence_item_schema() },
                     "evidence_ids": { "type": "array", "items": { "type": "string" } },
                     "receipt_ids": { "type": "array", "items": { "type": "string" } },
                     "summary": { "type": "string" },

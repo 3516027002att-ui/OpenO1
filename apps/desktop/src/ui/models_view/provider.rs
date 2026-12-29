@@ -13,10 +13,29 @@ pub(super) fn is_custom_search(form: &ProviderForm) -> bool {
     form.kind == ModelProviderKind::Search && form.dialect == StoredProviderDialect::CustomHttp
 }
 
+pub(super) const KEENABLE_DEFAULT_BASE_URL: &str = "https://api.keenable.ai";
+
+pub(super) fn is_keenable_search(form: &ProviderForm) -> bool {
+    form.kind == ModelProviderKind::Search && form.dialect == StoredProviderDialect::Keenable
+}
+
+pub(super) fn effective_base_url(form: &ProviderForm) -> &str {
+    let trimmed = form.base_url.text.trim();
+    if trimmed.is_empty() && is_keenable_search(form) {
+        KEENABLE_DEFAULT_BASE_URL
+    } else {
+        trimmed
+    }
+}
+
+pub(super) fn keenable_notice() -> El {
+    hint("留空 API 密钥将调用 Keenable 公共接口（/v1/search/public，无零数据留存 ZDR 保证）；默认启用 realtime 模式并禁用卡片生成（disable_cards=true），避免高延迟与过期链接。查询词及可选 objective 会发送至 api.keenable.ai。")
+}
+
 fn changing_address(form: &ProviderForm) -> bool {
     form.original
         .as_ref()
-        .is_some_and(|p| p.base_url != form.base_url.text.trim())
+        .is_some_and(|p| p.base_url != effective_base_url(form))
 }
 
 fn dropping_headers(form: &ProviderForm) -> bool {
@@ -38,7 +57,7 @@ pub(super) fn provider_problem(form: &ProviderForm) -> Option<&'static str> {
     {
         return Some("接口地址已更改。请填写新密钥，或明确清除旧密钥。");
     }
-    if dropping_headers(form) && form.drop_headers_for.as_deref() != Some(form.base_url.text.trim())
+    if dropping_headers(form) && form.drop_headers_for.as_deref() != Some(effective_base_url(form))
     {
         return Some("请确认移除旧接口的额外请求头。");
     }
@@ -118,7 +137,7 @@ pub(super) fn provider_credentials(form: &ProviderForm, generation: u64) -> El {
         panel = panel.child(buttons);
     }
     if dropping_headers(form) {
-        let address = form.base_url.text.trim().to_owned();
+        let address = effective_base_url(form).to_owned();
         let confirmed = form.drop_headers_for.as_ref() == Some(&address);
         panel = panel.child(
             actions().child(
@@ -126,7 +145,7 @@ pub(super) fn provider_credentials(form: &ProviderForm, generation: u64) -> El {
                     if ready(r)
                         && let Some(f) = active_form(r, generation)
                         && dropping_headers(f)
-                        && f.base_url.text.trim() == address
+                        && effective_base_url(f) == address
                     {
                         f.drop_headers_for = (!confirmed).then(|| address.clone());
                     }

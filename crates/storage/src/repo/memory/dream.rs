@@ -18,13 +18,15 @@ pub struct DreamSource {
     pub title_locked: bool,
     pub offset: usize,
     pub text: String,
+    raw_len: usize,
+    raw_slice: Option<String>,
     pub total_bytes: usize,
     seq: i64,
 }
 
 impl DreamSource {
     pub fn end(&self) -> usize {
-        self.offset + self.text.len()
+        self.offset + self.raw_len
     }
 }
 
@@ -119,7 +121,7 @@ impl MemoryRepo {
             .read_background(move |conn| {
                 let sql = format!(
                     "SELECT n.id, n.chat_id, n.role, n.created_at_ms, n.seq,
-                        c.title, c.title_locked, {CURSOR}, n.content_text
+                        c.title, c.title_locked, {CURSOR}, n.content_text, n.metadata_json
                  FROM chat_nodes n JOIN chats c ON c.id = n.chat_id
                  WHERE {ELIGIBLE} AND n.rowid <= ?1
                  ORDER BY n.created_at_ms, n.seq, n.id"
@@ -197,6 +199,7 @@ fn read_dream_sources(
         let chat_id: String = row.get(1)?;
         let offset: usize = row.get(7)?;
         let content = row.get_ref(8)?.as_str().map_err(|_| stale(&id))?;
+        let metadata_json = row.get_ref(9)?.as_str().unwrap_or("{}");
         let remaining = content.get(offset..).ok_or_else(|| stale(&id))?;
         // The exact serialized size is checked again by the caller.
         let header = id.len() + chat_id.len() + 224;
@@ -204,11 +207,12 @@ fn read_dream_sources(
             break;
         }
         let capacity = bytes.saturating_sub(header);
-        let end = remaining.floor_char_boundary(capacity.min(remaining.len()));
-        if end == 0 && !remaining.is_empty() {
+        let note_ranges = openo1_protocol::timeline_note_ranges_from_json(content, metadata_json);
+        let (text, raw_slice, raw_len) = slice_dream_source(remaining, offset, &note_ranges, capacity);
+        if raw_len == 0 && !remaining.is_empty() {
             return Err(invalid("source identifier exceeds request capacity"));
         }
-        bytes = capacity.saturating_sub(end);
+        bytes = capacity.saturating_sub(text.len());
         sources.push(DreamSource {
             id,
             chat_id,
@@ -219,7 +223,9 @@ fn read_dream_sources(
             title: row.get(5)?,
             title_locked: row.get::<_, bool>(6)?,
             offset,
-            text: remaining[..end].to_owned(),
+            text,
+            raw_len,
+            raw_slice,
             total_bytes: content.len(),
         });
         if bytes == 0 {
@@ -227,6 +233,94 @@ fn read_dream_sources(
         }
     }
     Ok(sources)
+}
+
+/// Filters `"r": "note"` timeline spans while keeping `raw_len` and optional `raw_slice`
+/// aligned with SQLite's `content_text` byte cursor for optimistic validation.
+fn slice_dream_source(
+    remaining: &str,
+    offset: usize,
+    notes: &[(usize, usize)],
+    capacity: usize,
+) -> (String, Option<String>, usize) {
+    let rem_len = remaining.len();
+    let has_relevant = notes
+        .iter()
+        .any(|&(ns, ne)| ne > offset && ns < offset + rem_len);
+    if !has_relevant {
+        let end = remaining.floor_char_boundary(capacity.min(rem_len));
+        return (remaining[..end].to_owned(), None, end);
+    }
+
+    let mut filtered = String::with_capacity(rem_len.min(capacity));
+    let mut cursor = 0usize;
+    let mut raw_end = 0usize;
+    for &(ns, ne) in notes {
+        if ne <= offset {
+            continue;
+        }
+        let rs = ns.saturating_sub(offset).min(rem_len);
+        let re = ne.saturating_sub(offset).min(rem_len);
+        if rs >= rem_len {
+            break;
+        }
+        if cursor < rs {
+            let seg = &remaining[cursor..rs];
+            let trimmed = seg.trim_matches(['\r', '\n']);
+            if !trimmed.trim().is_empty() {
+                let sep = if filtered.is_empty() { 0 } else { 2 };
+                let avail = capacity.saturating_sub(filtered.len() + sep);
+                if avail == 0 {
+                    break;
+                }
+                let take = trimmed.floor_char_boundary(avail.min(trimmed.len()));
+                if take == 0 {
+                    break;
+                }
+                if sep > 0 {
+                    filtered.push_str("\n\n");
+                }
+                filtered.push_str(&trimmed[..take]);
+                let trim_prefix = trimmed.as_ptr() as usize - seg.as_ptr() as usize;
+                if take < trimmed.len() {
+                    raw_end = cursor + trim_prefix + take;
+                    return (
+                        filtered,
+                        Some(remaining[..raw_end].to_owned()),
+                        raw_end,
+                    );
+                }
+            }
+        }
+        cursor = cursor.max(re);
+        raw_end = cursor;
+    }
+
+    if cursor < rem_len {
+        let seg = &remaining[cursor..rem_len];
+        let trimmed = seg.trim_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            raw_end = rem_len;
+        } else {
+            let sep = if filtered.is_empty() { 0 } else { 2 };
+            let avail = capacity.saturating_sub(filtered.len() + sep);
+            let take = trimmed.floor_char_boundary(avail.min(trimmed.len()));
+            if take > 0 {
+                if sep > 0 {
+                    filtered.push_str("\n\n");
+                }
+                filtered.push_str(&trimmed[..take]);
+                if take == trimmed.len() {
+                    raw_end = rem_len;
+                } else {
+                    let trim_prefix = trimmed.as_ptr() as usize - seg.as_ptr() as usize;
+                    raw_end = cursor + trim_prefix + take;
+                }
+            }
+        }
+    }
+
+    (filtered, Some(remaining[..raw_end].to_owned()), raw_end)
 }
 
 fn validate_run(conn: &Connection, run_id: &str, sources: &[DreamSource]) -> StorageResult<()> {
@@ -255,7 +349,7 @@ impl DreamBatch {
         let mut stmt = conn.prepare_cached(&sql)?;
         for s in &self.sources {
             if s.end() > s.total_bytes
-                || (s.text.is_empty() && s.total_bytes != 0)
+                || (s.raw_len == 0 && s.total_bytes != 0)
                 || !stmt.query_row(
                     params![
                         s.id,

@@ -279,6 +279,13 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
             apply::work_detail,
         ),
         C::StartWork { req } => {
+            if req.execution_tier == Some(crate::api::dto::OrchestrationProfileKind::Workflow)
+                && root.app.health.as_ref().is_none_or(|h| !h.work_dynamic_workflow)
+            {
+                root.app
+                    .toast(crate::app::ToastKind::Warning, "请更新本机服务后再使用 Dynamic Workflow 模式");
+                return;
+            }
             // A write must release its own slot even if the stream changed.
             // Do not accept an old snapshot or silently re-send after reconnect.
             let operation = root.app.next_operation();

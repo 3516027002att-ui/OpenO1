@@ -71,6 +71,39 @@ pub fn view(root: &Root, width: f32) -> El {
         stage = stage.child(recovery(error).max_w(width).self_center());
     }
     stage = stage.child(messages(root, width));
+    if root.app.chat.live.is_none()
+        && root.app.chat.interrupted_turn.is_some()
+        && root.app.conn.resync_pending.is_none()
+    {
+        let t = tokens::tokens();
+        let bar = row()
+            .key("interrupted-turn-banner")
+            .w_full()
+            .max_w(width)
+            .self_center()
+            .items_center()
+            .gap(tokens::S3)
+            .px(tokens::S3)
+            .py(tokens::S2)
+            .radius(tokens::RADIUS_SM)
+            .fill(t.card)
+            .border(1.0, t.separator)
+            .child(
+                text("上次回复尚未完成，已保留原消息与附件。")
+                    .font(tokens::caption())
+                    .color(t.text_secondary)
+                    .grow(1.0)
+                    .wrap_anywhere(),
+            )
+            .child(
+                widgets::button("继续生成", widgets::Tone::Primary, |root| {
+                    adapter::continue_interrupted_turn(root);
+                })
+                .key("interrupted-turn-continue")
+                .h(28.0),
+            );
+        stage = stage.child(bar);
+    }
     let inbox = &root.app.chat.inbox;
     let conn = &root.app.conn;
     if (!inbox.notes.is_empty() || inbox.error.is_some())
@@ -351,8 +384,7 @@ fn reports(root: &Root) -> El {
                             .get(i)
                             .is_some_and(|n| n.id == report_id && n.work_id == id)
                     {
-                        bookmark(root, tx);
-                        shell::open_work(root, &id);
+                        shell::open_work_in_panel(root, &id);
                         tx.animated();
                     }
                 },

@@ -19,7 +19,8 @@ fn failure(kind: &Kind) -> bool {
 
 fn label(kind: &Kind) -> String {
     match kind {
-        Kind::AgentMessage { .. } => unreachable!("messages break activity groups"),
+        Kind::AgentMessage { message, .. } => message.trim().to_owned(),
+        Kind::Reasoning { .. } => unreachable!("reasoning breaks activity groups"),
         Kind::ToolCall { name, success, .. } => {
             let title = message::activity_name(name);
             let action = if title == "调用工具" {
@@ -71,7 +72,7 @@ fn label(kind: &Kind) -> String {
             "核验未通过"
         }
         .to_owned(),
-        Kind::Plan { completed, total } => format!("执行计划 · {completed} / {total}"),
+        Kind::Plan { completed, total, .. } => format!("执行计划 · {completed} / {total}"),
     }
 }
 
@@ -191,7 +192,23 @@ pub(super) fn append(mut column: El, root: &Root, group: &[Entry]) -> El {
                 stick_bottom: false,
             })
             .gap(5.0);
+        let mut seen_notes: Vec<&str> = Vec::new();
         for entry in group {
+            if let Kind::AgentMessage { message, .. } = &entry.kind {
+                let trimmed = message.trim();
+                if !trimmed.is_empty() && !seen_notes.contains(&trimmed) {
+                    seen_notes.push(trimmed);
+                    rows = rows.child(
+                        text(trimmed.to_owned())
+                            .key(format!("work-note-{generation}-{}", entry.seq))
+                            .font(tokens::caption())
+                            .color(t.text_tertiary)
+                            .pl(12.0)
+                            .wrap_anywhere(),
+                    );
+                }
+                continue;
+            }
             let failed = failure(&entry.kind);
             let color = if failed { t.error } else { t.text_secondary };
             let mut line = row()
@@ -238,32 +255,121 @@ pub(super) fn append(mut column: El, root: &Root, group: &[Entry]) -> El {
                     .child(widgets::caption(&elapsed(*duration_ms)));
             }
             rows = rows.child(line);
+            if let Kind::Plan {
+                steps,
+                explanation,
+                ..
+            } = &entry.kind
+            {
+                if let Some(note) = explanation.as_deref().filter(|s| !s.trim().is_empty()) {
+                    rows = rows.child(
+                        widgets::caption(note)
+                            .pl(12.0)
+                            .color(t.text_secondary)
+                            .wrap_anywhere(),
+                    );
+                }
+                for step in steps {
+                    let prefix = match step.status {
+                        openo1_protocol::StepStatus::Completed => "✓",
+                        openo1_protocol::StepStatus::InProgress => "▸",
+                        openo1_protocol::StepStatus::Pending => "○",
+                        openo1_protocol::StepStatus::Blocked => "!",
+                    };
+                    rows = rows.child(
+                        widgets::caption(&format!("{prefix} {}", step.step))
+                            .pl(12.0)
+                            .color(t.text_secondary)
+                            .wrap_anywhere(),
+                    );
+                }
+            }
         }
-        block = block.child(motion::text_accordion_body(rows));
+        block = block.child(motion::accordion_body(rows));
     }
     column = column.child(block);
     column
 }
 
 pub(super) fn elapsed(ms: u64) -> String {
-    match ms {
-        0..=999 => format!("{ms} 毫秒"),
-        1000..=59999 => format!("{} 秒", ms / 1000),
-        60000..=3599999 => format!("{} 分 {} 秒", ms / 60000, ms / 1000 % 60),
-        _ => format!("{} 小时 {} 分", ms / 3600000, ms / 60000 % 60),
-    }
+    message::elapsed_label(ms)
 }
 
-pub(super) fn thinking(root: &Root, work: &super::WorkRecord) -> Option<El> {
+pub(super) fn persisted_reasoning(root: &Root, seq: u64, body: &str) -> El {
+    let t = tokens::tokens();
+    let generation = root.app.works.selection_generation();
+    let expanded = history::expanded(root, seq);
+    let chars = body.chars().count();
+    let head = message::activity_toggle("memory", "思考", expanded)
+        .key(format!("task-hist-thinking-toggle-{generation}-{seq}"))
+        .label(format!("{} · {chars} 字", if expanded { "收起思考" } else { "展开思考" }))
+        .on_press(move |root: &mut Root| history::toggle(root, generation, seq));
+    let mut block = col()
+        .key(format!("task-hist-thinking-{generation}-{seq}"))
+        .w_full()
+        .min_w(0.0)
+        .items_start()
+        .gap(4.0)
+        .child(head);
+    if expanded {
+        block = block.child(motion::text_accordion_body(
+            col()
+                .key(format!("task-hist-thought-body-{generation}-{seq}"))
+                .w_full()
+                .max_h(260.0)
+                .min_h(0.0)
+                .pl(21.0)
+                .py(4.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    text(body.to_owned())
+                        .font(tokens::body())
+                        .color(t.text_secondary)
+                        .selectable(true)
+                        .wrap_anywhere()
+                        .w_full(),
+                ),
+        ));
+    }
+    block
+}
+
+pub(super) fn thinking(
+    root: &Root,
+    work: &super::WorkRecord,
+    worked_ms: Option<u64>,
+) -> Option<El> {
     let live = &root.app.works.transcript;
     let reasoning = &live.reasoning;
     if !live.belongs(work) || !reasoning.visible() {
         return None;
     }
+    let has_persisted = history::events(root)
+        .iter()
+        .any(|e| matches!(e.kind, Kind::Reasoning { .. }));
+    let display_text = if has_persisted {
+        live.unpersisted_reasoning(history::observed_signal(root))
+    } else {
+        reasoning.text()
+    };
+    if display_text.trim().is_empty() {
+        return None;
+    }
+    let display_chars = if has_persisted {
+        display_text.chars().count()
+    } else {
+        reasoning.chars()
+    };
     let t = tokens::tokens();
     let generation = root.app.works.selection_generation();
     let expanded = reasoning.expanded;
-    let mut head = message::activity_toggle("memory", "思考", expanded)
+    let title = match worked_ms {
+        Some(ms) => format!("已工作 {}", elapsed(ms)),
+        None => "思考".to_owned(),
+    };
+    let mut head = message::activity_toggle("memory", &title, expanded)
         .key(format!("task-thinking-toggle-{generation}"))
         .label(format!(
             "{} · {} 字",
@@ -272,7 +378,7 @@ pub(super) fn thinking(root: &Root, work: &super::WorkRecord) -> Option<El> {
             } else {
                 "展开思考"
             },
-            reasoning.chars()
+            display_chars
         ))
         .on_press(move |root: &mut Root| {
             if root.app.works.selection_generation() == generation {
@@ -302,7 +408,7 @@ pub(super) fn thinking(root: &Root, work: &super::WorkRecord) -> Option<El> {
                     stick_bottom: live.streaming,
                 })
                 .child(
-                    text(reasoning.text().to_owned())
+                    text(display_text.to_owned())
                         .font(tokens::body())
                         .color(t.text_secondary)
                         .selectable(true)

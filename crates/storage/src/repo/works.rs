@@ -87,7 +87,7 @@ impl WorksRepo {
     // -----------------------------------------------------------------------
 
     pub async fn create_work(&self, input: CreateWork) -> StorageResult<WorkRecord> {
-        self.insert_work(input, None, None).await
+        self.insert_work(input, None, None, Vec::new()).await
     }
 
     /// Admit and create a running Work in one write. A stale project must
@@ -98,7 +98,20 @@ impl WorksRepo {
         workspace: WorkWorkspace,
         expected_parent_project: Option<Option<String>>,
     ) -> StorageResult<WorkRecord> {
-        self.insert_work(input, Some(workspace), expected_parent_project).await
+        self.insert_work(input, Some(workspace), expected_parent_project, Vec::new())
+            .await
+    }
+
+    /// Same-transaction creation of a running Work and its bound `work_attachments`.
+    pub async fn create_running_work_with_attachments(
+        &self,
+        input: CreateWork,
+        workspace: WorkWorkspace,
+        expected_parent_project: Option<Option<String>>,
+        attachments: Vec<crate::models::CreateWorkAttachment>,
+    ) -> StorageResult<WorkRecord> {
+        self.insert_work(input, Some(workspace), expected_parent_project, attachments)
+            .await
     }
 
     async fn insert_work(
@@ -106,6 +119,7 @@ impl WorksRepo {
         input: CreateWork,
         workspace: Option<WorkWorkspace>,
         expected_parent_project: Option<Option<String>>,
+        attachments: Vec<crate::models::CreateWorkAttachment>,
     ) -> StorageResult<WorkRecord> {
         if input.prompt.trim().is_empty() {
             return Err(StorageError::InvalidArgument(
@@ -230,6 +244,10 @@ impl WorksRepo {
                         ceiling,
                     ],
                 )?;
+
+                if !attachments.is_empty() {
+                    super::recovery::insert_work_attachments_tx(tx, &id, &attachments, now)?;
+                }
 
                 Ok(WorkRecord {
                     id,
@@ -538,6 +556,64 @@ impl WorksRepo {
         self.db
             .write_tx(move |tx| {
                 write_checkpoint(tx, &work_id, &ckpt, RollbackState::None, now_epoch_ms())
+            })
+            .await
+    }
+
+    /// Best-effort live progress sync while a Work is active; never overwrites a terminal status.
+    pub async fn update_work_progress(
+        &self,
+        work_id: &str,
+        phase: Option<String>,
+        usage: Option<TokenUsage>,
+    ) -> StorageResult<()> {
+        let work_id = work_id.to_string();
+        let usage_json = usage.map(|u| serde_json::to_string(&u)).transpose()?;
+        let now = u64_to_i64(now_epoch_ms());
+        self.db
+            .write_tx(move |tx| {
+                tx.execute(
+                    "UPDATE works
+                     SET phase = COALESCE(?2, phase),
+                         usage_json = COALESCE(?3, usage_json),
+                         updated_at_ms = ?4
+                     WHERE id = ?1
+                       AND status IN ('queued', 'running', 'waiting_approval')",
+                    params![work_id, phase, usage_json, now],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Reads the latest durable `WorkContextStats` snapshot emitted for a Work.
+    pub async fn latest_work_context_stats(
+        &self,
+        work_id: &str,
+    ) -> StorageResult<Option<openo1_protocol::WorkContextStats>> {
+        let work_id = work_id.to_string();
+        self.db
+            .read_interactive(move |conn| {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT payload_json FROM event_log
+                         WHERE work_id = ?1
+                           AND scope_kind = 'work'
+                           AND scope_id = ?1
+                           AND worker_id IS NULL
+                           AND event_type = 'work_context_stats'
+                         ORDER BY seq DESC LIMIT 1",
+                        params![work_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(json) = raw else {
+                    return Ok(None);
+                };
+                match serde_json::from_str::<EventMsg>(&json) {
+                    Ok(EventMsg::WorkContextStats(stats)) => Ok(Some(stats)),
+                    _ => Ok(None),
+                }
             })
             .await
     }

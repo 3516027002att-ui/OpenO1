@@ -118,6 +118,17 @@ impl PreparedWorkResume {
         matches!(&self.checkpoint, WorkCheckpoint::Standard(_))
     }
 
+    pub fn consumed_injection_ids(&self) -> &[String] {
+        match &self.checkpoint {
+            WorkCheckpoint::Standard(ckpt) => &ckpt.consumed_injection_ids,
+            WorkCheckpoint::Orchestrated(state) => &state.consumed_injection_ids,
+        }
+    }
+
+    pub fn checkpoint_seq(&self) -> u64 {
+        self.meta.seq
+    }
+
     pub fn is_boost(&self) -> bool {
         match &self.checkpoint {
             WorkCheckpoint::Standard(ckpt) => ckpt.profile_kind == OrchestrationProfileKind::Boost,
@@ -535,6 +546,7 @@ impl HeraclitusEngine {
                         ckpt.usage,
                         ckpt.tool_calls_count,
                         ckpt.receipts,
+                        ckpt.consumed_injection_ids,
                         ckpt.file_change_ledger,
                         artifact_dir,
                         checkpoint_dir,
@@ -584,6 +596,12 @@ impl HeraclitusEngine {
 
                 if let Some(max_turns) = self.config.max_turns_override {
                     state.profile.default_worker_step_limit = max_turns.max(1);
+                }
+                if resumed.config.workflow.is_some()
+                    || state.profile.kind == OrchestrationProfileKind::Pro
+                {
+                    state.profile.max_parallel_workers =
+                        resumed.effective_concurrency_gate().limit();
                 }
 
                 if state.is_boost() {

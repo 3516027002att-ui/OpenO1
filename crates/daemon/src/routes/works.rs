@@ -91,9 +91,11 @@ pub async fn get_work(
         .list_pending_approvals(Some(&id), None)
         .await
         .unwrap_or_default();
+    let context_stats = state.runtime.work_manager().get_work_context_stats(&id).await;
     let mut response = json!({
         "work": work,
         "pending_approvals": pending_approvals,
+        "context_stats": context_stats,
     });
     if state.runtime.work_manager().is_independent_workflow(&work).await {
         response["independent_workflow"] = Value::Bool(true);

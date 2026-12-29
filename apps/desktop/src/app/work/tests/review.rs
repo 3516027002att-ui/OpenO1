@@ -305,6 +305,7 @@ fn review_waits_for_fresh_detail_and_diff_after_a_persisted_event() {
             work,
             pending_approvals: vec![],
             independent_workflow: None,
+            context_stats: None,
         }),
     );
     confirm(&mut app);

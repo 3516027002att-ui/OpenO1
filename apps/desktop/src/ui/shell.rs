@@ -13,8 +13,9 @@ mod navigation;
 mod toolbar;
 use navigation::{History, travel};
 pub(super) use navigation::{
-    go, new_chat, temporary_chat, new_work, open_chat, open_work, remember, restoring_chat,
-    select_scope, select_work_scope, show_panel, toggle_right, work_started,
+    go, new_chat, temporary_chat, new_work, open_chat, open_work, open_work_in_panel, remember,
+    restoring_chat, select_scope, select_task_in_panel, select_work_scope, show_panel,
+    toggle_right, work_started,
 };
 use toolbar::Menu;
 pub(super) use toolbar::{preferences_menu, scope_menu};
@@ -52,6 +53,7 @@ struct Layout {
     stage: f32,
     panel: f32,
     drawer: bool,
+    swapped: bool,
     compact: bool,
     left_limit: f32,
 }
@@ -96,10 +98,12 @@ impl Layout {
                 .unwrap_or_else(|| (width * 0.36).round().clamp(RIGHT_MIN_W, RIGHT_MAX_W))
                 .clamp(RIGHT_MIN_W, room)
         };
+        let swapped = !drawer && prefs.display.panel_swapped;
         Self {
             left,
             panel,
             drawer,
+            swapped,
             compact,
             stage: (width - left - panel).max(0.0),
             left_limit,
@@ -139,28 +143,34 @@ fn shell(root: &Root, width: f32, height: f32, insets: rune::ChromeInsets) -> El
     if layout.left > 0.0 {
         panes = panes.child(sidebar::view(root, layout.left));
     }
-    panes = panes.child(stage::view(
-        root,
-        layout.stage,
-        layout.compact,
-        height,
-    ));
-    if layout.panel > 0.0 {
-        let pane = right_panel::view(root, layout.panel);
-        panes = if layout.drawer {
-            panes
-                .child(el().key("drawer-reserved").w(layout.panel).h_full())
-                .child(motion::drawer(
-                    pane.key("right-drawer")
-                        .role("region")
-                        .label("工作面板")
-                        .pin(None, Some(0.0), Some(0.0), Some(0.0))
-                        .hit()
-                        .raise(),
-                ))
-        } else {
-            panes.child(motion::drawer(pane)).child(panel_resizer(root, layout))
-        };
+    let stage_el = stage::view(root, layout.stage, layout.compact, height);
+    if layout.panel > 0.0 && layout.swapped {
+        let pane = right_panel::view(root, layout.panel, height, false, true);
+        panes = panes
+            .child(motion::drawer(pane))
+            .child(stage_el)
+            .child(panel_resizer(root, layout));
+    } else {
+        panes = panes.child(stage_el);
+        if layout.panel > 0.0 {
+            let pane = right_panel::view(root, layout.panel, height, layout.drawer, false);
+            panes = if layout.drawer {
+                panes
+                    .child(el().key("drawer-reserved").w(layout.panel).h_full())
+                    .child(motion::drawer(
+                        pane.key("right-drawer")
+                            .role("region")
+                            .label("工作面板")
+                            .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                            .hit()
+                            .raise(),
+                    ))
+            } else {
+                panes
+                    .child(motion::drawer(pane))
+                    .child(panel_resizer(root, layout))
+            };
+        }
     }
     if layout.left > 0.0 {
         panes = panes.child(resizer(root, layout));
@@ -218,6 +228,15 @@ fn shell(root: &Root, width: f32, height: f32, insets: rune::ChromeInsets) -> El
     shell = shell.child(panes).child(overlays(root));
     if let Some(commands) = crate::ui::slash::popup(root) {
         shell = shell.child(commands);
+    }
+    if let Some(tooltip) = crate::ui::composer::context_tooltip(root) {
+        shell = shell.child(tooltip);
+    }
+    if let Some(tooltip) = crate::ui::composer::work_context_tooltip(root) {
+        shell = shell.child(tooltip);
+    }
+    if let Some(popup) = workdesk::permissions::popup(root) {
+        shell = shell.child(popup);
     }
     if root.ui.shortcuts_open {
         shell = shell
@@ -299,7 +318,6 @@ fn panel_resizer(root: &Root, layout: Layout) -> El {
     let mut grip = el()
         .key("resize-right-panel")
         .w(12.0)
-        .pin(None, Some(0.0), Some(layout.panel - 6.0), Some(0.0))
         .role("separator")
         .label("拖动调整工作面板宽度，双击恢复自动宽度")
         .hit()
@@ -307,6 +325,11 @@ fn panel_resizer(root: &Root, layout: Layout) -> El {
         .center()
         .cursor(rune::Cursor::ResizeColumn)
         .hover(t.text.alpha(0.045));
+    grip = if layout.swapped {
+        grip.pin(Some(layout.left + layout.panel - 6.0), Some(0.0), None, Some(0.0))
+    } else {
+        grip.pin(None, Some(0.0), Some(layout.panel - 6.0), Some(0.0))
+    };
     if root.ui.shell.panel_drag_width.is_some() {
         grip = grip.child(el().w(2.0).h_full().fill(t.accent));
     }
@@ -319,7 +342,8 @@ fn panel_resizer(root: &Root, layout: Layout) -> El {
             drag.data = layout.panel;
         }
         let limit = (layout.stage + layout.panel - tokens::DOCK_STAGE_W).max(tokens::RIGHT_MIN_W);
-        let next = (drag.data - drag.dx).clamp(tokens::RIGHT_MIN_W, limit);
+        let delta = if layout.swapped { drag.dx } else { -drag.dx };
+        let next = (drag.data + delta).clamp(tokens::RIGHT_MIN_W, limit);
         tx.instant();
         if drag.phase != Phase::Up {
             root.ui.shell.panel_drag_width = Some(next);

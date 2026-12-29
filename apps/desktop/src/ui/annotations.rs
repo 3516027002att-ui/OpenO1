@@ -257,10 +257,41 @@ fn reveal(root: &mut Root, ann: &InlineAnnotation, tx: &mut Tx) {
     } else if ann.target_node_id.starts_with("terminal:") {
         root.app
             .toast(ToastKind::Info, "终端内容随运行更新，已保留选中时的快照。");
-    } else if let Some(id) = ann.target_node_id.strip_prefix("work:") {
-        let id = id.split('/').next().unwrap_or(id);
+    } else if let Some(rest) = ann.target_node_id.strip_prefix("work:") {
+        let (id, suffix) = match rest.find('/') {
+            Some(pos) => (&rest[..pos], &rest[pos..]),
+            None => (rest, ""),
+        };
+        if let Some(worker_id) = suffix
+            .strip_prefix('/')
+            .filter(|s| !s.is_empty() && !s.contains('/'))
+            && !suffix.starts_with("/message/")
+            && suffix != "/stream"
+            && root.app.works.selected.as_deref() == Some(id)
+            && root
+                .app
+                .works
+                .workers
+                .get(worker_id)
+                .is_some_and(|w| w.summary.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        {
+            if !crate::ui::workdesk::work_conversation_visible(root) {
+                root.ui.workspace.list_for = None;
+                shell::show_panel(root, RightTab::Work);
+            }
+            let selection = root.app.works.selection_generation();
+            root.ui.workspace.meta_for = Some(selection);
+            tx.scroll_center_in(format!("work-meta-body-{selection}"), &ann.target_node_id);
+            return;
+        }
         if crate::ui::workdesk::conversation::central_node(root, &ann.target_node_id) {
             let scroll = crate::ui::workdesk::conversation::SCROLL;
+            tx.release_stick_bottom(scroll);
+            tx.scroll_center_in(scroll, &ann.target_node_id);
+            return;
+        }
+        if crate::ui::workdesk::conversation::panel_node(root, &ann.target_node_id) {
+            let scroll = crate::ui::workdesk::conversation::PANEL_SCROLL;
             tx.release_stick_bottom(scroll);
             tx.scroll_center_in(scroll, &ann.target_node_id);
             return;
@@ -272,7 +303,10 @@ fn reveal(root: &mut Root, ann: &InlineAnnotation, tx: &mut Tx) {
         if root.app.works.selected.as_deref() == Some(id) {
             root.ui.workspace.list_for = None;
             shell::show_panel(root, RightTab::Work);
-            tx.scroll_center_in(format!("work-detail-{id}"), &ann.target_node_id);
+            tx.scroll_center_in(
+                crate::ui::workdesk::conversation::PANEL_SCROLL,
+                &ann.target_node_id,
+            );
         } else {
             root.app
                 .toast(ToastKind::Info, "任务已切换，保留原回复快照。");

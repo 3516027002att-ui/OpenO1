@@ -13,6 +13,8 @@ pub use history::CompactionView;
 pub use history::ContextManager;
 pub use history::DEFAULT_COMPACTION_HIGH_WATER_BPS;
 pub use history::DEFAULT_COMPACTION_LOW_WATER_BPS;
+pub use history::HandoffLedger;
+pub use history::MAX_HANDOFF_LEDGER_BYTES;
 pub use model::ArtifactLoader;
 pub use model::ChatCompletionsClient;
 pub use model::DeltaCallback;

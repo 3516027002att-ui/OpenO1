@@ -5,7 +5,6 @@ use crate::api::{ApiError, Client};
 use crate::app::{AppState, Command, ConnPhase, ToastKind, UiHint, apply};
 use crate::features::{approvals, system};
 use crate::ui::Root;
-use crate::ui::settings_view::ServiceCheck;
 use std::time::{Duration, Instant};
 
 pub(super) fn poll(root: &mut Root, tx: &mut rune::Tx) -> bool {
@@ -124,14 +123,12 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
     use Command as C;
     match cmd {
         C::RefreshCapabilities => {
-            let check = ServiceCheck::current(root);
-            if root.app.conn.phase != ConnPhase::Ready || root.app.conn.resync_pending.is_some()
-                || root.ui.settings.service_check == Some(check) {
+            if root.app.conn.phase != ConnPhase::Ready || root.app.conn.resync_pending.is_some() {
                 return;
             }
-            // One read-only refresh for both panels. A reconnect retires the
-            // indicator. Do not compete with a pending desktop lease refresh.
-            root.ui.settings.service_check = Some(check);
+            // One read-only refresh. A reconnect retires the snapshot; do not
+            // compete with a pending desktop lease refresh.
+            let daemon = root.app.conn.daemon_generation;
             let read = LeaseRead {
                 generation: root.app.lease_generation,
                 request: root.app.lease_read_generation,
@@ -141,11 +138,9 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                 client,
                 |c| Ok((system::health(c)?, system::capabilities(c)?)),
                 move |root, res| {
-                    if ServiceCheck::current(root) != check {
+                    if root.app.conn.daemon_generation != daemon {
                         return UiHint::None;
                     }
-                    root.ui.settings.service_check = None;
-                    root.ui.settings.service_failed = res.is_err().then_some(check);
                     let Ok((health, capabilities)) = res else { return UiHint::None };
                     let app = &mut root.app;
                     app.health = Some(health);

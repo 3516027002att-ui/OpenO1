@@ -45,9 +45,40 @@ fn update_wanted<'a>(app: &'a AppState, ui: &mut UiState) {
         len == CAPACITY
     };
     'collect: {
+        if app.nav.screen == Screen::Library {
+            for entry in &app.library.entries {
+                if entry.mime_type.starts_with("image/")
+                    && !entry.mime_type.eq_ignore_ascii_case("image/svg+xml")
+                    && entry.byte_len <= artifacts::MAX_PREVIEW_DOWNLOAD_BYTES
+                    && let Some(aid) = entry
+                        .artifact_id
+                        .as_deref()
+                        .or(entry.fallback_artifact_id.as_deref())
+                    && aid.starts_with("art_")
+                    && push(aid)
+                {
+                    break 'collect;
+                }
+            }
+            for item in &app.library.items {
+                if item.mime_type.starts_with("image/")
+                    && !item.mime_type.eq_ignore_ascii_case("image/svg+xml")
+                    && item.byte_len <= artifacts::MAX_PREVIEW_DOWNLOAD_BYTES
+                    && item.artifact_id.starts_with("art_")
+                    && push(&item.artifact_id)
+                {
+                    break 'collect;
+                }
+            }
+            break 'collect;
+        }
         for attachment in &app.composer.attachments {
-            if attachment.mime.starts_with("image/") && let Some(id) = &attachment.artifact_id
-                && push(id) {
+            if attachment.mime.starts_with("image/")
+                && !attachment.mime.eq_ignore_ascii_case("image/svg+xml")
+                && let Some(id) = &attachment.artifact_id
+                && id.starts_with("art_")
+                && push(id)
+            {
                 break 'collect;
             }
         }
@@ -110,7 +141,8 @@ pub(super) fn poll(root: &mut Root, tx: &mut Tx) -> bool {
     if root.app.is_preview() { return false; }
     let ui = &mut root.ui;
     let mut changed = finish_decodes(ui);
-    if root.app.nav.screen != Screen::Chat || root.app.conn.phase != ConnPhase::Ready
+    if !matches!(root.app.nav.screen, Screen::Chat | Screen::Library)
+        || root.app.conn.phase != ConnPhase::Ready
         || root.app.client.is_none() || ui.images.is_none() {
         return changed;
     }

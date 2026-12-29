@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::api::dto::{
-    PlanItemArg, TokenUsage, WorkDiffSummary, WorkRecord, WorkRollbackOutcome,
+    PlanItemArg, TokenUsage, WorkContextStats, WorkDiffSummary, WorkRecord, WorkRollbackOutcome,
 };
 use crate::app::AppState;
 
@@ -39,6 +39,179 @@ pub struct WorkerEntry {
     pub status: String,
     pub phase: String,
     pub summary: Option<String>,
+}
+
+/// Currently executing tool call for the active Work, keyed by `(worker_id, call_id)`
+/// so multi-worker `call_id` collisions can never clobber another worker's row.
+#[derive(Debug, Clone)]
+pub struct ActiveToolCall {
+    pub call_id: String,
+    pub worker_id: Option<String>,
+    pub tool_name: String,
+    pub summary: String,
+    pub started_at: std::time::Instant,
+}
+
+const MAX_ACTIVE_WORK_CACHE: usize = 4;
+const MAX_ACTIVE_REASONING_BYTES: usize = 1024 * 1024;
+const MAX_ACTIVE_TOOLS: usize = 32;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ActiveWorkSnapshot {
+    pub transcript: transcript::Live,
+    pub live_usage: Option<TokenUsage>,
+    pub context_stats: Option<WorkContextStats>,
+    pub plan: Vec<PlanItemArg>,
+    pub plan_explanation: Option<String>,
+    pub active_tools: BTreeMap<(Option<String>, String), ActiveToolCall>,
+}
+
+impl ActiveWorkSnapshot {
+    fn is_empty(&self) -> bool {
+        !self.transcript.reasoning.visible()
+            && self.transcript.message.is_empty()
+            && !self.transcript.streaming
+            && self.live_usage.is_none()
+            && self.context_stats.is_none()
+            && self.plan.is_empty()
+            && self.active_tools.is_empty()
+    }
+
+    fn reasoning_bytes(&self) -> usize {
+        self.transcript.reasoning.byte_capacity()
+    }
+
+    pub fn insert_tool(&mut self, call: ActiveToolCall) {
+        if self.active_tools.len() >= MAX_ACTIVE_TOOLS
+            && let Some(first_key) = self.active_tools.keys().next().cloned()
+        {
+            self.active_tools.remove(&first_key);
+        }
+        self.active_tools
+            .insert((call.worker_id.clone(), call.call_id.clone()), call);
+    }
+
+    pub fn remove_tool(&mut self, worker_id: Option<String>, call_id: &str) {
+        self.active_tools.remove(&(worker_id, call_id.to_owned()));
+    }
+}
+
+/// Bounded in-memory slot cache keeping up to 4 active Works' prefixes (`plan`,
+/// `live_usage`, `context_stats`, `reasoning`, `active_tools`) so Chat-delegated
+/// Works never drop their opening context before the user opens Workdesk.
+#[derive(Debug, Clone, Default)]
+pub struct ActiveWorkCache {
+    entries: HashMap<String, ActiveWorkSnapshot>,
+    order: VecDeque<String>,
+    reasoning_bytes: usize,
+}
+
+impl ActiveWorkCache {
+    pub(crate) fn get_mut(&mut self, work_id: &str) -> Option<&mut ActiveWorkSnapshot> {
+        self.entries.get_mut(work_id)
+    }
+
+    pub(crate) fn entry_mut(&mut self, work_id: &str) -> &mut ActiveWorkSnapshot {
+        if !self.entries.contains_key(work_id) {
+            while self.entries.len() >= MAX_ACTIVE_WORK_CACHE {
+                if let Some(old) = self.order.pop_front() {
+                    if let Some(removed) = self.entries.remove(&old) {
+                        self.reasoning_bytes =
+                            self.reasoning_bytes.saturating_sub(removed.reasoning_bytes());
+                    }
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(work_id.to_owned());
+            self.entries
+                .insert(work_id.to_owned(), ActiveWorkSnapshot::default());
+        } else if let Some(pos) = self.order.iter().position(|id| id == work_id) {
+            self.order.remove(pos);
+            self.order.push_back(work_id.to_owned());
+        }
+        self.entries
+            .get_mut(work_id)
+            .expect("entry just inserted")
+    }
+
+    pub(crate) fn save(&mut self, work_id: String, snap: ActiveWorkSnapshot) {
+        if snap.is_empty() {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&work_id) {
+            self.reasoning_bytes = self.reasoning_bytes.saturating_sub(prev.reasoning_bytes());
+        }
+        let added = snap.reasoning_bytes();
+        while self.entries.len() >= MAX_ACTIVE_WORK_CACHE
+            || (self.reasoning_bytes + added > MAX_ACTIVE_REASONING_BYTES && !self.order.is_empty())
+        {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if old == work_id {
+                continue;
+            }
+            if let Some(removed) = self.entries.remove(&old) {
+                self.reasoning_bytes =
+                    self.reasoning_bytes.saturating_sub(removed.reasoning_bytes());
+            }
+        }
+        self.order.retain(|id| id != &work_id);
+        self.order.push_back(work_id.clone());
+        self.reasoning_bytes = self.reasoning_bytes.saturating_add(added);
+        self.entries.insert(work_id, snap);
+    }
+
+    pub(crate) fn take(&mut self, work_id: &str) -> Option<ActiveWorkSnapshot> {
+        let removed = self.entries.remove(work_id)?;
+        self.order.retain(|id| id != work_id);
+        self.reasoning_bytes = self.reasoning_bytes.saturating_sub(removed.reasoning_bytes());
+        Some(removed)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.reasoning_bytes = 0;
+    }
+
+    pub(crate) fn recompute_bytes(&mut self) {
+        self.reasoning_bytes = self.entries.values().map(ActiveWorkSnapshot::reasoning_bytes).sum();
+    }
+}
+
+pub(crate) fn summarize_tool_args(tool_name: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let extracted = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .and_then(|val| {
+            for key in ["cmd", "command", "path", "file_path", "rel_path", "query", "url", "title"] {
+                if let Some(s) = val.get(key).and_then(serde_json::Value::as_str)
+                    && !s.trim().is_empty()
+                {
+                    return Some(s.trim().to_owned());
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| {
+            if is_shell(tool_name) || !trimmed.starts_with('{') {
+                trimmed.to_owned()
+            } else {
+                String::new()
+            }
+        });
+    let line = extracted.lines().next().unwrap_or("").trim();
+    let end = line.floor_char_boundary(line.len().min(120));
+    if end < line.len() {
+        format!("{}…", &line[..end])
+    } else {
+        line.to_owned()
+    }
 }
 
 /// Only public completions observed for the selection. Worker call IDs can
@@ -146,6 +319,9 @@ pub struct WorkView {
     pub diff_loading: bool,
     pub diff_error: Option<String>,
     pub live_usage: Option<TokenUsage>,
+    pub context_stats: Option<WorkContextStats>,
+    pub active_tools: BTreeMap<(Option<String>, String), ActiveToolCall>,
+    pub(crate) active_cache: ActiveWorkCache,
     pub(crate) transcript: transcript::Live,
     pub(crate) pending_start: Option<transcript::PendingStart>,
     pub(crate) progress: progress::ProgressCache,
@@ -227,10 +403,23 @@ impl WorkView {
 
     pub fn clear_for_chat(&mut self) {
         self.injections.active.interrupt();
-        self.transcript.park();
+        if let Some(old_id) = self.selected.clone() {
+            let snap = ActiveWorkSnapshot {
+                transcript: std::mem::take(&mut self.transcript),
+                live_usage: self.live_usage.take(),
+                context_stats: self.context_stats.take(),
+                plan: std::mem::take(&mut self.plan),
+                plan_explanation: self.plan_explanation.take(),
+                active_tools: std::mem::take(&mut self.active_tools),
+            };
+            self.active_cache.save(old_id, snap);
+        } else {
+            self.transcript.park();
+        }
         *self = Self {
             injections: std::mem::take(&mut self.injections),
             transcript: std::mem::take(&mut self.transcript),
+            active_cache: std::mem::take(&mut self.active_cache),
             // Independent of selection. Lookup checks the Work, project and parent.
             progress: std::mem::take(&mut self.progress),
             writes: std::mem::take(&mut self.writes),
@@ -249,13 +438,37 @@ impl WorkView {
         }
         self.injections.active.interrupt();
         self.selection = self.selection.wrapping_add(1);
-        if let Some(old_id) = &self.selected
-            && !self.list.iter().any(|item| &item.id == old_id)
-        {
-            self.phase_times.remove(old_id);
+        if let Some(old_id) = self.selected.take() {
+            if !self.list.iter().any(|item| item.id == old_id) {
+                self.phase_times.remove(&old_id);
+            }
+            let snap = ActiveWorkSnapshot {
+                transcript: std::mem::take(&mut self.transcript),
+                live_usage: self.live_usage.take(),
+                context_stats: self.context_stats.take(),
+                plan: std::mem::take(&mut self.plan),
+                plan_explanation: self.plan_explanation.take(),
+                active_tools: std::mem::take(&mut self.active_tools),
+            };
+            self.active_cache.save(old_id, snap);
         }
-        if !self.transcript.for_task(&work_id) {
-            self.transcript = Default::default();
+        let restored = self.active_cache.take(&work_id);
+        if let Some(snap) = restored {
+            self.transcript = snap.transcript;
+            self.live_usage = snap.live_usage;
+            self.context_stats = snap.context_stats;
+            self.plan = snap.plan;
+            self.plan_explanation = snap.plan_explanation;
+            self.active_tools = snap.active_tools;
+        } else {
+            if !self.transcript.for_task(&work_id) {
+                self.transcript = Default::default();
+            }
+            self.live_usage = None;
+            self.context_stats = None;
+            self.plan.clear();
+            self.plan_explanation = None;
+            self.active_tools.clear();
         }
         self.selected = Some(work_id);
         self.progress.restore(self.list.iter().find(|w| self.selected.as_ref() == Some(&w.id)));
@@ -268,12 +481,9 @@ impl WorkView {
         self.diff = None;
         self.diff_loading = false;
         self.diff_error = None;
-        self.live_usage = None;
         self.refresh.forget_detail();
         self.refresh.forget_diff();
         self.last_rollback = None;
-        self.plan.clear();
-        self.plan_explanation = None;
         self.evidence.clear();
         self.tool_receipts.clear();
         self.command_events.clear();
@@ -295,6 +505,9 @@ impl WorkView {
         self.diff_loading = false;
         self.diff_error = None;
         self.live_usage = None;
+        self.context_stats = None;
+        self.active_tools.clear();
+        self.active_cache.clear();
         self.refresh = Refresh::default();
         self.revoke_review();
         self.diff = None;
@@ -314,6 +527,8 @@ impl WorkView {
         self.tool_receipts.clear();
         self.command_events.clear();
         self.live_usage = None;
+        self.context_stats = None;
+        self.active_tools.clear();
         self.diff_error = None;
         self.last_rollback = None;
         self.detail_loading = false;
@@ -586,6 +801,9 @@ impl WorkView {
             self.diff = None;
             self.last_rollback = None;
             self.live_usage = None;
+            self.context_stats = None;
+            self.active_tools.clear();
+            self.active_cache.clear();
             self.plan.clear();
             self.plan_explanation = None;
             self.evidence.clear();
@@ -821,6 +1039,7 @@ mod tests {
                 work: row("A", 11),
                 pending_approvals: vec![approval],
                 independent_workflow: None,
+                context_stats: None,
             }),
         );
         assert!(state.approvals.is_empty());
@@ -842,6 +1061,7 @@ mod tests {
                 work: row("B", 66),
                 pending_approvals: vec![],
                 independent_workflow: None,
+                context_stats: None,
             }),
         );
         assert_eq!(state.works.list.len(), 1);

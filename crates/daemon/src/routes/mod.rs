@@ -1,6 +1,7 @@
 pub mod artifacts;
 pub mod chats;
 pub mod memory;
+pub mod openui;
 pub mod projects;
 pub mod system;
 pub mod works;
@@ -40,10 +41,50 @@ pub fn build_router(state: DaemonState) -> Router {
     let artifact_routes = Router::new()
         .route(
             "/v1/artifacts",
-            post(artifacts::upload_artifact).layer(DefaultBodyLimit::disable()),
+            get(artifacts::list_artifacts)
+                .post(artifacts::upload_artifact)
+                .layer(DefaultBodyLimit::disable()),
         )
-        .route("/v1/artifacts/{id}", get(artifacts::download_artifact))
-        .route("/v1/artifacts/{id}/meta", get(artifacts::get_artifact_meta));
+        .route(
+            "/v1/artifacts/{id}",
+            get(artifacts::download_artifact).patch(artifacts::patch_artifact),
+        )
+        .route("/v1/artifacts/{id}/meta", get(artifacts::get_artifact_meta))
+        .route("/v1/library/entries", get(artifacts::list_library_entries))
+        .route(
+            "/v1/library/entries/{id}",
+            patch(artifacts::patch_library_entry).delete(artifacts::delete_library_entry),
+        )
+        .route(
+            "/v1/library/entries/{id}/pin",
+            post(artifacts::pin_library_entry),
+        )
+        .route(
+            "/v1/library/external-refs",
+            post(artifacts::register_external_ref),
+        )
+        .route(
+            "/v1/library/external-refs/{id}/verify",
+            post(artifacts::verify_external_ref),
+        )
+        .route(
+            "/v1/library/external-refs/{id}/relocate",
+            post(artifacts::relocate_external_ref),
+        )
+        .route(
+            "/v1/library/storage-usage",
+            get(artifacts::get_storage_usage),
+        )
+        .route("/v1/library/gc", post(artifacts::run_artifact_gc))
+        .route(
+            "/v1/library/storage-policy",
+            get(artifacts::get_storage_policy).put(artifacts::put_storage_policy),
+        )
+        .route("/v1/composer-drafts", get(artifacts::list_composer_drafts))
+        .route(
+            "/v1/composer-drafts/{key}",
+            put(artifacts::put_composer_draft).delete(artifacts::delete_composer_draft),
+        );
 
     let v1_routes = Router::new()
         // Health, Capabilities, Settings & Model Pool
@@ -136,9 +177,18 @@ pub fn build_router(state: DaemonState) -> Router {
         .route("/v1/chats/{id}/interrupt", post(chats::interrupt_chat))
         .route("/v1/chats/{id}/turns/{turn_id}/interrupt", post(chats::interrupt_chat_turn))
         .route(
+            "/v1/chats/{id}/interrupted-turn",
+            get(artifacts::get_interrupted_turn),
+        )
+        .route(
+            "/v1/chats/{id}/turns/{turn_id}/continue",
+            post(artifacts::continue_interrupted_turn),
+        )
+        .route(
             "/v1/chats/{id}/memory-snapshot/refresh",
             post(chats::refresh_chat_memory_snapshot),
         )
+        .route("/v1/chats/{id}/compact", post(chats::compact_chat))
         .route("/v1/chats/{id}/typing", put(chats::put_chat_typing_state))
         .route(
             "/v1/chats/{id}/work-notifications",
@@ -193,6 +243,14 @@ pub fn build_router(state: DaemonState) -> Router {
         .route("/v1/works/{id}/resume", post(works::resume_work))
         .route("/v1/works/{id}/inject", post(works::inject_work))
         .route(
+            "/v1/works/{id}/attachments",
+            get(artifacts::list_work_attachments),
+        )
+        .route(
+            "/v1/works/{id}/injections",
+            get(artifacts::list_work_injections),
+        )
+        .route(
             "/v1/works/{id}/workers/{worker_id}/control",
             post(works::control_worker),
         )
@@ -214,6 +272,14 @@ pub fn build_router(state: DaemonState) -> Router {
             "/v1/desktop/emergency-stop/reset",
             post(works::post_desktop_emergency_stop_reset),
         )
+        // OpenUI Lang declarative documents, state CAS, read-only queries & Edit Mode merge
+        .route("/v1/openui/library", get(openui::get_library))
+        .route("/v1/openui/documents", get(openui::list_documents))
+        .route("/v1/openui/documents/{id}", get(openui::get_document))
+        .route("/v1/openui/documents/{id}/state", patch(openui::patch_state))
+        .route("/v1/openui/documents/{id}/events", post(openui::submit_event))
+        .route("/v1/openui/documents/{id}/patch", post(openui::patch_source))
+        .route("/v1/openui/query", post(openui::execute_query))
         // Unified Real-Time Event Stream (SSE)
         .route("/v1/events", get(events_sse_handler))
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES));

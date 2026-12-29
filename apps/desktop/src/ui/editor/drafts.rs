@@ -49,6 +49,10 @@ impl Backup {
     pub(super) fn retained(&self) -> bool {
         self.due.is_some() || self.key.is_some()
     }
+
+    pub(super) fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -207,6 +211,7 @@ fn restore_one(root: &mut Root, snapshot: Restored) {
     let mut doc = Document {
         path,
         scratch,
+        artifact: None,
         origin: format!("file:{}", crate::api::client::idempotency_key()),
         locate: None,
         work: false,
@@ -292,7 +297,7 @@ pub(crate) fn restore(root: &mut Root) {
 
 fn job(id: u64, doc: &mut Document, cleanup: Option<Arc<rune::QuitCleanup>>) -> Option<Job> {
     doc.backup.due = None;
-    if doc.temporary {
+    if doc.temporary || doc.artifact.is_some() {
         return None;
     }
     let Buffer::Text { edit, source, .. } = &doc.buffer else {
@@ -451,7 +456,7 @@ pub(crate) fn guard_exit(root: &mut Root, tx: &mut Tx, exit: Exit) -> bool {
     let mut pending = ed.drafts.busy.is_some();
     for (&id, doc) in &mut ed.docs {
         pending |= doc.saving;
-        if doc.temporary {
+        if doc.temporary || doc.artifact.is_some() {
             continue;
         }
         if doc.backup.due.is_some()
@@ -534,7 +539,9 @@ pub(in crate::ui) fn flush(root: &mut Root, cleanup: &Arc<rune::QuitCleanup>) {
     };
     let ed = &mut root.ui.editor;
     for (&id, doc) in &mut ed.docs {
-        if (doc.backup.due.is_some() || doc.backup.error || !doc.backup.backed && doc.dirty())
+        if !doc.temporary
+            && doc.artifact.is_none()
+            && (doc.backup.due.is_some() || doc.backup.error || !doc.backup.backed && doc.dirty())
             && let Some(job) = job(id, doc, Some(cleanup.clone()))
         {
             submit(&mut ed.drafts, handle.clone(), job);

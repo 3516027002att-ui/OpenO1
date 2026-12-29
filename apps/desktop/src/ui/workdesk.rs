@@ -56,8 +56,8 @@ pub struct WorkUi {
     pub(crate) list_for: Option<u64>,
     pub(crate) files_for: Option<u64>,
     pub(crate) cancel_for: Option<u64>,
-    pub(crate) prompt_for: Option<u64>,
     pub(crate) progress_for: Option<u64>,
+    pub(crate) meta_for: Option<u64>,
 }
 
 impl WorkUi {
@@ -77,11 +77,19 @@ impl WorkUi {
         self.show_all = false;
     }
 
-    pub fn dismiss(&mut self) -> bool {
+    pub(in crate::ui) fn close_menu(&mut self) {
+        self.menu = None;
+    }
+
+    pub(crate) fn dismiss(&mut self) -> bool {
         self.menu.take().is_some()
             | self.permission_menu.take().is_some()
             | self.cancel_for.take().is_some()
             | self.files_for.take().is_some()
+    }
+
+    pub(in crate::ui) fn permission_menu_open(&self) -> bool {
+        self.permission_menu.is_some()
     }
 
     fn toggle(&mut self, menu: Menu) {
@@ -207,6 +215,7 @@ pub(super) fn tier_name(tier: Tier) -> &'static str {
     match tier {
         Tier::Standard => "Standard",
         Tier::Boost => "Boost",
+        Tier::Workflow => "Dynamic Workflow",
         Tier::Pro => "Pro",
     }
 }
@@ -580,7 +589,7 @@ fn popup(root: &Root, menu: Menu) -> El {
             TIER,
             Side::Top,
             Align::Start,
-            218.0,
+            248.0,
         ),
         Menu::Permission => (
             "work-permission-menu",
@@ -664,6 +673,7 @@ fn tier_details(tier: Tier) -> (&'static str, &'static str, &'static str) {
     match tier {
         Tier::Standard => ("work-tier-standard", "tier-one", "普通任务"),
         Tier::Boost => ("work-tier-boost", "tier-two", "兼顾预算和质量"),
+        Tier::Workflow => ("work-tier-workflow", "branch", "脚本编排多代理并发"),
         Tier::Pro => ("work-tier-pro", "tier-three", "已锁定"),
     }
 }
@@ -734,7 +744,7 @@ fn tier_button(root: &Root, width: f32) -> El {
 
 fn tier_options(root: &Root, mut list: El) -> El {
     let t = tokens::tokens();
-    for (index, tier) in [Tier::Standard, Tier::Boost, Tier::Pro]
+    for (index, tier) in [Tier::Standard, Tier::Boost, Tier::Workflow, Tier::Pro]
         .into_iter()
         .enumerate()
     {
@@ -1106,7 +1116,11 @@ fn work_row(root: &Root, work: &WorkRecord) -> El {
             {
                 root.ui.workspace.list_for = None;
                 root.ui.workspace.menu = None;
-                shell::open_work(root, &id);
+                if in_conversation(root) {
+                    shell::open_work(root, &id);
+                } else {
+                    shell::open_work_in_panel(root, &id);
+                }
             }
         })
 }
@@ -1217,10 +1231,67 @@ pub(super) fn tasks(root: &Root, home: bool) -> El {
     list
 }
 
+fn visible_panel_work_iter(root: &Root) -> impl Iterator<Item = &WorkRecord> {
+    root.app
+        .visible_works()
+        .iter()
+        .filter(|w| root.app.work_in_scope(w) && (root.app.nav.include_archived || !w.archived))
+}
+
+pub(super) fn visible_panel_work_count(root: &Root) -> usize {
+    visible_panel_work_iter(root).count()
+}
+
+pub(super) fn visible_panel_works(root: &Root) -> Vec<&WorkRecord> {
+    visible_panel_work_iter(root).collect()
+}
+
 pub(super) fn in_conversation(root: &Root) -> bool {
     root.app.nav.screen == Screen::Work
         && root.ui.workspace.conversation
         && root.app.works.selected.is_some()
+}
+
+/// Right-panel Work tab renders a Work conversation directly when not already
+/// displaying a main-stage Work conversation (avoiding duplicate side-by-side views).
+pub(super) fn in_panel_conversation(root: &Root) -> bool {
+    !in_conversation(root)
+        && !root.app.prefs.right_collapsed
+        && root.app.nav.right_tab == crate::app::RightTab::Work
+        && root.ui.workspace.list_for != Some(root.app.works.selection_generation())
+        && root.app.selected_work().is_some()
+}
+
+pub(super) fn work_conversation_visible(root: &Root) -> bool {
+    in_conversation(root) || in_panel_conversation(root)
+}
+
+/// When the right-panel Work tab is visible and exactly one Work exists in
+/// scope, automatically select it so the user enters its conversation directly.
+pub(in crate::ui) fn sync_panel_selection(root: &mut Root) -> bool {
+    if in_conversation(root)
+        || root.app.prefs.right_collapsed
+        || root.app.nav.right_tab != crate::app::RightTab::Work
+        || root.ui.workspace.list_for == Some(root.app.works.selection_generation())
+        || root.app.works.selected.is_some()
+        || root.app.works.next_after_id.is_some()
+        || root.app.works.detail_failed
+        || root.app.works.detail_too_large.is_some()
+    {
+        return false;
+    }
+    let single = {
+        let mut iter = visible_panel_work_iter(root);
+        match (iter.next(), iter.next()) {
+            (Some(only), None) if !only.compact => Some(only.id.clone()),
+            _ => None,
+        }
+    };
+    let Some(id) = single else {
+        return false;
+    };
+    shell::select_task_in_panel(root, &id);
+    true
 }
 
 pub(super) fn pending_approval<'a>(root: &'a Root, work: &WorkRecord) -> Option<&'a crate::api::dto::PendingApprovalView> {
@@ -1252,6 +1323,7 @@ pub fn view(root: &Root, width: f32, height: f32) -> El {
     let compact = measure < 528.0;
     let showing_list = !root.app.prefs.right_collapsed
         && root.app.nav.right_tab == crate::app::RightTab::Work
+        && !in_panel_conversation(root)
         && (root.app.selected_work().is_none()
             || root.ui.workspace.list_for == Some(root.app.works.selection_generation()));
     let mut body = col()
@@ -1270,7 +1342,7 @@ pub fn view(root: &Root, width: f32, height: f32) -> El {
         body = body.child(
             col().w_full().gap(8.0)
                 .child(text(format!("补充指令 · {which}")).font(tokens::section()).color(t.text).truncate())
-                .child(crate::ui::right_panel::injection::view(root,work,root.app.works.selection_generation()))
+                .child(crate::ui::right_panel::injection::view(root,work,root.app.works.selection_generation(),360.0))
         );
     }
     body = body.child(heading(root, measure)).child(writing_area(root, measure));

@@ -462,6 +462,8 @@ pub struct StandardRunCheckpoint {
     #[serde(default)]
     pub receipts: Vec<ExecutionReceipt>,
     #[serde(default)]
+    pub consumed_injection_ids: Vec<String>,
+    #[serde(default)]
     pub file_change_ledger: WorkFileChangeLedger,
     pub completed: bool,
     #[serde(default)]
@@ -500,6 +502,7 @@ impl StandardRunCheckpoint {
             usage,
             tool_calls_count,
             receipts,
+            consumed_injection_ids: Vec::new(),
             file_change_ledger,
             completed: false,
             abort_reason: None,

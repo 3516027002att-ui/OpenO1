@@ -1669,8 +1669,8 @@ fn resolve_direct_ref(
             scope_id: chat_id,
             layer: role,
             anchor_handle: None,
-            title: preview,
-            content,
+            title: openo1_openui::strip_protocol_markers(&preview).into_owned(),
+            content: openo1_openui::strip_protocol_markers(&content).into_owned(),
             relevance_bps: 10_000,
             matched_by_ref: true,
             created_at_ms: i64_to_u64(created),
@@ -2069,18 +2069,22 @@ fn hydrate_recall_hits_batch(
                         created_at_ms: i64_to_u64(created),
                     }
                 }
-                RecallEntityKind::ChatNode => RecallHit {
-                    entity_kind: kind,
-                    entity_id: id,
-                    scope_id: row.get(1)?,
-                    layer: row.get(2)?,
-                    anchor_handle: None,
-                    title: row.get(3)?,
-                    content: row.get(4)?,
-                    relevance_bps,
-                    matched_by_ref: false,
-                    created_at_ms: i64_to_u64(row.get(5)?),
-                },
+                RecallEntityKind::ChatNode => {
+                    let preview: String = row.get(3)?;
+                    let content: String = row.get(4)?;
+                    RecallHit {
+                        entity_kind: kind,
+                        entity_id: id,
+                        scope_id: row.get(1)?,
+                        layer: row.get(2)?,
+                        anchor_handle: None,
+                        title: openo1_openui::strip_protocol_markers(&preview).into_owned(),
+                        content: openo1_openui::strip_protocol_markers(&content).into_owned(),
+                        relevance_bps,
+                        matched_by_ref: false,
+                        created_at_ms: i64_to_u64(row.get(5)?),
+                    }
+                }
                 RecallEntityKind::ProjectMemory => RecallHit {
                     entity_kind: kind,
                     entity_id: id,

@@ -9,6 +9,7 @@ use openo1_apply_patch::PatchObserver;
 use openo1_apply_patch::is_within_allowed_roots;
 use openo1_apply_patch::resolve_target_path;
 use openo1_protocol::ApprovalPolicy;
+use openo1_protocol::BlockerSource;
 use openo1_protocol::CapabilityPolicy;
 use openo1_protocol::EventMsg;
 use openo1_protocol::ReviewDecision;
@@ -43,10 +44,24 @@ static FALLBACK_APPROVAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub enum ToolError {
     #[error("{0}")]
     RespondToModel(String),
+    #[error("[blocker_source={}] {message}", blocker_source.as_str())]
+    Blocked {
+        blocker_source: BlockerSource,
+        message: String,
+    },
     #[error("aborted: {0}")]
     Aborted(String),
     #[error("fatal tool error: {0}")]
     Fatal(String),
+}
+
+impl ToolError {
+    pub fn blocked(blocker_source: BlockerSource, message: impl Into<String>) -> Self {
+        Self::Blocked {
+            blocker_source,
+            message: message.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +113,20 @@ pub trait ApprovalRequester: Send + Sync {
 #[async_trait]
 pub trait EventEmitter: Send + Sync {
     async fn emit(&self, msg: EventMsg);
+}
+
+/// Optional Work-side observer notified whenever `emit_milestone` records a milestone,
+/// enabling `WorkCallbackPolicy::ReportOnMilestone` callbacks to the parent Chat.
+#[async_trait]
+pub trait MilestoneObserver: Send + Sync {
+    async fn on_milestone(
+        &self,
+        phase: &str,
+        summary: &str,
+        status: &str,
+        evidence_refs: &[String],
+        blocker_source: Option<BlockerSource>,
+    );
 }
 
 /// Optional policy enforced BEFORE [`SessionApprovals`] and handler approval checks.
@@ -314,6 +343,10 @@ pub struct ToolContext {
     pub role_tag: String,
     pub scope_id: String,
     pub work_id: Option<String>,
+    /// Host-only grant allowing a read-only worker (`sandbox_policy = ReadOnly`)
+    /// to retain its parent `FullAccess` Work's host read scope while remaining
+    /// strictly unable to write. Re-checked against live `approvals`.
+    pub allow_host_read: bool,
     /// Set only by the host after admission against a concrete Work project.
     pub work_project: bool,
     /// Set by the host for this turn only. Never inferred from model text.
@@ -341,6 +374,13 @@ pub struct ToolContext {
     pub patch_observer: Option<Arc<dyn PatchObserver>>,
     pub binary_artifact_writer: Option<Arc<dyn BinaryArtifactWriter>>,
     pub daemon_loopback_port: Option<u16>,
+    /// Authentic receipt/call/artifact IDs observed so far in this turn or run,
+    /// used by `emit_milestone` for O(1) verification of `evidence_refs`.
+    pub valid_receipt_ids: Option<Arc<std::sync::RwLock<std::collections::HashSet<String>>>>,
+    /// Optional Work-side observer forwarding `emit_milestone` to `WorkCompletionObserver`.
+    pub milestone_observer: Option<Arc<dyn MilestoneObserver>>,
+    /// Optional hot-reloadable `SkillRegistry` scoped to trusted user + workspace roots.
+    pub skill_registry: Option<crate::skills::SkillRegistry>,
     pub cancel_token: CancellationToken,
 }
 
@@ -352,6 +392,7 @@ impl ToolContext {
             role_tag: "default".to_string(),
             scope_id: "root".to_string(),
             work_id: None,
+            allow_host_read: false,
             work_project: false,
             work_intent: None,
             chat_id: None,
@@ -373,6 +414,9 @@ impl ToolContext {
             patch_observer: None,
             binary_artifact_writer: None,
             daemon_loopback_port: None,
+            valid_receipt_ids: None,
+            milestone_observer: None,
+            skill_registry: None,
             cancel_token: CancellationToken::new(),
         }
     }
@@ -445,9 +489,21 @@ impl ToolContext {
         }
     }
 
+    fn live_full_access_read(&self) -> bool {
+        self.allow_host_read
+            && self.capability_policy.allow_workspace_read
+            && self
+                .approvals
+                .permission_tier()
+                .is_none_or(|t| t == openo1_protocol::PermissionTier::FullAccess)
+    }
+
     pub fn is_read_allowed(&self, path: &Path) -> bool {
         if self.work_project && !self.capability_policy.allow_workspace_read {
             return false;
+        }
+        if self.live_full_access_read() {
+            return true;
         }
         match &self.sandbox_policy {
             SandboxPolicy::DangerFullAccess => true,
@@ -458,8 +514,10 @@ impl ToolContext {
     }
 
     pub(crate) fn restricted_project_root(&self) -> Option<&Path> {
-        (self.work_project && !matches!(self.sandbox_policy, SandboxPolicy::DangerFullAccess))
-            .then_some(&self.workspace_root)
+        (self.work_project
+            && !matches!(self.sandbox_policy, SandboxPolicy::DangerFullAccess)
+            && !self.live_full_access_read())
+        .then_some(&self.workspace_root)
     }
 
     pub fn is_write_allowed(&self, path: &Path) -> bool {

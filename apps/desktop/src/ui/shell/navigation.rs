@@ -208,6 +208,14 @@ fn switch_screen(root: &mut Root, destination: Screen, restored_scope: Option<bo
         return;
     }
     match destination {
+        Screen::Library => {
+            if root.app.health.as_ref().is_none_or(|h| h.artifact_library)
+                && !root.app.library.loading
+            {
+                root.app.library.query = root.ui.library_query.text.trim().to_owned();
+                adapter::dispatch(root, Command::LoadLibrary { reset: true });
+            }
+        }
         Screen::Memory if !root.app.memory.loading => {
             adapter::dispatch(
                 root,
@@ -220,6 +228,10 @@ fn switch_screen(root: &mut Root, destination: Screen, restored_scope: Option<bo
         Screen::Models => {
             adapter::dispatch(root, Command::LoadProviders);
             adapter::dispatch(root, Command::LoadBindings);
+        }
+        Screen::Settings => {
+            crate::ui::settings_view::refresh_max_agents(root);
+            crate::ui::settings_view::refresh_storage_policy(root);
         }
         Screen::Work => workdesk::reload(root),
         _ => {}
@@ -586,7 +598,12 @@ pub(crate) fn show_panel(root: &mut Root, tab: RightTab) {
                 adapter::dispatch(root, Command::LoadDiff { work_id });
             }
         }
-        RightTab::Work if root.app.works.list.is_empty() => workdesk::reload(root),
+        RightTab::Work => {
+            if root.app.works.list.is_empty() {
+                workdesk::reload(root);
+            }
+            workdesk::sync_panel_selection(root);
+        }
         _ => {}
     }
 }
@@ -632,8 +649,35 @@ pub(crate) fn open_work(root: &mut Root, id: &str) {
     select_task(root, id);
 }
 
+/// Open a Work directly inside the right-hand Work panel without leaving the
+/// current screen (used by Chat report/tool links and multi-work panel rows).
+pub(crate) fn open_work_in_panel(root: &mut Root, id: &str) {
+    if id.trim().is_empty() || restoring_chat(root) {
+        return;
+    }
+    dismiss(root);
+    crate::ui::editor::stop_preview(root);
+    root.app.prefs.right_collapsed = false;
+    root.app.nav.right_tab = RightTab::Work;
+    select_work_record(root, id, false);
+    if root.app.works.list.is_empty() && workdesk::online(root) {
+        workdesk::reload(root);
+    }
+}
+
+pub(in crate::ui) fn select_task_in_panel(root: &mut Root, id: &str) {
+    select_work_record(root, id, false);
+}
+
 fn select_task(root: &mut Root, id: &str) {
-    if root.app.nav.screen != Screen::Work || id.trim().is_empty() {
+    if root.app.nav.screen != Screen::Work {
+        return;
+    }
+    select_work_record(root, id, true);
+}
+
+fn select_work_record(root: &mut Root, id: &str, enter_main_stage: bool) {
+    if id.trim().is_empty() {
         return;
     }
     if root.app.works.selected.as_deref() != Some(id) {
@@ -644,7 +688,9 @@ fn select_task(root: &mut Root, id: &str) {
         root.ui.worker_steer_target = None;
         root.bind_injection();
     }
-    root.ui.workspace.conversation = true;
+    if enter_main_stage {
+        root.ui.workspace.conversation = true;
+    }
     root.ui.workspace.list_for = None;
     root.ui.workspace.files_for = None;
     root.ui.workspace.cancel_for = None;

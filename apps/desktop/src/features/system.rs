@@ -46,3 +46,15 @@ pub fn reset_emergency_stop(client: &Client, expected_stop_id: &str) -> Result<D
     client.post_json("/v1/desktop/emergency-stop/reset", &[],
         &crate::api::dto::ResetEmergencyStopRequest { expected_stop_id }, None)
 }
+
+pub fn put_setting(
+    client: &Client,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<(), ApiError> {
+    let mut map = serde_json::Map::new();
+    map.insert(key.to_owned(), value);
+    let body = serde_json::json!({ "settings": map });
+    let _: serde_json::Value = client.put_json("/v1/settings", &[], &body)?;
+    Ok(())
+}

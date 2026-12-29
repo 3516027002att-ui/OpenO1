@@ -13,6 +13,8 @@ pub(super) struct WorkflowTurn<'a, F> {
     pub state: &'a mut SharedState,
     pub supervisor: &'a mut SubagentSupervisor,
     pub controls: &'a mut mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
+    pub inject_rx: &'a mut Option<mpsc::UnboundedReceiver<WorkInjection>>,
+    pub injections: &'a mut InjectionTracker,
     pub leases: &'a WorkspaceLeaseManager,
     pub artifacts: Option<&'a ArtifactStore>,
     pub artifact_arc: Option<Arc<ArtifactStore>>,
@@ -200,9 +202,15 @@ impl<F: Fn(EventMsg)> WorkflowTurn<'_, F> {
             if !gate.passed {
                 return Err(rejected(gate.reason));
             }
+            let active_guidance = self.state.round_guidance.clone();
             let mut jobs = self
                 .runtime
-                .next_batch(self.state, &root, &plan, guidance)
+                .next_batch(
+                    self.state,
+                    &root,
+                    &plan,
+                    active_guidance.as_deref().or(guidance),
+                )
                 .map_err(rejected)?;
             if jobs.is_empty() {
                 return Ok(());
@@ -221,7 +229,7 @@ impl<F: Fn(EventMsg)> WorkflowTurn<'_, F> {
     fn checkpoint_progress(&mut self) {
         self.state.accumulated_usage = *self.usage;
         self.state.accumulated_tool_calls = *self.calls;
-        save_checkpoint(self.checkpoints, self.state);
+        save_orchestrated_checkpoint(self.checkpoints, self.state, self.injections);
     }
 
     fn remaining_ms(&self) -> u64 {
@@ -425,7 +433,14 @@ impl<F: Fn(EventMsg)> WorkflowTurn<'_, F> {
         }
         let mut failure = None;
         while self.supervisor.has_active_workers() {
-            let event = next_supervisor_or_control(self.supervisor, self.controls).await;
+            let event = next_supervisor_or_control_with_inject(
+                self.supervisor,
+                self.controls,
+                self.inject_rx,
+                Some(self.state),
+                Some(self.injections),
+            )
+            .await;
             let Some(event) = event else {
                 failure.get_or_insert_with(|| rejected("supervisor stopped"));
                 break;

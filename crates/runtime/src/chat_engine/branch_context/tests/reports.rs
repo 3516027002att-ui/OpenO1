@@ -157,6 +157,7 @@ async fn a_report_never_moves_to_a_different_head_during_synthesis() -> RuntimeR
         };
         let body = openo1_protocol::EventMsg::AgentMessage {
             message: report.content_text.clone(),
+            role: None,
         };
         let original = works.append_event(scope.clone(), body.clone()).await?;
         works.append_event(scope.clone(), body).await?;

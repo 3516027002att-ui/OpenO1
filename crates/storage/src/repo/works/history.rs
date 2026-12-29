@@ -2,7 +2,7 @@
 //! Do not replay the SSE ring, parse private checkpoints, or return arbitrary
 //! event JSON. Live stream cursors and durable SQLite seqs are independent.
 
-use openo1_protocol::{StepStatus, WorkHistoryEvent, WorkHistoryKind, WorkHistoryPage};
+use openo1_protocol::{PlanItemArg, StepStatus, WorkHistoryEvent, WorkHistoryKind, WorkHistoryPage};
 use rusqlite::{Row, params, types::ValueRef};
 use serde::Deserialize;
 
@@ -43,7 +43,7 @@ impl WorksRepo {
                            AND scope_kind = 'work' AND scope_id = ?1
                            AND project_id IS ?3 AND chat_id IS ?4
                            AND event_type IN (
-                               'agent_message', 'tool_call_end', 'orchestration_phase_changed',
+                               'agent_message', 'agent_reasoning', 'tool_call_end', 'orchestration_phase_changed',
                                'work_state_changed', 'worker_lifecycle', 'work_steering',
                                'boost_progress', 'verification_recorded', 'plan_update'
                            )
@@ -54,7 +54,7 @@ impl WorksRepo {
                         let Some((event, bytes)) = project_event(row, &work_id) else {
                             continue;
                         };
-                        if let (Some(parent), WorkHistoryKind::AgentMessage { message }) =
+                        if let (Some(parent), WorkHistoryKind::AgentMessage { message, .. }) =
                             (chat.as_deref(), &event.kind)
                             && legacy_report(&tx, &work_id, parent, event.seq, message)?
                         {
@@ -138,6 +138,9 @@ struct PublicFields {
     run_id: Option<String>,
     worker_id: Option<String>,
     message: Option<String>,
+    text: Option<String>,
+    #[serde(rename = "r", alias = "role")]
+    role: Option<String>,
     tool_name: Option<String>,
     success: Option<bool>,
     duration_ms: Option<u64>,
@@ -149,12 +152,20 @@ struct PublicFields {
     route: Option<String>,
     round: Option<u64>,
     passed: Option<bool>,
+    explanation: Option<String>,
     plan: Option<Vec<Step>>,
 }
 
 #[derive(Deserialize)]
 struct Step {
+    step: Option<String>,
     status: StepStatus,
+}
+
+fn sanitize_plan_text(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    let end = trimmed.floor_char_boundary(trimmed.len().min(max_bytes));
+    trimmed[..end].to_owned()
 }
 
 fn label(value: String) -> Option<String> {
@@ -189,6 +200,10 @@ fn project_event(row: &Row<'_>, id: &str) -> Option<(WorkHistoryEvent, usize)> {
     let kind = match fields.kind.as_str() {
         "agent_message" if main => Kind::AgentMessage {
             message: fields.message.filter(|text| !text.trim().is_empty())?,
+            role: fields.role.filter(|r| matches!(r.as_str(), "note" | "milestone")),
+        },
+        "agent_reasoning" if main => Kind::Reasoning {
+            text: fields.text.filter(|text| !text.trim().is_empty())?,
         },
         "tool_call_end" => Kind::ToolCall {
             name: label(fields.tool_name?)?,
@@ -221,12 +236,29 @@ fn project_event(row: &Row<'_>, id: &str) -> Option<(WorkHistoryEvent, usize)> {
         },
         "plan_update" => {
             let plan = fields.plan?;
+            let steps = plan
+                .iter()
+                .take(24)
+                .filter_map(|s| {
+                    let step = sanitize_plan_text(s.step.as_deref()?, 240);
+                    (!step.is_empty()).then_some(PlanItemArg {
+                        step,
+                        status: s.status,
+                    })
+                })
+                .collect();
+            let explanation = fields
+                .explanation
+                .map(|e| sanitize_plan_text(&e, 480))
+                .filter(|e| !e.is_empty());
             Kind::Plan {
                 completed: plan
                     .iter()
                     .filter(|step| step.status == StepStatus::Completed)
                     .count() as u64,
                 total: plan.len() as u64,
+                steps,
+                explanation,
             }
         }
         _ => return None,

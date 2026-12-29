@@ -71,6 +71,26 @@ const MIGRATIONS: &[Migration] = &[
         name: "v11_work_permissions",
         sql: include_str!("sql/v11_work_permissions.sql"),
     },
+    Migration {
+        version: 12,
+        name: "v12_attachments_recovery_library",
+        sql: include_str!("sql/v12_attachments_recovery_library.sql"),
+    },
+    Migration {
+        version: 13,
+        name: "v13_workflow_execution_tier",
+        sql: include_str!("sql/v13_workflow_execution_tier.sql"),
+    },
+    Migration {
+        version: 14,
+        name: "v14_openui_documents",
+        sql: include_str!("sql/v14_openui_documents.sql"),
+    },
+    Migration {
+        version: 15,
+        name: "v15_library_dedup_and_source_identity",
+        sql: include_str!("sql/v15_library_dedup_and_source_identity.sql"),
+    },
 ];
 
 /// Git may check out these reviewed files with LF or CRLF.
@@ -125,6 +145,22 @@ fn checksum_matches(version: i64, compiled: &str, recorded: &str) -> bool {
             "c2af011219f7970dafc75e1226c281a8fa1618dac77ee327accb0c37fff9317a",
             "774f3e364ee4d6d7e3e0f2200c37114ee8a27d16e96ef59c45938bfd120c26ac",
         ],
+        12 => [
+            "2d91b0887eb211926c1b3c4d185b7009f6e694695a082f85b6b59ca4863075d3",
+            "a16b7c82e4f6186c16352ba39501b8e676b526fa5e7d4c6032f7a4ef0e5f5cb8",
+        ],
+        13 => [
+            "6cc9cc39f83bc4848e7e016fa56e7e509b4be41e31e6bc71ac25d993d54d1587",
+            "8d5d464557937d9ea376e552354bf0ff99f1cbcce3182bf94befd122a1bd99d8",
+        ],
+        14 => [
+            "3989d45d616b195e6086a1a02fd957593aa3b67199e504cb4f4d9dd16541c030",
+            "e8c3b3fa9d0795e06df74f7f5914f8e613ee8da422d5009809df8f3c22485e94",
+        ],
+        15 => [
+            "421f22058404c74a3482ea582832a1fb13ec4aa2a277fa2ac1a970884de45f9c",
+            "ca442924862951dca92c4dfa7a56f4460b562cdb8391dfa2bf7fe1bab869b80c",
+        ],
         _ => return false,
     };
     known.contains(&compiled) && known.contains(&recorded)
@@ -166,7 +202,7 @@ pub fn run_migrations(conn: &mut Connection) -> StorageResult<()> {
         // remain intact while the CHECK constraint is replaced. SQLite only
         // accepts this PRAGMA outside a transaction, so disable it before
         // opening the atomic migration transaction and restore it afterward.
-        let rebuilds_foreign_key_parents = migration.version == 2;
+        let rebuilds_foreign_key_parents = migration.version == 2 || migration.version == 14;
         if rebuilds_foreign_key_parents {
             conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
         }
@@ -575,6 +611,90 @@ mod tests {
             );
             assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn v15_dedups_library_backfills_source_chat_and_preserves_artifacts() -> StorageResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("library-v15.db");
+        let conn = Connection::open(&path)?;
+        old_database(&conn, 14)?;
+        conn.execute_batch(
+            "INSERT INTO chats (id, active_branch_id, active_leaf_node_id, temporary, do_not_remember, created_at_ms, updated_at_ms, last_message_at_ms)
+             VALUES ('c_real', 'main', 'n_real', 0, 0, 10, 10, 10),
+                    ('c_tmp', 'main', 'n_tmp', 1, 1, 11, 11, 11);
+
+             INSERT INTO artifacts (artifact_id, sha256, byte_len, kind, mime_type, original_name, metadata_json, created_at_ms, last_accessed_at_ms)
+             VALUES ('art_11111111', '1111111111111111111111111111111111111111111111111111111111111111', 100, 'upload', 'text/markdown', 'PRD.md', '{}', 100, 100),
+                    ('art_22222222', '2222222222222222222222222222222222222222222222222222222222222222', 200, 'upload', 'text/markdown', 'PRD.md', '{}', 200, 200),
+                    ('art_33333333', '3333333333333333333333333333333333333333333333333333333333333333', 300, 'upload', 'text/markdown', 'PRD.md', '{}', 300, 300),
+                    ('art_aaaaaaaa', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 40, 'upload', 'text/markdown', 'README.md', '{}', 100, 100),
+                    ('art_bbbbbbbb', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 50, 'upload', 'text/markdown', 'README.md', '{}', 200, 200);
+
+             INSERT INTO library_entries (id, storage_mode, artifact_id, display_name, mime_type, byte_len, created_at_ms, updated_at_ms)
+             VALUES ('lib_old', 'managed_blob', 'art_11111111', 'PRD.md', 'text/markdown', 100, 100, 100),
+                    ('lib_mid', 'managed_blob', 'art_22222222', 'prd.md', 'text/markdown; charset=utf-8', 200, 200, 250),
+                    ('lib_new', 'managed_blob', 'art_33333333', 'PRD.md', 'text/markdown', 300, 300, 300);
+
+             INSERT INTO chat_nodes (id, chat_id, branch_id, seq, role, attachments_json, created_at_ms)
+             VALUES ('n_real', 'c_real', 'main', 1, 'user', '[{\"type\":\"file_artifact\",\"artifact_id\":\"art_33333333\"}]', 400),
+                    ('n_tmp', 'c_tmp', 'main', 1, 'user', '[{\"type\":\"file_artifact\",\"artifact_id\":\"art_11111111\"}]', 410),
+                    ('n_bad', 'c_real', 'main', 2, 'user', 'not-valid-json', 420);",
+        )?;
+        // Add two pathed external_ref rows sharing the same basename `README.md`.
+        conn.execute_batch(
+            "INSERT INTO external_file_refs (id, canonical_path, display_name, mime_type, byte_len, created_at_ms, updated_at_ms)
+             VALUES ('xref_a', '  D:\\a\\README.md\\  ', 'README.md', 'text/markdown', 40, 100, 100),
+                    ('xref_b', 'D:\\b\\README.md', 'README.md', 'text/markdown', 50, 200, 200);
+             INSERT INTO library_entries (id, storage_mode, external_ref_id, display_name, mime_type, byte_len, created_at_ms, updated_at_ms)
+             VALUES ('lib_xa', 'external_ref', 'xref_a', 'README.md', 'text/markdown', 40, 100, 100),
+                    ('lib_xb', 'external_ref', 'xref_b', 'README.md', 'text/markdown', 50, 200, 200);",
+        )?;
+        drop(conn);
+
+        let mut conn = Connection::open(&path)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        run_migrations(&mut conn)?;
+        assert_eq!(current_schema_version(&conn)?, MIGRATIONS.last().unwrap().version);
+
+        // Only the latest pathless PRD.md remains, while both distinct pathed README.md survive.
+        let mut stmt = conn.prepare(
+            "SELECT id, source_chat_id, source_node_id, source_path_norm FROM library_entries ORDER BY id",
+        )?;
+        type Row = (String, Option<String>, Option<String>, Option<String>);
+        let rows: Vec<Row> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "lib_new".to_string(),
+                    Some("c_real".to_string()),
+                    Some("n_real".to_string()),
+                    None,
+                ),
+                (
+                    "lib_xa".to_string(),
+                    None,
+                    None,
+                    Some("d:\\a\\readme.md".to_string()),
+                ),
+                (
+                    "lib_xb".to_string(),
+                    None,
+                    None,
+                    Some("d:\\b\\readme.md".to_string()),
+                ),
+            ]
+        );
+
+        // All 3 immutable SHA-256 artifacts remain untouched.
+        let art_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get(0))?;
+        assert_eq!(art_count, 5);
+        assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
         Ok(())
     }
 }

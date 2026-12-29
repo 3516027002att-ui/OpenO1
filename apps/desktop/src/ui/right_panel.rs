@@ -51,6 +51,12 @@ fn activate(root: &mut Root, tab: RightTab) {
         {
             adapter::dispatch(root, Command::LoadApprovals);
         }
+        RightTab::Work => {
+            if root.app.works.list.is_empty() {
+                workdesk::reload(root);
+            }
+            workdesk::sync_panel_selection(root);
+        }
         _ => {}
     }
 }
@@ -70,6 +76,7 @@ fn tab_button(
         RightTab::Diff => "changes",
         RightTab::Approvals => "verify",
         RightTab::Editor => "pencil",
+        RightTab::Canvas => "canvas",
     };
     let mut button = row()
         .key(key)
@@ -78,8 +85,8 @@ fn tab_button(
         .focusable(true)
         .label(format!("{label} {count}"))
         .h(32.0)
-        .px(if compact { 4.0 } else { 7.0 })
-        .gap(4.0)
+        .px(if compact { 3.0 } else { 6.0 })
+        .gap(if compact { 3.0 } else { 4.0 })
         .items_center()
         .radius(8.0)
         .fill(if selected {
@@ -113,9 +120,14 @@ fn tab_button(
     button.on_press(move |root: &mut Root| activate(root, tab))
 }
 
-pub fn view(root: &Root, width: f32) -> El {
+pub fn view(root: &Root, width: f32, height: f32, drawer: bool, swapped: bool) -> El {
     let t = tokens::tokens();
-    let compact = width < 444.0;
+    let compact = width < 488.0;
+    let panel_works = (root.app.nav.right_tab == RightTab::Work)
+        .then(|| workdesk::visible_panel_works(root));
+    let work_count = panel_works
+        .as_ref()
+        .map_or_else(|| workdesk::visible_panel_work_count(root), Vec::len);
     let changes = root
         .app
         .works
@@ -130,13 +142,13 @@ pub fn view(root: &Root, width: f32) -> El {
         .min_w(0.0)
         .grow(1.0)
         .items_center()
-        .gap(4.0)
+        .gap(if compact { 2.0 } else { 4.0 })
         .child(tab_button(
             root,
             RightTab::Work,
             "right-work",
             "任务",
-            root.app.visible_works().len(),
+            work_count,
             compact,
         ))
         .child(tab_button(
@@ -157,46 +169,232 @@ pub fn view(root: &Root, width: f32) -> El {
         ))
         .child(tab_button(
             root, RightTab::Editor, "right-editor", "工作区", root.ui.editor.tab_count(), compact,
+        ))
+        .child(tab_button(
+            root, RightTab::Canvas, "right-canvas", "画布", root.app.openui.canvas_count(), compact,
         ));
-    let header = row()
+    let mut header = row()
         .key("right-header")
         .w_full()
         .h(tokens::PANEL_HEADER_H)
         .items_center()
-        .px(10.0)
-        .child(tabs)
-        .child(icons::button("x", "关闭工作面板", shell::toggle_right).key("drawer-close"));
+        .px(8.0)
+        .gap(2.0)
+        .child(tabs);
+    if !drawer {
+        let label = if swapped {
+            "将工作面板移回右侧"
+        } else {
+            "将工作面板移到中间"
+        };
+        header = header.child(
+            icons::button("swap", label, |root| {
+                let next = !root.app.prefs.display.panel_swapped;
+                root.app.prefs.display.panel_swapped = next;
+                adapter::display::save(root);
+            })
+            .key("panel-swap")
+            .checked(swapped),
+        );
+    }
+    header = header.child(icons::button("x", "关闭工作面板", shell::toggle_right).key("drawer-close"));
     let content = match root.app.nav.right_tab {
-        RightTab::Work => work_tab(root, width),
+        RightTab::Work => work_tab(
+            root,
+            panel_works.as_deref().unwrap_or(&[]),
+            width,
+            (height - tokens::PANEL_HEADER_H).max(0.0),
+        ),
         RightTab::Diff => changes::view(root),
         RightTab::Approvals => approvals::view(root),
         RightTab::Editor => crate::ui::editor::panel(root, width - 1.0),
+        RightTab::Canvas => crate::ui::openui::canvas::panel(root, width - 1.0),
     };
-    row()
-        .key("right")
-        .w(width)
-        .h_full()
+    let body = col()
+        .grow(1.0)
         .min_w(0.0)
-        .child(el().w(1.0).h_full().fill(t.separator))
+        .h_full()
+        .fill(t.card)
+        .child(header)
+        .child(widgets::divider())
+        .child(motion::accordion_body(content));
+    let mut panel = row().key("right").w(width).h_full().min_w(0.0);
+    if swapped && !drawer {
+        panel = panel
+            .child(body)
+            .child(el().w(1.0).h_full().fill(t.separator));
+    } else {
+        panel = panel
+            .child(el().w(1.0).h_full().fill(t.separator))
+            .child(body);
+    }
+    panel
+}
+
+fn panel_work_row(root: &Root, work: &crate::api::dto::WorkRecord) -> El {
+    let t = tokens::tokens();
+    let generation = root.app.works.selection_generation();
+    let id = work.id.clone();
+    let display = workdesk::display_status(root, work);
+    let status = workdesk::status_label(display, work);
+    let title = if work.title.trim().is_empty() {
+        work.prompt
+            .lines()
+            .next()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("未命名任务")
+    } else {
+        work.title.as_str()
+    };
+    let selected = root.app.works.selected.as_deref() == Some(id.as_str())
+        && (workdesk::in_conversation(root)
+            || root.ui.workspace.list_for != Some(generation));
+    let phase = workdesk::phase_label(&work.phase);
+    let mut meta = vec![workdesk::tier_name(work.execution_tier).to_owned()];
+    if matches!(
+        display,
+        crate::api::dto::WorkStatus::Queued
+            | crate::api::dto::WorkStatus::Running
+            | crate::api::dto::WorkStatus::WaitingApproval
+    ) && !phase.is_empty()
+        && phase != status
+        && !phase.contains('_')
+    {
+        meta.push(phase.to_owned());
+    }
+    let subtitle = meta.join(" · ");
+    row()
+        .key(format!("panel-work-row-{id}"))
+        .role("button")
+        .label(format!("{title} · {status}"))
+        .focusable(true)
+        .w_full()
+        .min_w(0.0)
+        .min_h(44.0)
+        .px(10.0)
+        .py(7.0)
+        .gap(8.0)
+        .items_center()
+        .radius(10.0)
+        .fill(if selected {
+            t.bg.mix(t.accent, 0.085)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.press_overlay)
+        .press(t.press_overlay)
+        .press_scale(motion::PRESS_SCALE)
+        .child(icons::icon(
+            "work",
+            14.0,
+            if selected {
+                t.accent_text
+            } else {
+                t.text_secondary
+            },
+        ))
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .h_full()
-                .fill(t.card)
-                .child(header)
-                .child(widgets::divider())
-                .child(motion::accordion_body(content)),
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .font(tokens::body())
+                        .color(if selected { t.accent_text } else { t.text })
+                        .truncate(),
+                )
+                .child(widgets::caption(&subtitle).truncate()),
         )
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(workdesk::status_color(display)),
+        )
+        .child(motion::status_text(
+            text(status)
+                .key(format!("panel-work-status-{id}-{display:?}"))
+                .font(tokens::caption())
+                .color(workdesk::status_color(display)),
+        ))
+        .on_press(move |root: &mut Root| {
+            if generation == root.app.works.selection_generation()
+                && root
+                    .app
+                    .visible_works()
+                    .iter()
+                    .any(|w| w.id == id && root.app.work_in_scope(w))
+            {
+                root.ui.workspace.list_for = None;
+                root.ui.workspace.close_menu();
+                if workdesk::in_conversation(root) {
+                    shell::open_work(root, &id);
+                } else {
+                    shell::open_work_in_panel(root, &id);
+                }
+            }
+        })
 }
 
-fn work_tab(root: &Root, width: f32) -> El {
+fn work_group(
+    mut list: El,
+    root: &Root,
+    key: &str,
+    label: &str,
+    color: Color,
+    items: &[&crate::api::dto::WorkRecord],
+) -> El {
+    if items.is_empty() {
+        return list;
+    }
+    let header = row()
+        .key(format!("work-group-{key}"))
+        .w_full()
+        .pt(6.0)
+        .pb(2.0)
+        .px(4.0)
+        .gap(6.0)
+        .items_center()
+        .child(el().size(6.0, 6.0).radius(3.0).fill(color))
+        .child(widgets::caption(label).color(tokens::tokens().text_secondary))
+        .child(widgets::caption(&items.len().to_string()).font(tokens::tabular(tokens::caption())));
+    list = list.child(header);
+    for work in items {
+        list = list.child(panel_work_row(root, work));
+    }
+    list
+}
+
+fn work_tab(
+    root: &Root,
+    works: &[&crate::api::dto::WorkRecord],
+    width: f32,
+    height: f32,
+) -> El {
     let app = &root.app;
     let selection = app.works.selection_generation();
-    if root.ui.workspace.list_for != Some(selection)
-        && let Some(work) = app.selected_work()
-    {
-        return detail::view(root, work, width);
+    let in_main_stage = workdesk::in_conversation(root);
+    if !in_main_stage && root.ui.workspace.list_for != Some(selection) {
+        if let Some(work) = app.selected_work() {
+            let show_back = works.len() > 1
+                || app.works.next_after_id.is_some()
+                || works.first().is_some_and(|first| first.id != work.id);
+            return workdesk::conversation::panel_view(root, width, height, show_back);
+        }
+        if works.len() == 1
+            && app.works.next_after_id.is_none()
+            && app.works.detail_too_large.is_none()
+            && !app.works.detail_failed
+            && !works[0].compact
+            && (app.works.selected.is_none() || app.works.detail_loading)
+        {
+            return col()
+                .key("work-tab-opening")
+                .w_full()
+                .grow(1.0)
+                .center()
+                .child(motion::status_text(widgets::caption("正在打开任务对话…")));
+        }
     }
     let mut bar = row()
         .key("work-scope-bar")
@@ -214,16 +412,16 @@ fn work_tab(root: &Root, width: f32) -> El {
         bar = bar.child(widgets::button_tx("新建任务", widgets::Tone::Secondary, shell::new_work)
             .key("new-work-toggle"));
     }
-    let mut list = scroll("work-tab").child(bar);
+    let mut list = scroll("work-tab").gap(6.0).child(bar);
     if app.works.selected.is_some() && app.selected_work().is_none() {
         if app.works.detail_loading {
-            list = list.child(motion::status_text(widgets::caption("正在加载任务详情…")));
+            list = list.child(motion::status_text(widgets::caption("正在加载任务…")));
         } else if let Some(limit) = app.works.detail_too_large {
             let selected = app.works.selected.clone();
             list = list.child(widgets::banner(
-                &format!("所选任务详情超过 {} MiB，已保留选择和草稿。重新读取前无法操作此任务。", limit / (1024 * 1024)),
+                &format!("所选任务超过 {} MiB，已保留选择和草稿。重新读取前无法操作此任务。", limit / (1024 * 1024)),
                 widgets::Tone::Danger,
-            )).child(widgets::button("重新读取任务详情", widgets::Tone::Secondary, move |root| {
+            )).child(widgets::button("重新读取任务", widgets::Tone::Secondary, move |root| {
                 if root.app.works.selection_generation() == selection
                     && let Some(id) = selected.as_deref()
                     && root.app.works.selected.as_deref() == Some(id)
@@ -233,10 +431,81 @@ fn work_tab(root: &Root, width: f32) -> El {
             }).disabled(!workdesk::online(root)));
         } else if app.works.detail_failed {
             list = list.child(widgets::banner(
-                "任务详情加载失败，请重新选择任务。",
+                "任务加载失败，请重新选择任务。",
                 widgets::Tone::Danger,
             ));
         }
     }
-    list.child(workdesk::tasks(root, false))
+    if !workdesk::online(root) {
+        list = list.child(workdesk::connection(root));
+    } else if app.works.loading {
+        list = list.child(motion::status_text(
+            widgets::caption("正在同步任务…").key("work-loading"),
+        ));
+    } else if let Some(error) = &app.works.error {
+        list = list.child(motion::failure_feedback(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    widgets::caption(error)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .wrap_anywhere()
+                        .color(tokens::tokens().error),
+                )
+                .child(widgets::button("重试", widgets::Tone::Secondary, workdesk::reload)),
+        ));
+    } else if works.is_empty() && app.works.next_after_id.is_none() {
+        let label = if app.work_chat_filter().is_some() {
+            "这段会话还没有后台任务"
+        } else if app.nav.work_project().is_some() {
+            "这个项目还没有后台任务"
+        } else {
+            "还没有后台任务"
+        };
+        return list.child(
+            row()
+                .w_full()
+                .py(12.0)
+                .gap(10.0)
+                .items_center()
+                .child(icons::icon("layers", 18.0, tokens::tokens().text_tertiary))
+                .child(widgets::caption(label).wrap()),
+        );
+    }
+    if app.works.list_reduced && app.works.error.is_none() && app.works.next_after_id.is_none() {
+        list =
+            list.child(widgets::caption("本次读取的任务较少，可切换项目或会话查找任务。").wrap());
+    }
+    let t = tokens::tokens();
+    let mut running = Vec::new();
+    let mut completed = Vec::new();
+    let mut other = Vec::new();
+    for work in works {
+        match workdesk::display_status(root, work) {
+            crate::api::dto::WorkStatus::Queued
+            | crate::api::dto::WorkStatus::Running
+            | crate::api::dto::WorkStatus::WaitingApproval => running.push(*work),
+            crate::api::dto::WorkStatus::Completed => completed.push(*work),
+            _ => other.push(*work),
+        }
+    }
+    list = work_group(list, root, "running", "运行中", t.accent_text, &running);
+    list = work_group(list, root, "completed", "已完成", t.success, &completed);
+    list = work_group(list, root, "other", "已暂停 / 未完成", t.text_tertiary, &other);
+    if app.works.next_after_id.is_some() {
+        let busy = app.works.loading;
+        list = list.child(
+            widgets::button(
+                if busy { "正在加载…" } else { "加载更多任务" },
+                widgets::Tone::Ghost,
+                adapter::more_works,
+            )
+            .key("work-panel-more")
+            .disabled(busy || !workdesk::online(root)),
+        );
+    }
+    list
 }

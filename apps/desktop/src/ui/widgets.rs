@@ -56,6 +56,15 @@ pub fn chip<H>(label: &str, selected: bool, on_press: H) -> El
 where
     H: Fn(&mut Root) + 'static,
 {
+    chip_tx(label, selected, move |root, _| on_press(root))
+}
+
+/// Selectable capsule button with transaction handle (`&mut rune::Tx`).
+pub fn chip_tx(
+    label: &str,
+    selected: bool,
+    on_press: impl Fn(&mut Root, &mut rune::Tx) + 'static,
+) -> El {
     chip_with_role("button", label, selected, on_press)
 }
 
@@ -64,13 +73,24 @@ pub fn tab_chip<H>(label: &str, selected: bool, on_press: H) -> El
 where
     H: Fn(&mut Root) + 'static,
 {
+    tab_chip_tx(label, selected, move |root, _| on_press(root))
+}
+
+/// Tab item with transaction handle (`&mut rune::Tx`).
+pub fn tab_chip_tx(
+    label: &str,
+    selected: bool,
+    on_press: impl Fn(&mut Root, &mut rune::Tx) + 'static,
+) -> El {
     chip_with_role("tab", label, selected, on_press)
 }
 
-fn chip_with_role<H>(role: &'static str, label: &str, selected: bool, on_press: H) -> El
-where
-    H: Fn(&mut Root) + 'static,
-{
+fn chip_with_role(
+    role: &'static str,
+    label: &str,
+    selected: bool,
+    on_press: impl Fn(&mut Root, &mut rune::Tx) + 'static,
+) -> El {
     let t = tokens::tokens();
     el().role(role)
         .label(label)

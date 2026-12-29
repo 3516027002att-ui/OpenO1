@@ -10,6 +10,9 @@ use crate::artifacts::ArtifactStore;
 use crate::db::DbEngine;
 use crate::error::StorageError;
 use crate::error::StorageResult;
+use crate::models::ArtifactCategory;
+use crate::models::ArtifactLibraryPage;
+use crate::models::ArtifactLibraryQuery;
 use crate::models::ArtifactMetadata;
 use crate::models::ModelBinding;
 use crate::models::ModelProviderKind;
@@ -17,6 +20,7 @@ use crate::models::ModelProviderView;
 use crate::models::PutArtifactMeta;
 use crate::models::SettingEntry;
 use crate::models::StoredProviderDialect;
+use crate::models::UpdateArtifactRequest;
 use crate::models::UpsertModelBinding;
 use crate::models::UpsertModelProvider;
 use crate::models::parse_reasoning_effort;
@@ -174,11 +178,17 @@ impl SettingsRepo {
                 "model provider name cannot be empty".to_string(),
             ));
         }
-        let base_url = input.base_url.trim().to_string();
+        let mut base_url = input.base_url.trim().to_string();
         if base_url.is_empty() {
-            return Err(StorageError::InvalidArgument(
-                "model provider base_url cannot be empty".to_string(),
-            ));
+            if input.kind == ModelProviderKind::Search
+                && input.dialect == StoredProviderDialect::Keenable
+            {
+                base_url = "https://api.keenable.ai".to_string();
+            } else {
+                return Err(StorageError::InvalidArgument(
+                    "model provider base_url cannot be empty".to_string(),
+                ));
+            }
         }
 
         // Encrypt any newly provided secret BEFORE entering the SQLite writer thread.
@@ -654,8 +664,20 @@ impl SettingsRepo {
         } else {
             meta.mime_type
         };
-        let meta_json = serde_json::to_string(&meta.metadata)?;
         let now = now_epoch_ms();
+        let add_to_library = meta.add_to_library;
+        let meta_val = if add_to_library {
+            let mut obj = match meta.metadata {
+                Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+            obj.insert("in_library".to_string(), Value::Bool(true));
+            obj.insert("library_added_at_ms".to_string(), Value::from(now));
+            Value::Object(obj)
+        } else {
+            meta.metadata
+        };
+        let meta_json = serde_json::to_string(&meta_val)?;
 
         self.db
             .write_tx(move |tx| {
@@ -666,11 +688,11 @@ impl SettingsRepo {
                         created_at_ms, last_accessed_at_ms
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                      ON CONFLICT(artifact_id) DO UPDATE SET
-                        original_name = COALESCE(excluded.original_name, artifacts.original_name),
-                        width = COALESCE(excluded.width, artifacts.width),
-                        height = COALESCE(excluded.height, artifacts.height),
-                        vision_caption = COALESCE(excluded.vision_caption, artifacts.vision_caption),
-                        perceptual_hash = COALESCE(excluded.perceptual_hash, artifacts.perceptual_hash),
+                        original_name = COALESCE(artifacts.original_name, excluded.original_name),
+                        width = COALESCE(artifacts.width, excluded.width),
+                        height = COALESCE(artifacts.height, excluded.height),
+                        vision_caption = COALESCE(artifacts.vision_caption, excluded.vision_caption),
+                        perceptual_hash = COALESCE(artifacts.perceptual_hash, excluded.perceptual_hash),
                         last_accessed_at_ms = excluded.last_accessed_at_ms",
                     params![
                         artifact_id,
@@ -689,14 +711,41 @@ impl SettingsRepo {
                     ],
                 )?;
 
+                if add_to_library {
+                    let display_name = meta
+                        .original_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&artifact_id);
+                    super::library::upsert_library_entry_tx(
+                        tx,
+                        super::library::UpsertLibraryEntryTxInput {
+                            storage_mode: crate::models::LibraryStorageMode::ManagedBlob,
+                            artifact_id: Some(&artifact_id),
+                            external_ref_id: None,
+                            display_name,
+                            mime_type: &mime_type,
+                            byte_len,
+                            project_id: meta.project_id.as_deref(),
+                            source_chat_id: meta.source_chat_id.as_deref(),
+                            source_node_id: meta.source_node_id.as_deref(),
+                            source_work_id: meta.source_work_id.as_deref(),
+                            source_volume_guid: meta.source_volume_guid.as_deref(),
+                            source_file_id_128: meta.source_file_id_128.as_deref(),
+                            source_path_norm: meta.source_path_norm.as_deref(),
+                            metadata_json: &meta_json,
+                            now_ms: now,
+                        },
+                    )?;
+                }
+
                 tx.query_row(
-                    "SELECT artifact_id, sha256, byte_len, kind, mime_type, original_name,
-                            width, height, vision_caption, perceptual_hash, metadata_json,
-                            created_at_ms, last_accessed_at_ms
-                     FROM artifacts WHERE artifact_id = ?1",
+                    &format!("SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE artifact_id = ?1"),
                     params![artifact_id],
                     row_to_artifact_meta_sql,
-                )?
+                )
+                .map_err(StorageError::from)
             })
             .await
     }
@@ -709,15 +758,179 @@ impl SettingsRepo {
         self.db
             .read_interactive(move |conn| {
                 conn.query_row(
-                    "SELECT artifact_id, sha256, byte_len, kind, mime_type, original_name,
-                            width, height, vision_caption, perceptual_hash, metadata_json,
-                            created_at_ms, last_accessed_at_ms
-                     FROM artifacts WHERE artifact_id = ?1",
+                    &format!("SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE artifact_id = ?1"),
                     params![id],
                     row_to_artifact_meta_sql,
                 )
-                .optional()?
-                .transpose()
+                .optional()
+                .map_err(StorageError::from)
+            })
+            .await
+    }
+
+    /// Lists user-visible library artifacts with keyset cursor pagination on
+    /// `(COALESCE(library_added_at_ms, created_at_ms) DESC, artifact_id DESC)`.
+    pub async fn list_library_artifacts(
+        &self,
+        query: ArtifactLibraryQuery,
+    ) -> StorageResult<ArtifactLibraryPage> {
+        let limit = if query.limit == 0 {
+            50
+        } else {
+            query.limit.min(200)
+        };
+        let search = query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(escape_like_pattern);
+        let category = query.category.unwrap_or_default();
+        let include_archived = query.include_archived;
+        let only_archived = query.only_archived;
+        let cursor = match (query.before_ts_ms, query.before_id) {
+            (Some(ts), Some(id)) if !id.trim().is_empty() => Some((u64_to_i64(ts), id)),
+            _ => None,
+        };
+
+        self.db
+            .read_interactive(move |conn| {
+                use rusqlite::types::Value as SqlValue;
+                let mut sql = format!(
+                    "SELECT {ARTIFACT_COLUMNS_ALIASED}, {LIBRARY_SORT_TS_EXPR} AS sort_ts_ms
+                     FROM artifacts a
+                     WHERE (
+                         a.kind = 'upload'
+                         OR (a.kind = 'image' AND COALESCE(
+                             CASE WHEN json_valid(a.metadata_json) THEN
+                                 CASE WHEN json_type(a.metadata_json) = 'object'
+                                      THEN json_extract(a.metadata_json, '$.source')
+                                      ELSE NULL
+                                 END
+                             ELSE NULL END,
+                             ''
+                         ) <> 'tool_runtime')
+                         OR (
+                             CASE WHEN json_valid(a.metadata_json) THEN
+                                 CASE WHEN json_type(a.metadata_json) = 'object'
+                                      THEN json_extract(a.metadata_json, '$.in_library') = 1
+                                      ELSE 0
+                                 END
+                             ELSE 0 END
+                         )
+                     )
+                     AND a.kind NOT IN ('imported_reasoning_archive', 'raw_tool_output')"
+                );
+                let mut bind: Vec<SqlValue> = Vec::new();
+                match category {
+                    ArtifactCategory::All => {}
+                    ArtifactCategory::Image => sql.push_str(" AND a.mime_type LIKE 'image/%'"),
+                    ArtifactCategory::Document => {
+                        sql.push_str(" AND a.mime_type NOT LIKE 'image/%'")
+                    }
+                }
+                if only_archived {
+                    sql.push_str(" AND a.archived = 1");
+                } else if !include_archived {
+                    sql.push_str(" AND a.archived = 0");
+                }
+                if let Some(pattern) = search {
+                    let idx = bind.len() + 1;
+                    sql.push_str(&format!(
+                        " AND (LOWER(COALESCE(a.original_name, '')) LIKE ?{idx} ESCAPE '\\'
+                               OR LOWER(COALESCE(a.vision_caption, '')) LIKE ?{idx} ESCAPE '\\'
+                               OR LOWER(a.mime_type) LIKE ?{idx} ESCAPE '\\')"
+                    ));
+                    bind.push(SqlValue::Text(pattern));
+                }
+                if let Some((before_ts, before_id)) = cursor {
+                    let ts_idx = bind.len() + 1;
+                    let id_idx = ts_idx + 1;
+                    sql.push_str(&format!(
+                        " AND ({LIBRARY_SORT_TS_EXPR} < ?{ts_idx}
+                               OR ({LIBRARY_SORT_TS_EXPR} = ?{ts_idx} AND a.artifact_id < ?{id_idx}))"
+                    ));
+                    bind.push(SqlValue::Integer(before_ts));
+                    bind.push(SqlValue::Text(before_id));
+                }
+                let limit_idx = bind.len() + 1;
+                sql.push_str(&format!(
+                    " ORDER BY sort_ts_ms DESC, a.artifact_id DESC LIMIT ?{limit_idx}"
+                ));
+                bind.push(SqlValue::Integer(i64::try_from(limit + 1).unwrap_or(201)));
+
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(bind))?;
+                let mut out: Vec<(ArtifactMetadata, u64)> = Vec::with_capacity(limit + 1);
+                while let Some(row) = rows.next()? {
+                    let meta = row_to_artifact_meta_sql(row)?;
+                    let sort_ts = i64_to_u64(row.get(18)?);
+                    out.push((meta, sort_ts));
+                }
+                let has_more = out.len() > limit;
+                if has_more {
+                    out.truncate(limit);
+                }
+                let (next_before_ts_ms, next_before_id) = if has_more {
+                    match out.last() {
+                        Some((last, sort_ts)) => (Some(*sort_ts), Some(last.artifact_id.clone())),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                Ok(ArtifactLibraryPage {
+                    items: out.into_iter().map(|(m, _)| m).collect(),
+                    next_before_ts_ms,
+                    next_before_id,
+                })
+            })
+            .await
+    }
+
+    pub async fn update_artifact_meta(
+        &self,
+        artifact_id: &str,
+        patch: UpdateArtifactRequest,
+    ) -> StorageResult<ArtifactMetadata> {
+        let next_name = match patch.original_name {
+            Some(raw) => {
+                let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+                let trimmed = cleaned.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(StorageError::InvalidArgument(
+                        "artifact original_name cannot be empty".to_string(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let next_archived = patch.archived.map(i64::from);
+        let id = artifact_id.to_string();
+        let now = now_epoch_ms();
+        self.db
+            .write_tx(move |tx| {
+                let changed = tx.execute(
+                    "UPDATE artifacts
+                     SET original_name = COALESCE(?2, original_name),
+                         archived = COALESCE(?3, archived),
+                         last_accessed_at_ms = ?4
+                     WHERE artifact_id = ?1",
+                    params![id, next_name, next_archived, u64_to_i64(now)],
+                )?;
+                if changed == 0 {
+                    return Err(StorageError::NotFound {
+                        entity: "artifact",
+                        id,
+                    });
+                }
+                tx.query_row(
+                    &format!("SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE artifact_id = ?1"),
+                    params![id],
+                    row_to_artifact_meta_sql,
+                )
+                .map_err(StorageError::from)
             })
             .await
     }
@@ -747,13 +960,11 @@ impl SettingsRepo {
                     });
                 }
                 tx.query_row(
-                    "SELECT artifact_id, sha256, byte_len, kind, mime_type, original_name,
-                            width, height, vision_caption, perceptual_hash, metadata_json,
-                            created_at_ms, last_accessed_at_ms
-                     FROM artifacts WHERE artifact_id = ?1",
+                    &format!("SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE artifact_id = ?1"),
                     params![id],
                     row_to_artifact_meta_sql,
-                )?
+                )
+                .map_err(StorageError::from)
             })
             .await
     }
@@ -777,9 +988,7 @@ impl SettingsRepo {
                 // Scan attachment-bearing nodes once, not once per artifact. The
                 // content hash may be shared by several independent attachments.
                 let sql = format!(
-                "SELECT a.artifact_id, a.sha256, a.byte_len, a.kind, a.mime_type, a.original_name,
-                        a.width, a.height, a.vision_caption, a.perceptual_hash, a.metadata_json,
-                        a.created_at_ms, a.last_accessed_at_ms, MIN(n.id), n.chat_id
+                "SELECT {ARTIFACT_COLUMNS_ALIASED}, MIN(n.id), n.chat_id
                  {ELIGIBLE_DREAM_IMAGES}
                  GROUP BY a.artifact_id ORDER BY a.created_at_ms, a.artifact_id LIMIT ?1"
             );
@@ -788,9 +997,9 @@ impl SettingsRepo {
                 let mut images = Vec::new();
                 while let Some(row) = rows.next()? {
                     images.push(DreamImage {
-                        image: row_to_artifact_meta_sql(row)??,
-                        node_id: row.get(13)?,
-                        chat_id: row.get(14)?,
+                        image: row_to_artifact_meta_sql(row)?,
+                        node_id: row.get(18)?,
+                        chat_id: row.get(19)?,
                     });
                 }
                 Ok(images)
@@ -931,7 +1140,52 @@ fn row_to_binding(row: &Row<'_>) -> rusqlite::Result<ModelBinding> {
     })
 }
 
-fn row_to_artifact_meta_sql(row: &Row<'_>) -> rusqlite::Result<StorageResult<ArtifactMetadata>> {
+const ARTIFACT_COLUMNS: &str = "artifact_id, sha256, byte_len, kind, mime_type, original_name,
+    width, height, vision_caption, perceptual_hash, metadata_json,
+    created_at_ms, last_accessed_at_ms,
+    project_id, source_chat_id, source_node_id, archived, external_source";
+
+const ARTIFACT_COLUMNS_ALIASED: &str = "a.artifact_id, a.sha256, a.byte_len, a.kind, a.mime_type, a.original_name,
+    a.width, a.height, a.vision_caption, a.perceptual_hash, a.metadata_json,
+    a.created_at_ms, a.last_accessed_at_ms,
+    a.project_id, a.source_chat_id, a.source_node_id, a.archived, a.external_source";
+
+const LIBRARY_SORT_TS_EXPR: &str = "COALESCE(
+    CASE WHEN json_valid(a.metadata_json) THEN
+        CASE WHEN json_type(a.metadata_json) = 'object' THEN
+            CASE
+                WHEN json_type(a.metadata_json, '$.library_added_at_ms') IN ('integer', 'real')
+                     AND typeof(json_extract(a.metadata_json, '$.library_added_at_ms')) = 'integer'
+                     AND json_extract(a.metadata_json, '$.library_added_at_ms') >= 0
+                    THEN json_extract(a.metadata_json, '$.library_added_at_ms')
+                WHEN json_type(a.metadata_json, '$.library_added_at_ms') IN ('integer', 'real')
+                     AND typeof(json_extract(a.metadata_json, '$.library_added_at_ms')) = 'real'
+                     AND json_extract(a.metadata_json, '$.library_added_at_ms') >= 0
+                     AND json_extract(a.metadata_json, '$.library_added_at_ms') <= 9007199254740991
+                    THEN CAST(json_extract(a.metadata_json, '$.library_added_at_ms') AS INTEGER)
+                ELSE NULL
+            END
+        ELSE NULL END
+    ELSE NULL END,
+    a.created_at_ms
+)";
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    out.push('%');
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        for lower in ch.to_lowercase() {
+            out.push(lower);
+        }
+    }
+    out.push('%');
+    out
+}
+
+fn row_to_artifact_meta_sql(row: &Row<'_>) -> rusqlite::Result<ArtifactMetadata> {
     let meta_json: String = row.get(10)?;
     let width: Option<i64> = row.get(6)?;
     let height: Option<i64> = row.get(7)?;
@@ -945,22 +1199,42 @@ fn row_to_artifact_meta_sql(row: &Row<'_>) -> rusqlite::Result<StorageResult<Art
     let perceptual_hash: Option<String> = row.get(9)?;
     let created_at_ms = i64_to_u64(row.get(11)?);
     let last_accessed_at_ms = i64_to_u64(row.get(12)?);
+    let project_id: Option<String> = row.get(13)?;
+    let source_chat_id: Option<String> = row.get(14)?;
+    let source_node_id: Option<String> = row.get(15)?;
+    let archived = row.get::<_, i64>(16)? != 0;
+    let external_source: Option<String> = row.get(17)?;
 
-    Ok(serde_json::from_str(&meta_json)
-        .map(|metadata| ArtifactMetadata {
-            artifact_id,
-            sha256,
-            byte_len,
-            kind,
-            mime_type,
-            original_name,
-            width: width.and_then(|v| u32::try_from(v).ok()),
-            height: height.and_then(|v| u32::try_from(v).ok()),
-            vision_caption,
-            perceptual_hash,
-            metadata,
-            created_at_ms,
-            last_accessed_at_ms,
-        })
-        .map_err(StorageError::from))
+    let metadata = match serde_json::from_str(&meta_json) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(
+                artifact_id = %artifact_id,
+                error = %err,
+                "invalid artifacts.metadata_json; falling back to empty object"
+            );
+            Value::Object(serde_json::Map::new())
+        }
+    };
+
+    Ok(ArtifactMetadata {
+        artifact_id,
+        sha256,
+        byte_len,
+        kind,
+        mime_type,
+        original_name,
+        width: width.and_then(|v| u32::try_from(v).ok()),
+        height: height.and_then(|v| u32::try_from(v).ok()),
+        vision_caption,
+        perceptual_hash,
+        project_id,
+        source_chat_id,
+        source_node_id,
+        archived,
+        external_source,
+        metadata,
+        created_at_ms,
+        last_accessed_at_ms,
+    })
 }

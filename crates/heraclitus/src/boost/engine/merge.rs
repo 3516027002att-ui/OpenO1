@@ -351,11 +351,13 @@ pub(super) struct ExecutionRound<'a, F> {
     pub supervisor: &'a mut SubagentSupervisor,
     pub controls: &'a mut mpsc::UnboundedReceiver<(String, WorkerControlAction)>,
     pub inject_rx: &'a mut Option<mpsc::UnboundedReceiver<WorkInjection>>,
+    pub injections: &'a mut InjectionTracker,
     pub leases: &'a WorkspaceLeaseManager,
     pub artifacts: Option<&'a Arc<ArtifactStore>>,
     pub recorder: Option<&'a Arc<dyn RawOutputRecorder>>,
     pub usage: &'a mut TokenUsage,
     pub calls: &'a mut usize,
+    pub wf_parent_usage: Option<&'a StdMutex<TokenUsage>>,
     pub started: Instant,
     pub emit: &'a F,
     pub cancel: &'a CancellationToken,
@@ -566,6 +568,7 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
                 &self.config.workspace_root,
                 self.controls,
                 self.inject_rx,
+                self.injections,
                 self.usage,
                 self.calls,
                 self.emit,
@@ -601,6 +604,14 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
                         }
                     }
                 }
+            }
+            let (wf_u, wf_c) = self.supervisor.take_workflow_usage();
+            *self.usage += wf_u;
+            *self.calls += wf_c;
+            if let Some(parent) = self.wf_parent_usage {
+                *parent
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = *self.usage;
             }
             // Reconcile direct writers once, before any isolated writes. On a
             // serialized run only direct leases exist and we scan after the loop.

@@ -117,8 +117,9 @@ impl SessionApprovals {
 }
 
 pub(crate) fn changed() -> ToolError {
-    ToolError::RespondToModel(
-        "Work permissions changed. The pending operation was not started. Continue with the current tools and permissions. Do not replay a previous approval.".into(),
+    ToolError::blocked(
+        openo1_protocol::BlockerSource::PermissionPolicy,
+        "Work permissions changed. The pending operation was not started. Continue with the current tools and permissions. Do not replay a previous approval.",
     )
 }
 
@@ -206,6 +207,9 @@ impl ToolContext {
                     | "project_memory_recall"
                     | "inspect_work"
                     | "read_tool_output"
+                    | "emit_milestone"
+                    | "list_skills"
+                    | "read_skill"
                     | "browser_dom_snapshot"
                     | "browser_screenshot"
                     | "desktop_screenshot"

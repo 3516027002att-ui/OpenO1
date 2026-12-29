@@ -344,7 +344,7 @@ impl Snapshots {
             works: View::Ready(features::works::WorkPage {
                 rows: WorksResponse { works: vec![work.clone()] }, next_after_id: None, compact: false, reduced: false,
             }),
-            selected: Some(View::Ready((WorkDetailResponse { work, pending_approvals: vec![], independent_workflow: None }, View::Ready(diff)))),
+            selected: Some(View::Ready((WorkDetailResponse { work, pending_approvals: vec![], independent_workflow: None, context_stats: None }, View::Ready(diff)))),
             approvals: ApprovalsListResponse { approvals: vec![] },
             lease: DesktopLeaseResponse { lease: crate::api::dto::DesktopLeaseState::Free },
         }
@@ -427,6 +427,7 @@ mod tests {
         let tree = ChatTreeView {
             chat_id: "a".into(), active_branch_id: "main".into(),
             streaming_turn_id: None, streaming_turn_start_seq: None,
+            branch_usage: None, context_stats: None,
             active_leaf_node_id: Some(n.id.clone()), branches: vec![], nodes: vec![],
         };
         let page = ChatNodeWindow {
@@ -604,7 +605,7 @@ mod tests {
             "created_at_ms":1, "updated_at_ms":1
         })).unwrap();
         let mut list = WorksResponse { works:vec![row.clone()] };
-        let mut selected = (WorkDetailResponse { work:row, pending_approvals:vec![], independent_workflow: None },
+        let mut selected = (WorkDetailResponse { work:row, pending_approvals:vec![], independent_workflow: None, context_stats: None },
             View::Ready(WorkDiffSummary { work_id:"w".into(), checkpoint_seq:None, checkpoint_sha256:None, workspace_review_required:false, files:vec![], total_additions:0, total_deletions:0 }));
         assert!(ticket.validate_works(&list, Some(&selected)).is_ok());
         assert!(ticket.validate_works(&list, None).is_err());

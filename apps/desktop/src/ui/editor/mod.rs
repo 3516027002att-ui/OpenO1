@@ -27,6 +27,7 @@ use crate::ui::{Root, adapter, shell};
 use rune::{TextEdit, Tx};
 pub(super) use view::work_chips;
 pub(super) use workspace::panel;
+pub(in crate::ui) use terminal::{poll_work_commands, work_commands_view};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Space {
@@ -56,10 +57,25 @@ pub struct Editor {
     reveal: Option<u64>,
 }
 
+#[derive(Clone)]
+pub(super) struct ArtifactBacking {
+    pub(super) id: String,
+    pub(super) load_failed: bool,
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct ArtifactOpenRequest {
+    pub(in crate::ui) artifact_id: String,
+    pub(in crate::ui) name: String,
+    pub(in crate::ui) mime_type: String,
+    pub(in crate::ui) byte_len: u64,
+}
+
 struct Document {
     backup: drafts::Backup,
     path: PathBuf,
     scratch: bool,
+    artifact: Option<ArtifactBacking>,
     // Opaque, per-open identifier. A later file with the same name can never
     // become the target of an old chat annotation after a restart.
     origin: String,
@@ -164,6 +180,7 @@ pub(super) fn register(root: &mut Root, id: u64, path: PathBuf, work: bool, temp
             backup: Default::default(),
             path,
             scratch: false,
+            artifact: None,
             origin: format!("file:{}", crate::api::client::idempotency_key()),
             locate: None,
             work,
@@ -187,6 +204,49 @@ pub(super) fn register(root: &mut Root, id: u64, path: PathBuf, work: bool, temp
     pump_reads(root);
 }
 
+/// Registers a lightweight reference tab for large unmodified local files (`> 1 MiB`)
+/// without eagerly loading up to 64 MiB into editor RAM.
+pub(super) fn register_external_ref_tab(
+    root: &mut Root,
+    id: u64,
+    path: PathBuf,
+    byte_len: u64,
+    work: bool,
+) {
+    let message = format!(
+        "本地引用文件（{}）\n路径：{}\n未复制到资料库，避免占用双份空间。",
+        crate::ui::tokens::human_bytes(byte_len),
+        path.display(),
+    );
+    let editor = &mut root.ui.editor;
+    editor.docs.insert(
+        id,
+        Document {
+            backup: Default::default(),
+            path,
+            scratch: false,
+            artifact: None,
+            origin: format!("xref:{}", crate::api::client::idempotency_key()),
+            locate: None,
+            work,
+            temporary: false,
+            temporary_serial: None,
+            buffer: Buffer::Failed(message),
+            revision: 0,
+            panel_refresh: 0,
+            upload_after: None,
+            saving: false,
+            error: None,
+            wrap: true,
+            preview: None,
+            modified: false,
+            visible: false,
+            caret: (1, 1),
+        },
+    );
+    show(root, id);
+}
+
 pub(super) fn scratch(root: &mut Root, name: &str, text: String) {
     let id = root.app.next_operation();
     root.ui.editor.docs.insert(
@@ -195,6 +255,7 @@ pub(super) fn scratch(root: &mut Root, name: &str, text: String) {
             backup: Default::default(),
             path: PathBuf::from(name),
             scratch: true,
+            artifact: None,
             origin: format!("file:{}", crate::api::client::idempotency_key()),
             locate: None,
             work: false,
@@ -219,6 +280,193 @@ pub(super) fn scratch(root: &mut Root, name: &str, text: String) {
         },
     );
     show(root, id);
+}
+
+/// Opens a library/chat artifact inside the right workspace editor pane.
+/// Reuses an already-open tab for the same `artifact_id` to avoid duplicate downloads.
+pub(in crate::ui) fn open_artifact(root: &mut Root, req: ArtifactOpenRequest) {
+    let max_bytes = crate::features::artifacts::MAX_PREVIEW_DOWNLOAD_BYTES;
+    let retry_id = if let Some((&existing, doc)) = root
+        .ui
+        .editor
+        .docs
+        .iter()
+        .find(|(_, doc)| doc.artifact.as_ref().is_some_and(|a| a.id == req.artifact_id))
+    {
+        let can_retry = doc
+            .artifact
+            .as_ref()
+            .is_some_and(|a| a.load_failed)
+            && req.byte_len <= max_bytes;
+        if !can_retry {
+            show(root, existing);
+            return;
+        }
+        Some(existing)
+    } else {
+        None
+    };
+    let Some(client) = root.app.client().cloned() else {
+        if let Some(existing) = retry_id {
+            show(root, existing);
+        }
+        root.app.toast(ToastKind::Warning, "尚未连接到本机服务，无法打开资料库文件");
+        return;
+    };
+    let Some(handle) = root.ui.handle.clone() else {
+        return;
+    };
+    let daemon = root.app.conn.daemon_generation;
+    let display_name = if req.name.trim().is_empty() {
+        req.artifact_id.clone()
+    } else {
+        req.name.clone()
+    };
+    let wrap = req.mime_type.starts_with("text/")
+        || PathBuf::from(&display_name)
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "txt" | "md" | "markdown" | "log"
+                )
+            });
+    let too_large = req.byte_len > max_bytes;
+    let initial_buffer = if too_large {
+        Buffer::Failed(format!(
+            "文件超过 {} 预览上限，请点击「另存为」下载到本地打开。",
+            crate::ui::tokens::human_bytes(max_bytes)
+        ))
+    } else {
+        Buffer::Loading
+    };
+    let id = if let Some(existing) = retry_id {
+        if let Some(doc) = root.ui.editor.docs.get_mut(&existing) {
+            doc.buffer = initial_buffer;
+            doc.preview = None;
+            doc.error = None;
+            if let Some(backing) = &mut doc.artifact {
+                backing.load_failed = false;
+            }
+        }
+        existing
+    } else {
+        let id = root.app.next_operation();
+        let backing = ArtifactBacking {
+            id: req.artifact_id.clone(),
+            load_failed: false,
+        };
+        root.ui.editor.docs.insert(
+            id,
+            Document {
+                backup: Default::default(),
+                path: PathBuf::from(&display_name),
+                scratch: true,
+                artifact: Some(backing),
+                origin: format!("artifact:{}", req.artifact_id),
+                locate: None,
+                work: false,
+                temporary: false,
+                temporary_serial: None,
+                buffer: initial_buffer,
+                revision: 0,
+                panel_refresh: 0,
+                upload_after: None,
+                saving: false,
+                error: None,
+                wrap,
+                preview: None,
+                modified: false,
+                visible: false,
+                caret: (1, 1),
+            },
+        );
+        id
+    };
+    show(root, id);
+    if too_large {
+        return;
+    }
+
+    let art_id = req.artifact_id;
+    let mime = req.mime_type;
+    let cache = root.ui.images.clone();
+    let spawned = rune::task::spawn("openo1-open-artifact", move || {
+        let fetched = crate::features::artifacts::download(&client, &art_id);
+        let decoded = match fetched {
+            Ok(bytes) => {
+                if mime.starts_with("image/") {
+                    let shared: Arc<[u8]> = bytes.into();
+                    let preview = cache.map(|c| adapter::local_image(&c, Arc::clone(&shared)));
+                    Ok((Buffer::Image(shared), preview, None))
+                } else if !bytes.contains(&0)
+                    && let Ok(raw_text) = String::from_utf8(bytes)
+                {
+                    let normalized = raw_text.replace("\r\n", "\n");
+                    let saved: Arc<str> = normalized.as_str().into();
+                    let mut edit = TextEdit::new(normalized);
+                    edit.set_selection(0, 0);
+                    Ok((
+                        Buffer::Text {
+                            edit,
+                            saved,
+                            source: file::Source::scratch(),
+                        },
+                        None,
+                        None,
+                    ))
+                } else {
+                    Ok((
+                        Buffer::Failed(format!(
+                            "暂不支持在工作区直接预览 {mime} 文件，请点击「另存为」下载到本地打开。"
+                        )),
+                        None,
+                        None,
+                    ))
+                }
+            }
+            Err(err) => Err(err.user_message()),
+        };
+        handle.update(move |root, tx| {
+            let Some(doc) = root.ui.editor.docs.get_mut(&id) else {
+                return;
+            };
+            if root.app.conn.daemon_generation != daemon {
+                if let Some(backing) = &mut doc.artifact {
+                    backing.load_failed = true;
+                }
+                doc.buffer = Buffer::Failed("连接已切换，请重新打开此文件。".into());
+                tx.request_poll();
+                return;
+            }
+            match decoded {
+                Ok((buffer, preview, err)) => {
+                    if let Some(backing) = &mut doc.artifact {
+                        backing.load_failed = false;
+                    }
+                    doc.buffer = buffer;
+                    doc.preview = preview;
+                    doc.error = err;
+                }
+                Err(message) => {
+                    if let Some(backing) = &mut doc.artifact {
+                        backing.load_failed = true;
+                    }
+                    doc.buffer = Buffer::Failed(format!("无法读取资料库文件：{message}"));
+                }
+            }
+            tx.request_poll();
+        });
+    });
+    if spawned.is_err()
+        && let Some(doc) = root.ui.editor.docs.get_mut(&id)
+    {
+        if let Some(backing) = &mut doc.artifact {
+            backing.load_failed = true;
+        }
+        doc.buffer = Buffer::Failed("无法启动文件读取任务。".into());
+    }
 }
 
 fn pump_reads(root: &mut Root) -> bool {
@@ -294,8 +542,9 @@ fn loaded_file(root: &mut Root, id: u64, loaded: Result<file::Loaded, String>) {
         Ok(file::Loaded::Text(source, text)) => {
             let saved: Arc<str> = text.as_str().into();
             if let Some(slot) = slot {
-                // application/json is reserved for a base64 envelope in /artifacts.
-                if !slot.mime.starts_with("text/") {
+                // Keep exact text MIME types (`.json`, `.xml`, `.js`, `.svg`, etc.);
+                // daemon disambiguates raw uploads via `X-Artifact-Encoding: raw`.
+                if !crate::features::artifacts::is_text_mime(&slot.mime) {
                     slot.mime = "text/plain".into();
                 }
                 if doc.temporary {
@@ -396,6 +645,15 @@ impl Editor {
         Some((doc.revision, data))
     }
 
+    /// Returns `(is_dirty_or_scratch, editor_draft_key, path)` so attach logic
+    /// chooses streaming `upload_file`, in-memory `upload_bytes`, or `external_ref`.
+    pub(super) fn source_info(&self, id: u64) -> Option<(bool, Option<String>, PathBuf)> {
+        let doc = self.docs.get(&id)?;
+        let dirty_or_scratch = doc.scratch || doc.dirty();
+        let draft_key = doc.backup.key().map(str::to_owned);
+        Some((dirty_or_scratch, draft_key, doc.path.clone()))
+    }
+
     pub(super) fn current(&self, id: u64, revision: u64) -> bool {
         self.docs
             .get(&id)
@@ -434,7 +692,7 @@ fn changed(root: &mut Root, id: u64, tx: &mut Tx) {
     let Some(doc) = root.ui.editor.docs.get_mut(&id) else {
         return;
     };
-    if !doc.temporary {
+    if !doc.temporary && doc.artifact.is_none() {
         doc.backup.schedule(false);
         tx.wake_after(Duration::from_millis(450));
         tx.request_poll();
@@ -521,7 +779,7 @@ fn close(root: &mut Root, id: u64, tx: &mut Tx) {
     let Some(doc) = ed.docs.get_mut(&id) else { return; };
     if !doc.visible || doc.saving { return; }
     ed.drafts.confirm_remove = None;
-    if doc.dirty() {
+    if doc.dirty() && doc.artifact.is_none() {
         ed.drafts.closed.retain(|prev| *prev != id);
         ed.drafts.closed.push(id);
         if !doc.temporary { doc.backup.schedule(true); }
@@ -621,10 +879,15 @@ fn save_or_pick(root: &mut Root, id: u64, copy: bool, tx: &mut Tx) {
         return;
     }
     if copy || doc.scratch {
+        let file_name = if doc.artifact.is_some() {
+            crate::ui::message::sanitize_save_name(&doc.name(), "artifact")
+        } else {
+            doc.name()
+        };
         tx.save_file(
             rune::FileDialogOptions {
                 title: "另存为新文件".into(),
-                file_name: Some(doc.name()),
+                file_name: Some(file_name),
                 ..Default::default()
             },
             move |root: &mut Root, result, _| match result {
@@ -684,6 +947,7 @@ fn save(root: &mut Root, id: u64, copy_to: Option<PathBuf>) {
                     }
                     doc.path = path;
                     doc.scratch = false;
+                    doc.artifact = None;
                     if !doc.temporary {
                         doc.backup.schedule(true);
                         doc.backup.error = false;

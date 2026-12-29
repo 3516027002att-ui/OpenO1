@@ -176,6 +176,9 @@ pub struct UiState {
     #[cfg(windows)]
     pub(crate) service_busy: bool,
     pub(super) display_writer: Option<rune::task::Queue<super::adapter::display::Write>>,
+    pub(super) max_agents_writer: Option<rune::task::Queue<super::settings_view::MaxAgentsJob>>,
+    pub(super) storage_policy_writer:
+        Option<rune::task::Queue<super::settings_view::StoragePolicyJob>>,
     pub settings: crate::ui::settings_view::SettingsUi,
     pub workspace: crate::ui::workdesk::WorkUi,
     pub(super) questions: super::adapter::questions::Queue,
@@ -190,6 +193,8 @@ pub struct UiState {
     pub composer: TextEdit,
     pub edit_draft: TextEdit,
     pub find: TextEdit,
+    pub library_query: TextEdit,
+    pub library_rename: TextEdit,
     pub memory_query: TextEdit,
     pub inject_message: TextEdit,
     pub new_project_name: TextEdit,
@@ -274,6 +279,7 @@ pub struct UiState {
     // Imported reasoning archive cache (bounded, isolated from live reasoning).
     pub imported_reasoning: HashMap<String, ImportedArchiveState>,
     pub expanded_imported_reasoning: HashSet<String>,
+    pub expanded_persisted_reasoning: HashSet<String>,
 
     // Images.
     pub images: Option<Arc<ImageCache>>,
@@ -286,7 +292,10 @@ pub struct UiState {
     pub preview_loading: HashSet<String>,
     pub preview_failures: HashMap<String, PreviewFailure>,
     pub reading: crate::ui::transcript::Reading,
+    pub openui: crate::ui::openui::OpenUiCache,
     pub visible_message_rows: std::ops::Range<usize>,
+    /// Last `(turn_generation, whole_second)` rendered for the active chat turn's `思考中 x 秒` label.
+    pub live_thinking_tick: Option<(u64, u64)>,
     pub bound_project_id: Option<String>,
     pub bound_chat_id: Option<String>,
     pub bound_work_project_only: bool,
@@ -338,6 +347,8 @@ impl UiState {
             #[cfg(windows)]
             service_busy: false,
             display_writer: None,
+            max_agents_writer: None,
+            storage_policy_writer: None,
             settings: Default::default(),
             workspace: Default::default(),
             questions: Default::default(),
@@ -351,6 +362,8 @@ impl UiState {
             composer: TextEdit::new(""),
             edit_draft: TextEdit::new(""),
             find: TextEdit::new(""),
+            library_query: TextEdit::new(""),
+            library_rename: TextEdit::new(""),
             memory_query: TextEdit::new(""),
             inject_message: TextEdit::new(""),
             new_project_name: TextEdit::new(""),
@@ -418,6 +431,7 @@ impl UiState {
             proj_mem_locked: false,
             imported_reasoning: HashMap::new(),
             expanded_imported_reasoning: HashSet::new(),
+            expanded_persisted_reasoning: HashSet::new(),
             images: None,
             previews: HashMap::new(),
             preview_order: VecDeque::new(),
@@ -425,7 +439,9 @@ impl UiState {
             preview_loading: HashSet::new(),
             preview_failures: HashMap::new(),
             reading: Default::default(),
+            openui: Default::default(),
             visible_message_rows: 0..0,
+            live_thinking_tick: None,
             bound_project_id: None,
             bound_chat_id: None,
             bound_work_project_only: false,

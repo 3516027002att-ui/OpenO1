@@ -13,7 +13,7 @@
 - UI 使用 Rune 主 crate 和同版 `rune-kit` 的公开 API。复用 `ui/kit.rs` 中的 Markdown、Diff 和滚动数字适配。只有现有公开能力无法满足明确需求时才新增配套 crate，并与主 crate 固定到同一 Git URL 和 revision。
 - 本文选用的 Rune 基线 `d1bc8097...` 要求消费者在 workspace 根添加 5 个同源、同 revision 的 `[patch.crates-io]` 项，分别是 `winit`、`sctk-adwaita`、`parley_engine`、`wgpu-hal` 和 `naga`。Rune 依赖和这 5 个 patch 必须使用相同 Git URL 与 revision。Cargo 不会从 Git 依赖继承上游的 patch 表。依赖声明应以[该 revision 的 Rune README](https://github.com/anomalyco/rune/blob/d1bc8097ac0fc9231a1e20c6ba032f9107046232/crates/rune/README.md)和其根 `Cargo.toml` 为准。不要复制 OpenCode 整个工作区、业务依赖、分配器或性能 profile。
 - 业务界面只使用 Rune 的公开 UI API。常规组件不直接组装 `wgpu`、Metal 或文本渲染内部模块。只有 Rune 公开能力无法表达且 PRD 确实需要的专门图形效果，才考虑增加隔离的 GPU 绘制层。
-- 桌面客户端放在 `apps/desktop/`，作为独立 Cargo workspace 与 `openo1d` 分开构建和运行。Rune 上游工作区使用 resolver 3，OpenO1 后端工作区当前使用 resolver 2。独立工作区让 Rune 的 resolver、`[patch.crates-io]`、锁文件和大型 GPU 依赖不改变后端构建基线。前端不直接依赖 `openo1-runtime`、`openo1-storage`，也不读取 SQLite 数据库或调用模型供应商。
+- 桌面客户端放在 `apps/desktop/`，作为独立 Cargo workspace 与 `openo1d` 分开构建和运行。Rune 上游工作区使用 resolver 3，OpenO1 后端工作区当前使用 resolver 2。共享纯 Rust 无异步/无 DB/无 UI 包 `openo1-protocol` 与 `openo1-openui`（`path = "../../crates/openui"`，零默认 `icu_*` 依赖）可被两端共同引用。前端不直接依赖 `openo1-runtime`、`openo1-storage`，也不读取 SQLite 数据库或调用模型供应商。
 - 前端按 `docs/API_V1.md` 读取 `daemon.json` 完成启动发现，之后通过其中规定的 HTTP/SSE 契约访问守护进程。除该发现文件外，不直接读取数据库或工件目录。请求与 SSE 读取不能阻塞 Rune 的 UI 帧循环。令牌不得显示在界面、日志或 URL 中。
 - OpenCode 专属的 Psychoscript 插件运行时、CEF 浏览器进程和 Ghostty-VT 终端不属于 OpenO1 产品目标。OpenO1 自身的 DSH 插件扩展属于完整交付范围，脚本运行时需另按安全和架构要求决策。
 - 历史 Electron、React、Vite 和 WebGL 着色器原型仅提供视觉参考，不是生产构建依赖。当前 checkout 中没有 `temporary frontend/` 目录，不要求恢复它或复用其实现。
@@ -109,10 +109,12 @@ Windows 桌面开发使用 [OpenO1-Dev.cmd](../OpenO1-Dev.cmd)。Rune 对允许�
 
 **Chat 和 Work 的实时思考**
 
-- 只接收属于当前 Chat 且没有 `work_id` 的推理。子 Work 即使带相同的 `chat_id` 也不能把内容贴进 Chat。服务端只在回放环中保留空标记，跨过标记的重连收到 `resync_required`。标记之后的游标仍能回放后续公开事件。禁止从旧事件记录、历史节点的 `reasoning_text` 或其他接口补原文。
-- `app/thinking.rs` 按 UTF-8 字符边界保留单轮最多 256 KiB 的前缀。超限后标明已达显示上限。断线、重同步或中途接入时，对受影响的进行中回合标明「仅收到部分思考内容」。没有收到实际内容时不显示空条，收到可见片段后再附上不完整提示。只有 `streaming_turn_start_seq` 为正且不大于恢复目标 `latest_seq` 时，才可依据树上的 `streaming_turn_id` 给后续增量绑定新回合。起点更晚就等 `TurnStarted`，缺起点时只提示有活动。匿名尾段由结束事件确认归属，仅同一回合可合并一次，保留不完整提示。已显示最终答复时，不因迟到的树快照重新进入生成状态。
-- 只有相同 `turn_id` 的助手节点可接续本地折叠条，不能依赖列表下标、深度或最后一条消息。当前分支最近完成的回合最多保留 32 条，文本分配容量合计不超过 1 MiB，先到先淘汰。切换 Chat、切换分支或确认守护进程已更换时清空临时回合。中止的回合不能把片段转交给下一条回答。
-- `app/work/transcript.rs` 在创建请求尚未返回时按项目和父会话暂存新开始的主执行者回合，核验任务 ID 后只接受对应任务。中栏只在最新一页显示思考。临时离开任务时保留最近一个任务的折叠状态和已收内容，不收集其他任务的片段。离开期间错过的非空片段会触发缺失提示。选中其他任务、确认删除或服务身份变化时清空。续跑可能复用 `turn_id`，缺口之后重新收到增量时另起一段，不能拼接到上次执行。
+- 只接收属于当前 Chat 且没有 `work_id` 的推理。子 Work 即使带相同的 `chat_id` 也不能把内容贴进 Chat。服务端对非临时会话/任务在回放环中保留 `agent_reasoning_delta`，并在每步结束后持久化 `agent_reasoning`（Work）与 `chat_nodes.reasoning_text`（Chat）；临时聊天仍保持仅直播且不落盘。
+- `app/thinking.rs` 按 UTF-8 字符边界保留单轮最多 256 KiB 的前缀。超限后标明「思考过程不完整（已达到显示上限）」。断线/重同步且已有内容时标明「连接中断，仅收到部分思考内容」；无可见内容且中途接入时标明「从当前步骤开始接收」。
+- 只有相同 `turn_id` 的助手节点可接续本地折叠条，历史节点回退读取 `node.reasoning_text`。当前分支最近完成的回合最多保留 32 条，文本分配容量合计不超过 1 MiB，先到先淘汰。
+- `app/work.rs` 通过有界 `ActiveWorkCache` 为最多 4 个活跃 Work 保留思考前缀、`plan`、`live_usage`、`context_stats` 与 `active_tools`（Key 含 `(worker_id, call_id)`）。中栏支持回放持久化的 `WorkHistoryKind::Reasoning` 与精简计划步骤。Work 输入栏使用共享 34×34 箭头发送按钮、紧邻箭头左侧的 `WorkContextStats` 环状指示，以及紧邻回形针右侧的权限控件（无输入框时不保留权限控件；弹层挂载于 `shell.rs` 并锚定 `"root"`）。
+- 工作面板顶栏支持左右互换图标（`DisplayPreferences.panel_swapped`，抽屉态隐藏），将面板中置在侧栏与对话框之间并反转分隔线与拖拽方向；顶部 `Chat / Work` 切换器始终居中于对话框 `stage`。
+- 终端页移除「本机 / Agent 记录」切换、独立加载框与无关说明，保留终端入口按键并在进入时自动启动本机 Shell（默认直通，粘贴安全退出直通）；Agent 命令记录迁移至 Work「执行详情」折叠区。
 - Standard 和 Boost 单人执行可逐步展开。Boost 委派的最终综合摘要在交付检查通过后随任务主回复发出，继续使用相同的折叠控件。不能据专员生命周期、工具结果或 Token 数推断有可展示的思考。
 
 守护进程在 Work 状态持久化后发送 `work_state_changed`。未协商的新事件在旧客户端连接上投影为同序号、时间和作用域的 `orchestration_phase_changed`，其 `reason` 为 `work_state_changed`。两种表示都要核对事件体与作用域中的 Work ID，兼容事件还要核对 `run_id`。合并刷新所属列表和选中项，必要时核对全局审批队列。子回合结束不能直接给 Work 判定终态或移除兄弟任务的审批。旧服务缺少持久化事件时沿用 `app/work/refresh.rs` 的有限次复查，禁止永久短轮询。
@@ -121,7 +123,7 @@ Windows 桌面开发使用 [OpenO1-Dev.cmd](../OpenO1-Dev.cmd)。Rune 对允许�
 
 以上保证客户端一次安装完整结果。多个 REST 请求没有统一的数据库快照游标。遇到树、大纲、窗口或归属矛盾时重取，不虚构 `as_of_seq`。没有共同水位时，实时 Token 增量和持久化用量分开显示，避免重复计费。
 
-「设置」以两个可拖动的独立分段开关保存本机「发送键」和「Token 统计」偏好。统计口径只影响显示，切换时保留各任务原有预算。用量条位于输入框下方，缓存命中量与所选「总 Token」（默认）或「输出 Token」分列，移除单条消息操作栏的用量。Chat 取当前分支最近回复，流式单次用量标记为「本次调用」。Work 优先显示服务累计，只有实时统计时标记「查看期间」。总量模式优先显示服务报告的 Token 总量。总量为零或未提供时，用输入与输出之和显示，缓存命中不重复累加。没有可用用量时隐藏该行。显示换算不改写服务端记录。
+「设置」以两个可拖动的独立分段开关保存本机「发送键」和「Token 统计」偏好。统计口径只影响显示，切换时保留各任务原有预算。用量条位于输入框下方，采用数据库图标紧凑显示当前对话框累计用量与缓存命中率（`<数值> tok · 缓存命中 <百分比>%`），不再显示「本次调用」或「查看期间」，悬停可看精确明细，移除单条消息操作栏的用量。Chat 优先取 `GET /v1/chats/{id}/tree` 返回的活跃分支累计 `branch_usage`（跨分页精确），旧服务回退汇总可见助手节点并合并未落盘的实时回合；Work 优先显示服务累计，无快照时使用实时统计。总量模式优先显示服务报告的 Token 总量。总量为零或未提供时，用输入与输出之和显示，缓存命中不重复累加。没有可用用量时隐藏该行。Chat 发送栏左侧显示矢量环形进度与百分比指示上下文占用，悬停弹出详情卡片并提示可使用 `/compact` 手动非破坏性压缩当前对话框上下文。显示换算不改写服务端记录。
 
 ### 3.2 Chat 窗口与草稿
 
@@ -142,6 +144,8 @@ Windows 桌面开发使用 [OpenO1-Dev.cmd](../OpenO1-Dev.cmd)。Rune 对允许�
 - `/plan` 临时采用只读，Work 本次显式发送 Standard、只读与空专员路线，回执也须核对只读上限。移除命令恢复草稿原选择，不改动设备偏好。`/goal` 保留当前选项，展示实际计划、阻塞或停滞原因。有有效检查点的受阻任务可继续执行。
 - `ask_user` 在输入区上方展示待回答问题并标明来源，选项悬停弹出完整说明，键盘聚焦同样可读。支持翻页、收起、自定义回答和跳过。保留原输入草稿。`questions_changed` 只通知刷新，首次连接及重连后通过 `GET /v1/questions` 校准。以问题 ID 和服务实例核对答复，禁止当作工具审批。
 - `panel_requested` 按任务或会话归属。仅当前对话且编辑器空闲时自动打开。后台请求、待展示的后续结果和可能打断操作的请求保留可查看、可忽略入口。展示事件仅实时推送，不作为跨重启的文件或消息记录。
+- **OpenUI 原生渲染与虚拟列表不变量**：`ui/openui/` 独立维护 `OpenUiCache`（存放 `openo1_openui::OpenUiRuntimeDoc`、`TextEdit` 输入缓冲、查询状态），严禁因 `$state` 高频交互递增 `virtual_rows_version`。含 OpenUI 的消息节点绕过 `rune::memo("node-{id}", ...)`；`message.rs` 三个入口（`content`、`live_row`、`stopped_row`）均将交互式 OpenUI 段置于 `annotations::selectable(...)` 之外，且流式 DSL 期间禁用 `animate_tail` 字符揭示。
+- **Chat 回合级 episode 压缩与交错时间线**：`LiveTurn` / `StoppedReply` 按真实 SSE 到达顺序记录 `segments: Vec<LiveSegment>`（`Text { start, end, finalized }` 与连续工具批次 `Tools { start, end }`）；`node_row` 优先校验并解析 `metadata.timeline`（保持 `"k": "text"` 向后兼容并解析可选 `"r": "note"`，未知 `"r"` 回退正文，未知 `"k"` 仍返回 `None` 平滑回退）。流式与落盘态共用同一确定性 episode 归并器与稳定键 `chat-episode/{turn_id}/{episode_idx}`（匿名重连回退 `chat-anonymous/{turn_generation}/ep-{episode_idx}`），连续的 `"r": "note"` 备注与工具调用归并进同一折叠胶囊；流式未确认的短平文本暂居低强调状态胶囊（`motion::status_text` + `tabular-nums`），仅在确认无工具或转为结构化内容时升级为正文，出现工具调用则原地折叠。拆分 `Kind::WebSearch`（搜索，`search`）与 `Kind::WebFetch`（打开网页，`globe`），统计并标记重复查询，区分 `read_tool_output`（已读全文）与 `read_file`（读取文件）。展开态使用 `motion::accordion_body`（控件无 blur），默认呈现「证据视图」（去重灰色备注、查询标签、缩进网页卡片与非 Web 紧凑步骤），次级提供「原始调用」切换（分页展示完整参数/输出预览）；失败、待审批与「结果未确认」在收起态保持外显可见。Work 侧 `conversation.rs`/`activity.rs` 同步识别 `"r": "note"`（及历史动作间短平备注）并合并连续非里程碑动作。设置页搜索协议新增可选 `Keenable` 并显式提示公共接口无 ZDR 保证。
 
 ### 3.3 Work 对话、写入和文件回滚
 
@@ -256,7 +260,7 @@ DeepSeek 的多轮推理回传由模型适配器处理。桌面不保存或拼�
 
 | 参数 | 桌面行为 |
 | --- | --- |
-| 思考强度 | 标明「沿用会话」「沿用角色」或「模型默认」。关闭、最低、低、中、高、超高、最高对应 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。接口收到用户选中的原始值，工具随请求保留。关闭「允许指定思考强度」会省略参数，模型仍可能思考。 |
+| 思考强度 | 标明「沿用会话」「沿用角色」或「模型默认」。关闭、最低、低、中、高、超高、最高对应 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。Chat 主动选择会记忆到 `desktop-display.json`（`chat_reasoning_effort`，选回默认写 `null`），按钮收起时直接显示当前档位名（`关闭思考`/`最低`/`低`/`中`/`高`/`超高`/`最高`），仅无有效强度时显示「思考强度」。接口收到用户选中的原始值，工具随请求保留。关闭「允许指定思考强度」会省略参数，模型仍可能思考。 |
 | 温度 | 仅支持时显示。输入 0 到 2，最多四位小数，乘 10000 写入 `temperature_bps`。Boost 专员留空时可按任务自动调整，其他角色沿用各自默认策略，显式 0 保留。 |
 | 单次最大输出 | 填 1 到 4294967295 的整数，留空用默认值。部分模型会计入推理消耗。与 Work 整体预算独立。 |
 | 特殊角色 | 记忆整理只提供适用的温度和单次输出上限，最多 4096。图片描述要求供应商支持图片输入。图片描述、搜索和图像生成不提供语言模型生成参数。 |
@@ -309,13 +313,13 @@ DeepSeek 的多轮推理回传由模型适配器处理。桌面不保存或拼�
 | 能力 | 当前边界 | 执行要求 |
 | --- | --- | --- |
 | SSE 重新同步 | `resync_required` 提供 `latest_seq`，Chat/Work 快照没有明确的 `as_of_seq`。 | 按 API 文档重拉快照和恢复游标，不假设快照与事件序号原子对齐。若实测出现尾部重复或遗漏，记录为 API 契约问题，不私造水位字段，也不声称无损恢复。 |
-| Generative UI | `API_V1.md` 尚无 UI schema、增量/事件、权限、持久化和恢复协议。 | 只预留受控渲染边界。协议获批并写入 API 前，不实现生成 UI，不执行 Agent 返回的任意代码。 |
+| Generative UI | 已落地 `crates/openui`（`openo1-openui`）、SQLite `v14` `openui_documents`、`/v1/openui/*`、`open_ui_updated`/`open_ui_state_changed` 与 `ui/openui/` 原生渲染器（默认 `read_only`、零 JS 执行；单序列 `BarChart` 含横/竖向与 `LineChart` 接入 `rune-kit`，多序列 `BarChart` 用 Rune 布局柱，`AreaChart`/`PieChart`/`ScatterChart`/`RadarChart` 用 `rune::canvas(Shape)`；`/events` 与 `/patch` 已接入 `app/replay.rs` 结果不明核对）。 | 严禁执行 `]]>openui:scripts` / `openui-js`；对照 `spec/fixtures/1.0/` 实跑 52/58 program、7/12 interaction、18/19 validation（流式与批处理零差异；未覆盖自定义 `@Upper`/`@CopyToClipboard`、裸动作列表、组件循环与表单 `formName`/`formState`），`validation.numeric` 严格拒绝 `"12abc"`，真机交互与构建内存峰值仍待实测。 |
 | 附件内容与格式 | 普通 Chat、Work 初始请求和运行中补充指令会展开符合要求的文本工件。临时聊天只内联本轮文本。 | 区分本机预览和实际提交。图片只可在普通 Chat 中作为多模态附件发送，PDF 等二进制内容不自动解析。缺失元数据或非文本引用不能当作已读取正文。 |
-| 资料空间 | API 目前能上传与按 ID 读取 artifact，但不能列出、搜索、组织或归档资产。 | 补齐资料库 API 和界面后完整交付；在依赖完成前不呈现空管理页。 |
+| 资料空间 | 已落地 v2 资料库（SQLite v15「仅保留最新」去重、本机规范化路径与 `FileId` 身份、`updated_at_ms` 顶到最新、历史 `source_chat_id` 回填、`openui_documents` 全字段 GC 保护、5 分钟宽限期与 `library_entries` 对齐统计、托管/内部历史缓存拆分、「另存为」与行内「重命名」、区分纯本地引用与托管副本的删盘提示以及设置页 `library_storage_policy` 显式同步/错误反馈）。 | Dream 视觉备注自动联动与外部连接器待继续完善；本机 `openo1d.exe` / `OpenO1.exe` 需重建后对 `openo1.db` 生效。 |
 | 本机截图 | 现有 API 只提供 artifact 上传，没有屏幕采集端点。 | 使用 Rune 无关的 `platform/` 本机采集适配，再经 artifact API 上传。平台能力缺失时显示不可用原因，不用示例图冒充真实结果。 |
 | 桌面偏好持久化 | 现有 `platform/display.rs` 读写本机 `desktop-display.json`。Daemon 的通用设置没有已批准的桌面偏好键。 | 沿用串行写入，保留未知字段，不用默认值覆盖损坏文件。跨端同步需要另定键名、类型和默认值。 |
 | IDE 与 AI-Tab | 已集成同版 `rune_kit::CodeEditor`，可通过 Chat 和 Work 共同改稿。API §11 的 `POST /v1/ide/complete` 尚未挂载。 | 本机编辑、目录、搜索、预览和终端独立可用。自动补全需接通服务端并验证取消和过期响应后再开放。 |
-| Canvas、网页源码映射和连接器 | 属于 PRD 完整目标，当前存在 API 或运行时缺口。 | 将契约、后端与桌面 UI 纳入同一完整交付的工作块，依赖未就绪时不展示伪数据或空壳入口。 |
+| Canvas、网页源码映射和连接器 | 右栏第 5 标签「画布」（`RightTab::Canvas`）及 OpenUI CAS 视觉批注 → Edit Mode 合并已落地；外部连接器与网页 HTML 多点标注仍待实现。 | 保持与 `show_in_panel::busy()` 守卫协同；未就绪外部能力不展示空壳入口。 |
 
 ### 4.1 主壳与桌面交互
 
@@ -326,7 +330,7 @@ DeepSeek 的多轮推理回传由模型适配器处理。桌面不保存或拼�
 - **旧会话列表**　只有缺少 `next_after_id` 字段的首批响应可按旧版处理。先校验所有行，再从未分组首页剔除有项目的聊天。返回数量达到请求值时标明可能不全，禁用续页。显式返回 `null` 表示新版尾页，不能放宽筛选校验。
 - **Chat 项目**　支持新建、改名、设置项目指令、查看与删除项目记忆、移入和移出普通聊天。展开新项目或同名项目时按 ID 切换，侧栏分别处理加载、空态、错误和续页。项目下的新对话在首次发送时绑定该项目。
 - **Work 项目**　新建时选择本机文件夹和权限，初值沿用设备偏好，无偏好时为完全权限。任务运行中可单独改任务权限，项目授权上限、目录和删除待任务停止后再变更。已有托管目录及无目录项目可保留原工作区，单独改名或调整权限。任务启动和续跑时按有效权限从工作目录读取 `AGENTS.md`。只读不可修改文件，项目内修改只许写入授权范围，完全权限仍受能力策略和审批约束。只读和项目内修改均不开放宿主命令或桌面输入。
-- **页面分工**　Work 主区域负责任务编写、归属和启动。档位、模型、思考强度和权限小菜单并排放在输入栏内，窄窗可收为图标。无可调强度且没有待修正选择时隐藏强度入口。右栏页签行高 48 点，依次为任务、更改、审批和工作区。右栏列出任务时，中间不重复显示任务列表。新建任务成功后，用户仍在原页面且导航和表单未改变时在中栏打开任务对话。迟到的项目或任务回执不得抢回页面。
+- **页面分工**　Work 主区域负责任务编写、归属和启动。档位、模型、思考强度和权限小菜单并排放在输入栏内，窄窗可收为图标。无可调强度且没有待修正选择时隐藏强度入口。右栏页签行高 48 点，依次为任务、更改、审批、工作区和画布（窄窗 `width < 444` 紧凑图标化）。右栏列出任务时，中间不重复显示任务列表。新建任务成功后，用户仍在原页面且导航和表单未改变时在中栏打开任务对话。迟到的项目或任务回执不得抢回页面。
 - **编辑器**　拖入文件时打开对应标签。支持多标签、行号、语法高亮、自动换行和行列位置。支持 UTF-8、UTF-8 BOM 及带 BOM 的 UTF-16。编辑后等待当前版本就绪再提交，过期上传不能替换最新版本。发送不改动原文件。顶部不放换行、另存为、保存按钮。`Alt + Z` 切换换行，`Ctrl + Shift + S` 另存为，`Ctrl + S` 显式保存后才写回，写入前复核原件，发现外部修改或只读时保留草稿，允许另存到新文件。切换和关闭标签、退出应用时不弹保存确认。
 - **草稿恢复**　普通编辑稿停笔约 450 毫秒后通过单写队列原子替换本机 `editor-drafts` 备份。关闭后可从列表或 `Ctrl + Shift + T` 恢复，关联附件未解除时禁止删除。重启时比对原文件指纹，原件变更、不可用或有另一份编辑稿时独立恢复。恢复不自动打开右栏、不自动附加或发送。原件成功保存或修改撤销至原文后清理备份。临时会话的编辑只保留到应用退出。
 - **工作区入口**　目录、搜索、编辑、预览、终端位于工作区第二行。`Ctrl + O` 在本机打开文件，`Ctrl + Shift + O` 打开目录，`Ctrl + Shift + F` 查找文件与内容，Ctrl + 反引号进入终端。目录按需展开。搜索读取磁盘已保存版本，默认遵守忽略规则，可取消和继续加载。定位时复核编辑稿中的匹配行，失效时提示用户。
@@ -366,6 +370,7 @@ DeepSeek 的多轮推理回传由模型适配器处理。桌面不保存或拼�
 | 导航与文件 | `ui/shell/navigation.rs`、`ui/sidebar.rs`、`ui/adapter/navigation.rs`、`ui/editor/` | 核对跨页返回、移动会话、归档和模式切换。拖入两个文件，编辑后发送，并比较本机原件与提交版本。验证另存、外部改动和未保存保护。 |
 | 居中与单次模型 | `ui/shell/toolbar.rs`、`ui/workdesk.rs`、`ui/workdesk/model.rs`、`app/model_choice.rs`、`ui/composer/menus.rs`、`ui/adapter/works.rs` | 开关两栏、拉宽侧栏、切换长标题后核对页签中心。单次选择不改 Chat 或全局绑定。切换档位保留兼容选择，旧服务拦截单次覆盖，启动回执不覆盖后续草稿。 |
 | 长列表、视觉和动效 | `ui/stage.rs`、`ui/transcript.rs`、`ui/kit.rs`、`ui/compress.rs`、`ui/message.rs`、`ui/motion.rs`、`ui/tokens.rs` | 同长度数据换内容、切换主题或开启减少动态后，缓存不能显示旧文本、旧颜色或旧回调目标。 |
+| OpenUI Inline 与 Canvas | `ui/openui/mod.rs`、`ui/openui/render.rs`、`ui/openui/canvas.rs`、`app/openui.rs`、`features/openui.rs` | 确认交互组件脱离 `annotations::selectable`、`$state` 更新不递增 `virtual_rows_version`、`openui-js`/`]]>openui:scripts` 丢弃、过期 `slice_hash` 被 CAS 拒绝且不覆盖文档。 |
 | 窄窗口和缩放 | `ui/shell.rs`、`ui/sidebar.rs`、`ui/right_panel.rs`、`ui/composer.rs`、`ui/shell/layout_tests.rs` | 在默认左栏下核对 1099 与 1100 点的抽屉和停靠行为，再拖宽或收起左栏并改变界面缩放。核对编辑框和停止生成按钮的实际命中区域、滚动末项和确认按钮。 |
 
 文件拖放通过 `ui/shell.rs` 的 `El::on_drop_files` 接入。`main.rs` 在首次启动时通过 `App::on_ready` 接收文件，复用窗口时通过 `App::on_open_args` 恢复窗口并接收文件。两次均按调用者的工作目录解析相对路径，调试选项的值不作为附件。三种入口共用 `ui/editor/workspace.rs` 的后台顺序队列，分类后复核目标归属和连接，取消或切换目标后不再追加。目录与搜索走 `ui/editor/explorer.rs`，批注与替换走 `ui/annotations.rs` 和 `ui/editor/collaboration.rs`，预览和终端走 `ui/editor/preview.rs` 和 `ui/editor/terminal.rs`。全局截图走 `platform/`，本机文档走 `ui/editor/file.rs`。读取、图片解码、保存和上传均在后台执行。

@@ -6,7 +6,7 @@ mod screen;
 
 use super::{Space, explorer};
 use crate::app::{RightTab, ToastKind};
-use crate::ui::{Root, icons, motion, shell, tokens, widgets};
+use crate::ui::{Root, icons, shell, tokens, widgets};
 use portable_pty::PtySize;
 use process::{HISTORY_ROWS, Session};
 use rune::{
@@ -18,7 +18,6 @@ use std::time::Duration;
 use widgets::Tone;
 
 const INPUT: &str = "terminal-input";
-const SHELL: &str = if cfg!(windows) { "PowerShell" } else { "sh" };
 
 #[derive(Default)]
 pub(super) struct Terminal {
@@ -26,7 +25,7 @@ pub(super) struct Terminal {
     cwd: Option<PathBuf>,
     ready: bool,
     stopping: bool,
-    agent: bool,
+    manual_stop: bool,
     commands: agent::History,
     direct: bool,
     draft: TextEdit,
@@ -45,12 +44,16 @@ pub(super) struct Terminal {
 
 impl Terminal {
     pub(super) fn source(&self) -> &'static str {
-        if self.agent {
-            "terminal:agent"
-        } else {
-            "terminal:local"
-        }
+        "terminal:local"
     }
+}
+
+pub(in crate::ui) fn work_commands_view(root: &Root) -> El {
+    agent::work_view(root)
+}
+
+pub(in crate::ui) fn poll_work_commands(root: &mut Root, tx: &mut Tx) -> bool {
+    agent::poll(root, tx)
 }
 
 fn interpreter(path: &Path) -> Option<&'static str> {
@@ -103,7 +106,7 @@ pub(super) fn prepare_script(root: &mut Root, path: PathBuf, tx: &mut Tx) {
     let ed = &mut root.ui.editor;
     ed.space = Space::Terminal;
     let term = &mut ed.terminal;
-    term.agent = false;
+    term.manual_stop = false;
     term.direct = false;
     if !term.draft.text.is_empty() || term.draft.is_composing() {
         root.app.toast(
@@ -164,6 +167,7 @@ fn start(root: &mut Root, tx: &mut Tx) {
             t.ready = false;
             t.direct = false;
             t.stopping = false;
+            t.manual_stop = false;
             t.issue = None;
             t.status = None;
             t.history.clear();
@@ -182,6 +186,7 @@ fn stop(root: &mut Root) {
     let t = &mut root.ui.editor.terminal;
     if let Some(session) = &t.session {
         t.stopping = true;
+        t.manual_stop = true;
         t.direct = false;
         session.stop();
     }
@@ -211,7 +216,7 @@ fn send(term: &mut Terminal, bytes: Vec<u8>) -> bool {
 fn submit(root: &mut Root, tx: &mut Tx) {
     let ed = &mut root.ui.editor;
     let t = &mut ed.terminal;
-    if t.agent || t.draft.is_composing() || t.direct {
+    if t.draft.is_composing() || t.direct {
         return;
     }
     if let Some(path) = &t.staged
@@ -238,7 +243,7 @@ fn submit(root: &mut Root, tx: &mut Tx) {
 
 fn input_key(root: &mut Root, event: &KeyEvent, _: &mut Tx) -> bool {
     let t = &mut root.ui.editor.terminal;
-    if t.draft.is_composing() || t.agent || !t.ready || t.stopping {
+    if t.draft.is_composing() || !t.ready || t.stopping {
         return false;
     }
     if event.is_command('c') && t.draft.selected().is_empty() {
@@ -309,27 +314,28 @@ fn resize(root: &mut Root, [_, _, width, height]: [f32; 4]) {
 }
 
 pub(super) fn poll(root: &mut Root, tx: &mut Tx) -> bool {
-    let history_changed = agent::poll(root, tx);
     let term = &mut root.ui.editor.terminal;
     let Some(session) = &term.session else {
-        return history_changed;
+        return false;
     };
     let visible = root.app.nav.right_tab == RightTab::Editor
         && !root.app.prefs.right_collapsed
-        && root.ui.editor.space == Space::Terminal
-        && !term.agent;
+        && root.ui.editor.space == Space::Terminal;
     // While covered, keep output on the reader thread. A session exit
     // still wakes the UI; reopening the panel requests a fresh frame.
     let frame = match session.take(visible) {
         Ok(Some(frame)) => frame,
-        Ok(None) => return history_changed,
+        Ok(None) => return false,
         Err(()) => {
             tx.wake_after(Duration::from_millis(12));
-            return history_changed;
+            return false;
         }
     };
     let first = frame.ready && !term.ready;
     term.ready = frame.ready;
+    if first && !term.stopping && term.staged.is_none() && term.draft.text.is_empty() {
+        term.direct = true;
+    }
     term.alternate = frame.alternate;
     term.screen = frame.screen;
     term.styles = frame.styles;
@@ -364,7 +370,7 @@ pub(super) fn poll(root: &mut Root, tx: &mut Tx) -> bool {
     if visible && first && term.ready && !term.stopping {
         tx.focus_when_shown(INPUT, false);
     }
-    visible || history_changed
+    visible
 }
 
 fn output(root: &Root) -> El {
@@ -374,7 +380,17 @@ fn output(root: &Root) -> El {
         .key("terminal-output")
         .role("log")
         .label("本机终端输出")
-        .on_mount(|_: &mut Root, tx| tx.request_poll())
+        .on_mount(|root: &mut Root, tx| {
+            let t = &root.ui.editor.terminal;
+            if !root.app.is_preview()
+                && t.session.is_none()
+                && !t.manual_stop
+                && t.issue.is_none()
+            {
+                start(root, tx);
+            }
+            tx.request_poll();
+        })
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
@@ -384,20 +400,8 @@ fn output(root: &Root) -> El {
         .radius(9.0)
         .scroll(ScrollSpec { stick_bottom: true })
         .on_layout(resize);
-    if term.session.is_none() && term.screen.is_empty() && term.history.is_empty() {
-        return viewport
-            .items_center()
-            .justify_center()
-            .gap(8.0)
-            .child(icons::icon("terminal", 23.0, palette.accent_text))
-            .child(text(SHELL).font(tokens::section()).color(palette.text))
-            .child(widgets::caption("使用本机用户权限，命令和输出不会自动发给 AI。").wrap());
-    }
     if !term.alternate && !term.history.is_empty() {
         let color = palette.text;
-        if term.clipped {
-            viewport = viewport.child(widgets::caption("仅显示最近的终端输出。"));
-        }
         viewport = viewport.child(
             col()
                 .key("terminal-scrollback")
@@ -437,15 +441,15 @@ fn output(root: &Root) -> El {
 fn command_bar(t: &Terminal) -> El {
     let palette = tokens::tokens();
     let available = t.ready && !t.stopping;
-    let mut field = text_input(&t.draft, tokens::mono())
+    let field = text_input(&t.draft, tokens::mono())
         .key(INPUT)
         .single_line()
         .label("本机终端输入")
         .placeholder(
             if t.direct {
-                "按键直接发送"
+                ""
             } else {
-                "输入命令或回复程序"
+                "PS>"
             },
             palette.text_tertiary,
         )
@@ -468,9 +472,6 @@ fn command_bar(t: &Terminal) -> El {
         })
         .on_input_change(input_changed)
         .on_submit(submit);
-    if !available {
-        field = field.help("启动后按回车发送");
-    }
     let mut bar = row()
         .w_full()
         .min_w(0.0)
@@ -494,7 +495,6 @@ fn command_bar(t: &Terminal) -> El {
         bar = bar.child(
             widgets::button_tx("发送", Tone::Secondary, submit)
                 .key("terminal-send")
-                .help("发送到本机终端    Enter")
                 .px(8.0)
                 .disabled(!available),
         );
@@ -502,101 +502,45 @@ fn command_bar(t: &Terminal) -> El {
     bar
 }
 
-pub(super) fn view(root: &Root, width: f32) -> El {
+pub(super) fn view(root: &Root, _width: f32) -> El {
     let term = &root.ui.editor.terminal;
     let palette = tokens::tokens();
-    let mut tabs = row()
-        .key("terminal-mode")
-        .role("tablist")
-        .label("终端来源")
+    let mut controls = row()
+        .key("terminal-actions")
         .w_full()
         .items_center()
-        .gap(3.0)
-        .px(9.0)
-        .h(42.0)
-        .child(
-            widgets::tab_chip("本机", !term.agent, |root| {
-                root.ui.editor.terminal.agent = false;
-            })
-            .key("terminal-local")
-            .px(9.0),
-        )
-        .child(
-            widgets::tab_chip("Agent 记录", term.agent, |root| {
-                let term = &mut root.ui.editor.terminal;
-                term.agent = true;
-                term.direct = false;
-            })
-            .key("terminal-agent")
-            .px(9.0),
-        )
+        .gap(4.0)
+        .px(10.0)
+        .h(34.0)
         .child(el().grow(1.0));
-    if !term.agent {
-        if term.session.is_some() {
-            tabs = tabs
-                .child(
-                    widgets::button("中断", Tone::Ghost, |root| {
-                        send(&mut root.ui.editor.terminal, vec![3]);
-                    })
-                    .key("terminal-interrupt")
-                    .help("发送 Ctrl + C")
+    if term.session.is_some() {
+        controls = controls
+            .child(
+                widgets::button("中断", Tone::Ghost, |root| {
+                    send(&mut root.ui.editor.terminal, vec![3]);
+                })
+                .key("terminal-interrupt")
+                .px(7.0)
+                .disabled(!term.ready || term.stopping),
+            )
+            .child(
+                widgets::button("停止", Tone::Secondary, stop)
+                    .key("terminal-stop")
                     .px(7.0)
-                    .disabled(!term.ready || term.stopping),
-                )
-                .child(
-                    widgets::button("停止", Tone::Secondary, stop)
-                        .key("terminal-stop")
-                        .px(7.0)
-                        .disabled(term.stopping)
-                        .help("结束此终端及其子进程"),
-                );
-        } else {
-            tabs = tabs.child(
-                widgets::button_tx(
-                    if width > 390.0 {
-                        "启动终端"
-                    } else {
-                        "启动"
-                    },
-                    Tone::Secondary,
-                    start,
-                )
-                .key("terminal-start")
-                .px(9.0)
-                .disabled(root.app.is_preview()),
+                    .disabled(term.stopping),
             );
-        }
-    }
-    let pane = col()
-        .key("terminal")
-        .role("region")
-        .label("命令行")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .min_w(0.0)
-        .child(tabs);
-    if term.agent {
-        return pane.child(agent::view(root));
-    }
-    let directory = if term.session.is_some() {
-        term.cwd.clone()
     } else {
-        start_directory(root)
-    };
-    let path = directory
-        .as_deref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "未选择目录".into());
-    let state = if term.stopping {
-        "停止中…"
-    } else if term.ready {
-        SHELL
-    } else if term.session.is_some() {
-        "启动中…"
-    } else {
-        term.status.as_deref().unwrap_or(SHELL)
-    };
+        controls = controls.child(
+            widgets::button_tx("启动", Tone::Secondary, |root, tx| {
+                root.ui.editor.terminal.manual_stop = false;
+                root.ui.editor.terminal.issue = None;
+                start(root, tx);
+            })
+            .key("terminal-start")
+            .px(9.0)
+            .disabled(root.app.is_preview()),
+        );
+    }
     let mut body = col()
         .w_full()
         .min_w(0.0)
@@ -605,26 +549,6 @@ pub(super) fn view(root: &Root, width: f32) -> El {
         .px(10.0)
         .pb(10.0)
         .gap(7.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(7.0)
-                .child(motion::status_text(widgets::caption(state).color(
-                    if term.ready {
-                        palette.success
-                    } else {
-                        palette.text_secondary
-                    },
-                )))
-                .child(
-                    widgets::caption(&format!("启动目录 · {path}"))
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .truncate_middle()
-                        .help(path),
-                ),
-        )
         .child(crate::ui::annotations::selectable(
             output(root),
             term.source().into(),
@@ -633,48 +557,14 @@ pub(super) fn view(root: &Root, width: f32) -> El {
     if let Some(issue) = &term.issue {
         body = body.child(widgets::caption(issue).color(palette.error).wrap_anywhere());
     }
-    if term.staged.is_some() {
-        body = body
-            .child(widgets::caption("将运行磁盘中的脚本。请核对命令后发送。").wrap())
-            .child(widgets::mono(&term.draft.text).wrap_anywhere().max_h(76.0));
-    }
-    if term.session.is_some() {
-        body = body.child(
-            row()
-                .w_full()
-                .gap(4.0)
-                .items_center()
-                .child(
-                    widgets::caption("本机用户权限")
-                        .help("命令不受 Agent 项目权限限制，内容不会自动发送给 AI。"),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    widgets::button_tx(
-                        "按键直通",
-                        if term.direct {
-                            Tone::Secondary
-                        } else {
-                            Tone::Ghost
-                        },
-                        |root, tx| {
-                            let term = &mut root.ui.editor.terminal;
-                            term.direct = !term.direct;
-                            tx.focus(INPUT, false);
-                        },
-                    )
-                    .key("terminal-direct")
-                    .checked(term.direct)
-                    .px(8.0)
-                    .help("方向键、Tab、文字直接发送给程序，粘贴仍需确认")
-                    .disabled(
-                        !term.ready
-                            || term.stopping
-                            || !term.draft.text.is_empty()
-                            || term.draft.is_composing(),
-                    ),
-                ),
-        );
-    }
-    pane.child(body.child(command_bar(term)))
+    col()
+        .key("terminal")
+        .role("region")
+        .label("命令行")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(controls)
+        .child(body.child(command_bar(term)))
 }

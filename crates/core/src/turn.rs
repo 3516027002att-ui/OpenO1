@@ -16,6 +16,7 @@ use openo1_protocol::TurnAbortReason;
 use openo1_protocol::UpdatePlanArgs;
 use openo1_protocol::UserInputItem;
 use openo1_protocol::WorkIntent;
+use openo1_protocol::event::REASONING_DISPLAY_BYTES;
 use openo1_protocol::reasoning::SamplingDefaults;
 use openo1_tools::RawOutputRecorder;
 use openo1_tools::SessionApprovals;
@@ -69,6 +70,10 @@ pub trait TurnHook: Send + Sync {
 
     async fn on_model_response(&self, _step: usize, _resp: &ModelResponse) {}
 
+    /// Called only when a step's assistant text is actually accepted into the
+    /// turn (never on rejected `/goal` drafts before continuation).
+    async fn on_accepted_step_text(&self, _step: usize, _text: &str) {}
+
     /// An orchestration host can hold the final response's display delta
     /// until it accepts the answer. Ordinary workers have no such receiver.
     fn deferred_reasoning(&self) -> Option<DeltaCallback> {
@@ -109,9 +114,57 @@ pub trait TurnHook: Send + Sync {
 pub struct TurnOutcome {
     pub completed: bool,
     pub last_agent_message: Option<String>,
+    pub reasoning_text: Option<String>,
     pub usage: TokenUsage,
     pub tool_calls_count: usize,
     pub abort_reason: Option<TurnAbortReason>,
+}
+
+/// Bounded UTF-8-safe accumulator for public display reasoning text.
+#[derive(Default)]
+struct ReasoningAccumulator {
+    text: String,
+    truncated: bool,
+}
+
+impl ReasoningAccumulator {
+    fn push_delta(&mut self, delta: &str) {
+        if self.truncated || delta.is_empty() {
+            return;
+        }
+        let room = REASONING_DISPLAY_BYTES.saturating_sub(self.text.len());
+        if room == 0 {
+            self.truncated = true;
+            return;
+        }
+        let take = delta.floor_char_boundary(room.min(delta.len()));
+        if take < delta.len() {
+            self.truncated = true;
+        }
+        if take > 0 {
+            self.text.push_str(&delta[..take]);
+        }
+    }
+
+    fn take_visible(&mut self) -> Option<String> {
+        let taken = std::mem::take(&mut self.text);
+        self.truncated = false;
+        (!taken.trim().is_empty()).then_some(taken)
+    }
+
+    fn append_step(&mut self, step_text: &str) {
+        if self.truncated || step_text.trim().is_empty() {
+            return;
+        }
+        if !self.text.is_empty() {
+            self.push_delta("\n\n");
+        }
+        self.push_delta(step_text);
+    }
+
+    fn finish(self) -> Option<String> {
+        (!self.text.trim().is_empty()).then_some(self.text)
+    }
 }
 
 pub struct TurnParams {
@@ -205,6 +258,11 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
     for hook in &hooks {
         hook.configure_tool_context(&mut tool_ctx);
     }
+    if tool_ctx.skill_registry.is_none() {
+        tool_ctx.skill_registry = Some(openo1_tools::SkillRegistry::for_workspace(Some(
+            &tool_ctx.workspace_root,
+        )));
+    }
     tool_ctx.work_intent = hooks.iter().find_map(|hook| hook.work_intent());
     let mut goal = (tool_ctx.work_intent == Some(WorkIntent::Goal)).then(goal::Goal::default);
     if let Some(goal) = &mut goal
@@ -220,7 +278,8 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
     let mut total_usage = TokenUsage::default();
     let mut tool_calls_count = 0usize;
     let mut last_seen_assistant_text: Option<String> = None;
-    let stop_goal = async |(reason, message): goal::Stop, usage, tool_calls_count| {
+    let mut turn_reasoning = ReasoningAccumulator::default();
+    let stop_goal = async |(reason, message): goal::Stop, usage, tool_calls_count, reasoning_text| {
         // Keep a warm Chat context or a resumed checkpoint aligned with the
         // visible stop summary, never a premature model answer.
         params.history.lock().await.record_item(ResponseItem::message(Role::Assistant, message.clone()));
@@ -231,6 +290,7 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
         TurnOutcome {
             completed: false,
             last_agent_message: Some(message),
+            reasoning_text,
             usage,
             tool_calls_count,
             abort_reason: Some(reason),
@@ -262,6 +322,7 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
             return TurnOutcome {
                 completed: false,
                 last_agent_message: last_seen_assistant_text,
+                reasoning_text: turn_reasoning.finish(),
                 usage: total_usage,
                 tool_calls_count,
                 abort_reason: Some(TurnAbortReason::Interrupted),
@@ -326,12 +387,14 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
             return TurnOutcome {
                 completed: false,
                 last_agent_message: last_seen_assistant_text,
+                reasoning_text: turn_reasoning.finish(),
                 usage: total_usage,
                 tool_calls_count,
                 abort_reason: Some(TurnAbortReason::Interrupted),
             };
         }
 
+        let step_reasoning = Arc::new(std::sync::Mutex::new(ReasoningAccumulator::default()));
         let (on_delta, on_reasoning_delta): (Option<DeltaCallback>, Option<DeltaCallback>) =
             if params.emit_agent_messages {
                 let delta_tx = params.event_tx.clone();
@@ -344,7 +407,12 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
                 });
                 let reasoning_tx = params.event_tx.clone();
                 let reasoning_id = turn_id.clone();
+                let reasoning_buf = Arc::clone(&step_reasoning);
                 let reasoning_cb: DeltaCallback = Arc::new(move |delta: String| {
+                    reasoning_buf
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push_delta(&delta);
                     let _ = reasoning_tx.send(Event {
                         id: reasoning_id.clone(),
                         msg: EventMsg::AgentReasoningDelta { delta },
@@ -369,6 +437,16 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
         {
             Ok(resp) => resp,
             Err(ModelError::Cancelled) => {
+                if let Some(text) = step_reasoning
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_visible()
+                {
+                    turn_reasoning.append_step(&text);
+                    if params.emit_agent_messages {
+                        emit(EventMsg::AgentReasoning { text });
+                    }
+                }
                 if params.emit_turn_lifecycle {
                     emit(EventMsg::TurnAborted {
                         turn_id: turn_id.clone(),
@@ -378,12 +456,23 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
                 return TurnOutcome {
                     completed: false,
                     last_agent_message: last_seen_assistant_text,
+                    reasoning_text: turn_reasoning.finish(),
                     usage: total_usage,
                     tool_calls_count,
                     abort_reason: Some(TurnAbortReason::Interrupted),
                 };
             }
             Err(err) => {
+                if let Some(text) = step_reasoning
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_visible()
+                {
+                    turn_reasoning.append_step(&text);
+                    if params.emit_agent_messages {
+                        emit(EventMsg::AgentReasoning { text });
+                    }
+                }
                 for hook in &hooks {
                     hook.on_model_error(&err);
                 }
@@ -399,12 +488,24 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
                 return TurnOutcome {
                     completed: false,
                     last_agent_message: last_seen_assistant_text,
+                    reasoning_text: turn_reasoning.finish(),
                     usage: total_usage,
                     tool_calls_count,
                     abort_reason: Some(TurnAbortReason::Error),
                 };
             }
         };
+
+        if let Some(text) = step_reasoning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_visible()
+        {
+            turn_reasoning.append_step(&text);
+            if params.emit_agent_messages {
+                emit(EventMsg::AgentReasoning { text });
+            }
+        }
 
         for hook in &hooks {
             hook.on_model_response(step, &response).await;
@@ -420,7 +521,15 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
             if let Some(text) = item.message_text()
                 && !text.is_empty()
             {
-                last_assistant_text = Some(text);
+                match last_assistant_text.as_mut() {
+                    Some(prev) if !text.trim().is_empty() && !prev.trim().is_empty() => {
+                        prev.push_str("\n\n");
+                        prev.push_str(&text);
+                    }
+                    _ => {
+                        last_assistant_text = Some(text);
+                    }
+                }
             }
             if let Some(call) = params.runtime.router().build_tool_call(item) {
                 tool_calls.push(call);
@@ -449,6 +558,7 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
             return TurnOutcome {
                 completed: false,
                 last_agent_message: last_seen_assistant_text,
+                reasoning_text: turn_reasoning.finish(),
                 usage: total_usage,
                 tool_calls_count,
                 abort_reason: Some(TurnAbortReason::BudgetExhausted),
@@ -476,14 +586,18 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
                 }
             }
             if let Some(stop) = stop {
-                return stop_goal(stop, total_usage, tool_calls_count).await;
+                return stop_goal(stop, total_usage, tool_calls_count, turn_reasoning.finish()).await;
             }
-            if params.emit_agent_messages
-                && let Some(ref msg) = last_assistant_text
-            {
-                emit(EventMsg::AgentMessage {
-                    message: msg.clone(),
-                });
+            if let Some(ref msg) = last_assistant_text {
+                for hook in &hooks {
+                    hook.on_accepted_step_text(step, msg).await;
+                }
+                if params.emit_agent_messages {
+                    emit(EventMsg::AgentMessage {
+                        message: msg.clone(),
+                        role: None,
+                    });
+                }
             }
             if params.emit_turn_lifecycle {
                 emit(EventMsg::TurnComplete {
@@ -496,18 +610,23 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
             return TurnOutcome {
                 completed: true,
                 last_agent_message: last_assistant_text,
+                reasoning_text: turn_reasoning.finish(),
                 usage: total_usage,
                 tool_calls_count,
                 abort_reason: None,
             };
         }
 
-        if params.emit_agent_messages
-            && let Some(ref msg) = last_assistant_text
-        {
-            emit(EventMsg::AgentMessage {
-                message: msg.clone(),
-            });
+        if let Some(ref msg) = last_assistant_text {
+            for hook in &hooks {
+                hook.on_accepted_step_text(step, msg).await;
+            }
+            if params.emit_agent_messages {
+                emit(EventMsg::AgentMessage {
+                    message: msg.clone(),
+                    role: None,
+                });
+            }
         }
 
         tool_calls_count = tool_calls_count.saturating_add(tool_calls.len());
@@ -533,6 +652,28 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
 
         let mut output_items = Vec::with_capacity(batch_results.len());
         for (call, mut result) in batch_results {
+            if let Some(ref valid_ids) = tool_ctx.valid_receipt_ids
+                && let Ok(mut set) = valid_ids.write()
+            {
+                // Record failed call/artifact IDs too so `emit_milestone(status="blocked")`
+                // can cite the real failing tool observation as evidence.
+                set.insert(call.call_id.clone());
+                if let Some(art_ref) = result
+                    .metadata
+                    .get("raw_artifact_ref")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    set.insert(art_ref.to_owned());
+                }
+                if result.success
+                    && let Some(work_id) = result
+                        .metadata
+                        .get("work_id")
+                        .and_then(serde_json::Value::as_str)
+                {
+                    set.insert(work_id.to_owned());
+                }
+            }
             let mut footers = String::new();
             for hook in &hooks {
                 if let Some(footer) = hook.on_tool_result(step, &call, &result).await
@@ -576,6 +717,7 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
             return TurnOutcome {
                 completed: false,
                 last_agent_message: last_seen_assistant_text,
+                reasoning_text: turn_reasoning.finish(),
                 usage: total_usage,
                 tool_calls_count,
                 abort_reason: Some(TurnAbortReason::Interrupted),
@@ -597,7 +739,7 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
                     continue 'steps;
                 }
             }
-            return stop_goal(stop, total_usage, tool_calls_count).await;
+            return stop_goal(stop, total_usage, tool_calls_count, turn_reasoning.finish()).await;
         }
         if early_stop && !goal.as_ref().is_some_and(goal::Goal::pending) {
             if params.emit_turn_lifecycle {
@@ -611,6 +753,7 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
             return TurnOutcome {
                 completed: true,
                 last_agent_message: last_seen_assistant_text,
+                reasoning_text: turn_reasoning.finish(),
                 usage: total_usage,
                 tool_calls_count,
                 abort_reason: None,
@@ -627,6 +770,7 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
     TurnOutcome {
         completed: false,
         last_agent_message: last_seen_assistant_text,
+        reasoning_text: turn_reasoning.finish(),
         usage: total_usage,
         tool_calls_count,
         abort_reason: Some(TurnAbortReason::MaxTurnsReached),

@@ -122,7 +122,11 @@ fn file_tabs(root: &Root, id: u64, doc: &super::Document) -> El {
                         .role("tab")
                         .checked(active)
                         .focusable(true)
-                        .help(doc.path.to_string_lossy().to_string())
+                        .help(if doc.artifact.is_some() {
+                            format!("资料库 · {}", doc.name())
+                        } else {
+                            doc.path.to_string_lossy().to_string()
+                        })
                         .on_press(move |root: &mut Root| show(root, id)),
                 )
                 .child(
@@ -267,6 +271,38 @@ pub(in crate::ui) fn panel(root: &Root, width: f32) -> El {
                         .pixels_fit(image.pixels(), SurfaceFit::Fit),
                 );
                 pane.child(widgets::caption(reason).wrap().padding(10.0))
+            } else if let Some(art) = doc.artifact.clone() {
+                let suggested = crate::ui::message::sanitize_save_name(&doc.name(), "artifact");
+                let mut empty = col()
+                    .w_full()
+                    .grow(1.0)
+                    .center()
+                    .gap(12.0)
+                    .padding(16.0)
+                    .child(widgets::empty_state("无法直接预览", reason));
+                empty = empty.child(widgets::button_tx(
+                    "另存为",
+                    widgets::Tone::Secondary,
+                    move |_root: &mut Root, tx: &mut Tx| {
+                        let art_id = art.id.clone();
+                        let options = rune::FileDialogOptions {
+                            title: "另存为".into(),
+                            file_name: Some(suggested.clone()),
+                            ..Default::default()
+                        };
+                        tx.save_file(options, move |root: &mut Root, result, _| {
+                            if let Ok(Some(dest)) = result {
+                                crate::ui::adapter::download_artifact(root, art_id, dest);
+                            } else if let Err(err) = result {
+                                root.app.toast(
+                                    crate::app::ToastKind::Warning,
+                                    format!("无法打开保存对话框：{err}"),
+                                );
+                            }
+                        });
+                    },
+                ));
+                pane.child(empty)
             } else {
                 pane.child(widgets::empty_state("文件无法打开", reason))
             }
@@ -280,13 +316,43 @@ pub(in crate::ui) fn panel(root: &Root, width: f32) -> El {
                         .pixels_fit(image.pixels(), SurfaceFit::Fit),
                 );
             }
-            pane.child(
-                widgets::caption(&format!(
-                    "图片附件 · {} · 只读",
+            let mut footer = row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .px(10.0)
+                .h(34.0)
+                .child(widgets::caption(&format!(
+                    "{} · {} · 只读",
+                    if doc.artifact.is_some() { "资料库图片" } else { "图片附件" },
                     tokens::human_bytes(bytes.len() as u64)
-                ))
-                .padding(10.0),
-            )
+                )));
+            if let Some(art) = doc.artifact.clone() {
+                let suggested = crate::ui::message::sanitize_save_name(&doc.name(), "artifact");
+                footer = footer.child(el().grow(1.0)).child(widgets::button_tx(
+                    "另存为",
+                    widgets::Tone::Ghost,
+                    move |_root: &mut Root, tx: &mut Tx| {
+                        let art_id = art.id.clone();
+                        let options = rune::FileDialogOptions {
+                            title: "另存为".into(),
+                            file_name: Some(suggested.clone()),
+                            ..Default::default()
+                        };
+                        tx.save_file(options, move |root: &mut Root, result, _| {
+                            if let Ok(Some(dest)) = result {
+                                crate::ui::adapter::download_artifact(root, art_id, dest);
+                            } else if let Err(err) = result {
+                                root.app.toast(
+                                    crate::app::ToastKind::Warning,
+                                    format!("无法打开保存对话框：{err}"),
+                                );
+                            }
+                        });
+                    },
+                ));
+            }
+            pane.child(footer)
         }
         Buffer::Text { edit, source, .. } => {
             let lang = doc
@@ -343,6 +409,10 @@ pub(in crate::ui) fn panel(root: &Root, width: f32) -> El {
             let (line, column) = doc.caret;
             let status = if doc.saving {
                 "保存中…"
+            } else if doc.artifact.is_some() && doc.dirty() {
+                "资料库 · 已修改"
+            } else if doc.artifact.is_some() {
+                "资料库"
             } else if doc.backup.error {
                 "备份失败"
             } else if doc.dirty() && doc.temporary {
@@ -376,7 +446,9 @@ pub(in crate::ui) fn panel(root: &Root, width: f32) -> El {
                 .child(
                     widgets::caption(status)
                         .role("status")
-                        .help(if doc.temporary {
+                        .help(if doc.artifact.is_some() {
+                            "资料库原件不会被覆盖    Ctrl + Shift + S 另存为"
+                        } else if doc.temporary {
                             "临时编辑只保留到应用退出    Ctrl + Shift + S 另存为"
                         } else {
                             "Ctrl + S 保存    Ctrl + Shift + S 另存为"
@@ -384,7 +456,11 @@ pub(in crate::ui) fn panel(root: &Root, width: f32) -> El {
                 )
                 .child(el().grow(1.0))
                 .child(widgets::caption(&lang).max_w(68.0).truncate())
-                .child(widgets::caption(source.label()));
+                .child(widgets::caption(if doc.artifact.is_some() {
+                    "资料库"
+                } else {
+                    source.label()
+                }));
             pane.child(
                 col()
                     .key(format!("editor-scroll-{id}"))

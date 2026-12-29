@@ -1,6 +1,7 @@
 pub mod benchmark;
 pub mod boost;
 pub mod budget;
+pub mod dynamic_workflow;
 pub mod gates;
 pub mod math_verifier;
 pub mod state;
@@ -18,7 +19,7 @@ pub use benchmark::BenchmarkModeSummary;
 pub use benchmark::BenchmarkReport;
 pub use benchmark::BenchmarkRunConfig;
 pub use boost::CheckpointTurnHook;
-pub use boost::engine::{CheckpointBinding, PreparedWorkResume, ResumeCheckpoint, ReviewedCheckpoint};
+pub use boost::engine::{CheckpointBinding, InjectionStateObserver, PreparedWorkResume, ResumeCheckpoint, ReviewedCheckpoint};
 pub use boost::CodeTestVerifier;
 pub use boost::ComplexityEstimate;
 pub use boost::ExecutionRouteDecision;

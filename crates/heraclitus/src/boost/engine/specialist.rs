@@ -43,7 +43,13 @@ pub(super) fn progress(state: &SharedState, round: usize, emit: &impl Fn(EventMs
             .as_ref()
             .or(session.repair_reason.as_ref())
             .map(|s| clip(s, 1200)),
-        gaps: session.gaps.iter().take(32).map(|s| clip(s, 800)).collect(),
+        gaps: session
+            .gaps
+            .iter()
+            .filter(|g| session.stop_reason.as_deref() != Some(g.as_str()))
+            .take(32)
+            .map(|s| clip(s, 800))
+            .collect(),
         stagnant_rounds: session.stagnant_rounds as u64,
     });
 }
@@ -188,22 +194,38 @@ pub(super) fn review_context(state: &SharedState) -> String {
 pub(super) fn drain_updates(
     state: &mut SharedState,
     rx: &mut Option<mpsc::UnboundedReceiver<WorkInjection>>,
+    injections: &mut InjectionTracker,
 ) -> bool {
-    let Some(session) = state.boost.as_deref_mut() else {
+    let Some(session) = state.boost.as_deref() else {
         return false;
     };
+    let worker_id = session.worker_id.clone();
+    let mut accepted = Vec::new();
     if let Some(rx) = rx {
         while let Ok(msg) = rx.try_recv() {
             if msg
                 .target_worker_id
                 .as_deref()
-                .is_none_or(|id| id == session.worker_id)
+                .is_none_or(|id| id == worker_id)
             {
-                session.steering.push(format_injection_text(&msg));
+                accepted.push(msg);
             }
         }
     }
-    session.delivered < session.steering.len()
+    for msg in accepted {
+        if let Some(ref iid) = msg.injection_id
+            && !injections.record_in_context(state, iid)
+        {
+            continue;
+        }
+        if let Some(session) = state.boost.as_deref_mut() {
+            session.steering.push(format_injection_text(&msg));
+        }
+    }
+    state
+        .boost
+        .as_deref()
+        .is_some_and(|session| session.delivered < session.steering.len())
 }
 
 /// Check for late instructions at a completion boundary. Never await while
@@ -213,17 +235,22 @@ pub(super) async fn final_updates(
     rx: &mut mpsc::UnboundedReceiver<WorkInjection>,
     worker_id: Option<&str>,
     seal: Option<&InjectionSeal>,
-) -> Vec<String> {
+    consumed_ids: &[String],
+) -> Vec<WorkInjection> {
     let mut updates = Vec::new();
     let accepts = |msg: &WorkInjection| {
         msg.target_worker_id
             .as_deref()
             .is_none_or(|id| Some(id) == worker_id)
+            && msg
+                .injection_id
+                .as_deref()
+                .is_none_or(|iid| !consumed_ids.iter().any(|existing| existing == iid))
     };
     loop {
         while let Ok(msg) = rx.try_recv() {
             if accepts(&msg) {
-                updates.push(format_injection_text(&msg));
+                updates.push(msg);
             }
         }
         if !updates.is_empty() && !rx.is_closed() {
@@ -236,7 +263,7 @@ pub(super) async fn final_updates(
         }
         let Some(msg) = rx.recv().await else { break };
         if accepts(&msg) {
-            updates.push(format_injection_text(&msg));
+            updates.push(msg);
         }
     }
     updates
@@ -246,17 +273,33 @@ pub(super) async fn close_updates(
     state: &mut SharedState,
     rx: &mut Option<mpsc::UnboundedReceiver<WorkInjection>>,
     seal: Option<&InjectionSeal>,
+    injections: &mut InjectionTracker,
 ) -> bool {
-    let Some(session) = state.boost.as_deref_mut() else {
-        return false;
+    let worker_id = match state.boost.as_deref() {
+        Some(session) if session.delivered == session.steering.len() => {
+            Some(session.worker_id.clone())
+        }
+        Some(_) => return true,
+        None => return false,
     };
-    if session.delivered == session.steering.len()
-        && let Some(rx) = rx.as_mut()
-    {
-        let updates = final_updates(rx, Some(&session.worker_id), seal).await;
-        session.steering.extend(updates);
+    if let (Some(worker_id), Some(rx)) = (worker_id, rx.as_mut()) {
+        let updates =
+            final_updates(rx, Some(&worker_id), seal, &state.consumed_injection_ids).await;
+        for msg in updates {
+            if let Some(ref iid) = msg.injection_id
+                && !injections.record_in_context(state, iid)
+            {
+                continue;
+            }
+            if let Some(session) = state.boost.as_deref_mut() {
+                session.steering.push(format_injection_text(&msg));
+            }
+        }
     }
-    session.delivered < session.steering.len()
+    state
+        .boost
+        .as_deref()
+        .is_some_and(|session| session.delivered < session.steering.len())
 }
 
 pub(super) fn begin_round(state: &mut SharedState, emit: &impl Fn(EventMsg)) {
@@ -431,9 +474,6 @@ pub(super) fn blocker(state: &SharedState) -> Option<String> {
 
 pub(super) fn stop(state: &mut SharedState, reason: String, emit: &impl Fn(EventMsg)) {
     if let Some(session) = state.boost.as_deref_mut() {
-        if !session.gaps.contains(&reason) {
-            session.gaps.push(reason.clone());
-        }
         session.stop_reason = Some(reason.clone());
     }
     emit(EventMsg::Warning { message: reason });

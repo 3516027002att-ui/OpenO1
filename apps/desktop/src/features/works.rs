@@ -3,7 +3,7 @@
 use crate::api::Client;
 use crate::api::dto::{
     ResumeWorkRequest, RollbackWorkRequest, SetWorkPermission, StartWorkRequest, WorkDetailResponse, WorkDiffSummary,
-    WorkInjectResponse, WorkInjection, WorkResponse, WorkRollbackOutcome, WorkerControlAction,
+    WorkInjectResponse, WorkInjection, WorkInjectionRecord, WorkInjectionsResponse, WorkResponse, WorkRollbackOutcome, WorkerControlAction,
     WorkerControlResponse, WorksResponse, WorkHistoryEvent, WorkHistoryKind, WorkHistoryPage,
 };
 use crate::api::error::ApiError;
@@ -149,10 +149,11 @@ fn valid_history_event(e: &WorkHistoryEvent, before: Option<u64>) -> bool {
         return false;
     }
     match &e.kind {
-        WorkHistoryKind::AgentMessage { message } => e.worker_id.is_none() && !message.trim().is_empty(),
+        WorkHistoryKind::AgentMessage { message, .. } => e.worker_id.is_none() && !message.trim().is_empty(),
+        WorkHistoryKind::Reasoning { text } => e.worker_id.is_none() && !text.trim().is_empty(),
         WorkHistoryKind::Worker { .. } => e.worker_id.is_some(),
         WorkHistoryKind::ToolCall { name, .. } => !name.trim().is_empty(),
-        WorkHistoryKind::Plan { completed, total } => completed <= total,
+        WorkHistoryKind::Plan { completed, total, .. } => completed <= total,
         WorkHistoryKind::Steering { status, count } => *count > 0 && matches!(status.as_str(), "delivered" | "undelivered"),
         _ => true,
     }
@@ -182,7 +183,7 @@ pub fn start(
     idem: &str,
 ) -> Result<WorkResponse, ApiError> {
     if req.execution_tier == Some(crate::api::dto::OrchestrationProfileKind::Pro) {
-        return Err(ApiError::Invalid("Pro 已锁定，请选择 Standard 或 Boost。".into()));
+        return Err(ApiError::Invalid("Pro 已锁定，请选择 Standard、Boost 或 Dynamic Workflow。".into()));
     }
     client.post_json("/v1/works", &[], req, Some(idem))
 }
@@ -208,6 +209,19 @@ pub fn inject(
     idem: &str,
 ) -> Result<WorkInjectResponse, ApiError> {
     client.post_json(&format!("/v1/works/{work_id}/inject"), &[], req, Some(idem))
+}
+
+/// Persisted steering injections (including Chat `steer_work` calls).
+/// Older daemons without this route return 404/405 and degrade to local history.
+pub fn injections(client: &Client, work_id: &str) -> Result<Vec<WorkInjectionRecord>, ApiError> {
+    match client.get::<WorkInjectionsResponse>(&format!("/v1/works/{work_id}/injections"), &[]) {
+        Ok(mut reply) => {
+            reply.injections.retain(|item| item.work_id == work_id);
+            Ok(reply.injections)
+        }
+        Err(err) if matches!(err.status(), Some(404 | 405)) => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
 }
 
 pub fn control_worker(

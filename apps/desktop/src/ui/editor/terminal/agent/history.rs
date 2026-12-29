@@ -2,7 +2,7 @@
 //! Keep exactly one durable page plus the independent live tail. A new live
 //! event invalidates the newest page; it is never spliced into a saved page.
 use crate::app::work::CommandEvent;
-use crate::app::{ConnPhase, RightTab, Screen, UiHint};
+use crate::app::{ConnPhase, UiHint};
 use crate::ui::{Root, adapter, icons, tokens, widgets};
 use openo1_protocol::WorkCommandPage;
 use rune::{El, Tx, el, row};
@@ -110,10 +110,9 @@ pub(in crate::ui::editor::terminal) fn poll(root: &mut Root, tx: &mut Tx) -> boo
     if reset {
         *get_mut(root) = History::default();
     }
-    if root.app.nav.screen != Screen::Work
-        || root.app.nav.right_tab != RightTab::Editor
-        || root.app.prefs.right_collapsed
-        || root.ui.editor.terminal_source() != Some("terminal:agent")
+    let work_meta_open = crate::ui::workdesk::work_conversation_visible(root)
+        && root.ui.workspace.meta_for == Some(root.app.works.selection_generation());
+    if !work_meta_open
         || !online(root)
         || !supports(root)
         || current(root).pending

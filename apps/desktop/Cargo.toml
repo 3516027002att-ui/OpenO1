@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 # Share the wire enum and model-specific reasoning rules without linking the runtime.
 openo1-protocol = { path = "../../crates/protocol" }
+openo1-openui = { path = "../../crates/openui" }
 # Rune UI framework, pinned to the compatibility baseline revision.
 # `segmenter-dictionaries` ships the ICU word dictionaries so Chinese/Japanese
 # text breaks correctly (the product is Chinese-first).

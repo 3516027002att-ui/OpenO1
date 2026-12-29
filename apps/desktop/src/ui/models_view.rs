@@ -331,7 +331,7 @@ fn provider_form(root: &Root) -> El {
     use StoredProviderDialect::*;
     let options: &[StoredProviderDialect] = match form.kind {
         ModelProviderKind::Llm => &[OpenAiCompatible, OpenAiResponses, DeepSeek],
-        ModelProviderKind::Search => &[Tavily, Brave, Exa, Searxng, CustomHttp],
+        ModelProviderKind::Search => &[Tavily, Brave, Exa, Searxng, Keenable, CustomHttp],
         ModelProviderKind::ImageGen => &[CustomHttp],
     };
     for protocol in options
@@ -369,6 +369,8 @@ fn provider_form(root: &Root) -> El {
             "base",
             if provider::is_custom_search(form) {
                 "完整搜索接口地址（含路径）"
+            } else if provider::is_keenable_search(form) {
+                "接口地址（留空默认 https://api.keenable.ai）"
             } else {
                 "接口地址（Base URL）"
             },
@@ -386,6 +388,8 @@ fn provider_form(root: &Root) -> El {
         ));
     } else if form.dialect == StoredProviderDialect::CustomHttp {
         panel = panel.child(custom_search(form, generation));
+    } else if provider::is_keenable_search(form) {
+        panel = panel.child(provider::keenable_notice());
     }
     let expanded = root.ui.settings.provider_options;
     panel = panel.child(actions().child(button(
@@ -466,7 +470,7 @@ fn provider_form(root: &Root) -> El {
                     !ready(root)
                         || problem.is_some()
                         || form.name.text.trim().is_empty()
-                        || form.base_url.text.trim().is_empty(),
+                        || provider::effective_base_url(form).is_empty(),
                 ),
             ),
     )
@@ -1024,7 +1028,7 @@ fn prepare_provider(root: &mut Root, generation: u64) -> Option<UpsertModelProvi
         return None;
     }
     let name = form.name.text.trim().to_owned();
-    let base_url = form.base_url.text.trim().to_owned();
+    let base_url = provider::effective_base_url(form).to_owned();
     if name.is_empty() || base_url.is_empty() {
         root.app.toast(ToastKind::Warning, "名称与 Base URL 必填");
         return None;
@@ -1054,6 +1058,10 @@ fn prepare_provider(root: &mut Root, generation: u64) -> Option<UpsertModelProvi
         _ => form.default_model.text.trim().to_owned(),
     };
     let key = form.key.text.trim();
+    let extra_headers = original
+        .filter(|p| p.base_url == base_url)
+        .map(|p| p.extra_headers.clone())
+        .unwrap_or_default();
     let req = UpsertModelProvider {
         id: original.map(|p| p.id.clone()),
         name,
@@ -1072,10 +1080,7 @@ fn prepare_provider(root: &mut Root, generation: u64) -> Option<UpsertModelProvi
         } else {
             (!key.is_empty()).then(|| key.to_owned())
         },
-        extra_headers: original
-            .filter(|p| p.base_url == form.base_url.text.trim())
-            .map(|p| p.extra_headers.clone())
-            .unwrap_or_default(),
+        extra_headers,
         search_config: provider::search_config(form),
         enabled: form.enabled,
     };
@@ -1119,6 +1124,7 @@ fn dialect_name(dialect: &StoredProviderDialect) -> &'static str {
         StoredProviderDialect::Brave => "Brave",
         StoredProviderDialect::Exa => "Exa",
         StoredProviderDialect::Searxng => "SearXNG",
+        StoredProviderDialect::Keenable => "Keenable",
         StoredProviderDialect::CustomHttp => "自定义 HTTP",
     }
 }

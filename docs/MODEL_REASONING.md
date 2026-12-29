@@ -34,7 +34,7 @@
 | [DeepSeek](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/) 和兼容 Chat Completions | 字符串 `reasoning_content`，也支持 [vLLM](https://docs.vllm.ai/en/latest/features/reasoning_outputs/) 的字符串 `reasoning`。 |
 | [OpenRouter 兼容的结构化明细](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) | `reasoning_details` 中公开的 `reasoning.summary` 摘要或 `reasoning.text` 文本。同一响应只选一种表示，不重复拼接。 |
 
-桌面只显示本次连接实际收到的片段。临时切到 Chat 再返回同一个 Work，可以继续查看先前收到的内容。切换 Chat 分支、换任务或重启后，不能从历史记录补回这些文字。思考内容不会写入新消息、日志或记忆，也不会作为用户输入发送。DeepSeek 在同一模型连接中要求的原生回传独立处理，详见下文。
+桌面优先显示实时收到的公开思考片段，非临时会话与任务在步骤/回合完成后持久化公开思考（Chat 写入 `chat_nodes.reasoning_text`，Work 写入 `event_log` 的 `agent_reasoning` 并由任务历史回放），切换分支、换任务或重启后仍可展开查看。临时聊天不保存公开思考。签名与密文仍不展示或写入。DeepSeek 在同一模型连接中要求的原生回传独立处理，详见下文。
 
 ## 哪个选择影响哪次请求
 
@@ -46,7 +46,7 @@
 | Work → 默认角色分配 | 默认沿用各角色设置。手动指定任务模型后，菜单底部提供「恢复按角色分配」。Standard 优先使用 `work_standard`，其次用 `chat`。Boost 先查具体 `boost_*` 角色，再查 `boost_default`、`work_standard`、`chat`。只有一个语言模型时通常无需逐一绑定。 |
 | Work → 本次任务模型 | 从已启用的供应商中选一个配置好的模型。所有执行角色共用该模型，不继承原角色的思考强度、温度或输出上限。选择只影响本次任务和续跑，不改 Chat 或全局角色设置。 |
 | Work → 思考强度 | 尚未配置模型时，点击可查看如何添加模型。按角色分配时默认沿用角色。若不同角色的供应商、模型或强度不一致，先指定本次模型才能统一选强度。指定模型后选「模型默认」即可沿用该模型的默认值。切换档位或模型时保留兼容选择，无法沿用时恢复默认。 |
-| 记忆与视觉 | `dream` 不指定强度，每次默认最多输出 2048 个 token，可调至 4096。`vision` 为记忆整理生成图片描述，每张最多 160 个 token，需要启用图片输入。两者还受当天可用额度约束。 |
+| 记忆与视觉 | `dream` 不指定强度，每次默认最多输出 8192 个 token（容量上限 16384），并在截断错误时尽量保留实际消耗计入日预算；失败时自动指数退避，活跃 Work 期间跳过自动 `idle` 触发。`vision` 为记忆整理生成图片描述，每张最多 160 个 token，需要启用图片输入。两者还受当天可用额度约束。 |
 | 搜索与图片 | `search` 选择优先搜索服务，搜索和图像生成均无语言模型思考强度。搜索支持 Tavily、Brave、Exa、SearXNG 和自定义 HTTP。图片配置检查只校验本地设置，不发起生图。 |
 
 假设 Chat 角色设置为 `medium`，旧会话已选 `high`。下一条消息省略 `reasoning_effort` 会沿用 `high`。要恢复角色设置，API 客户端向 `PATCH /v1/chats/{id}` 以 `application/merge-patch+json` 只提交 `{"reasoning_effort":null}`，此后不指定强度才会用 `medium`。提交 `{"reasoning_effort":"none"}` 则是在支持的模型上明确关闭思考。见 [API 的局部更新约定](./API_V1.md)。

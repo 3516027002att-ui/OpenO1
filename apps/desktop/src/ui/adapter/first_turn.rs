@@ -411,7 +411,7 @@ pub(super) fn start(root: &mut Root, client: Client) {
                     app.next_idempotency_key(),
                 )),
                 project_id: project.0.clone(),
-                reasoning_effort: app.models.chat_effort(app.composer.effort),
+                reasoning_effort: app.models.chat_effort(app.effective_chat_effort()),
                 temporary: project.1,
                 reference_memory: project.1.then_some(app.nav.temporary_reference_memory),
                 do_not_remember: project.1,

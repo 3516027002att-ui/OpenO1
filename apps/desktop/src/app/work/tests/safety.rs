@@ -27,7 +27,7 @@ fn locked_pro_only_allows_the_verified_workflow_for_this_selection_and_checkpoin
     let resume = Change::Resume(Default::default());
     for hint in [None, Some(false), Some(true)] {
         apply::work_detail(&mut app, Ok(WorkDetailResponse {
-            work: work.clone(), pending_approvals: vec![], independent_workflow: hint,
+            work: work.clone(), pending_approvals: vec![], independent_workflow: hint, context_stats: None,
         }));
         assert_eq!(app.can_change_work("A", &resume), hint == Some(true));
         assert!(app.can_change_work("A", &Change::Cancel));
@@ -42,7 +42,7 @@ fn locked_pro_only_allows_the_verified_workflow_for_this_selection_and_checkpoin
     app.upsert_work(work.clone());
     assert!(!app.can_change_work("A", &resume));
     apply::work_detail(&mut app, Ok(WorkDetailResponse {
-        work: old, pending_approvals: vec![], independent_workflow: Some(true),
+        work: old, pending_approvals: vec![], independent_workflow: Some(true), context_stats: None,
     }));
     assert!(!app.can_change_work("A", &resume));
     app.works.apply_detail(work, true);
@@ -538,6 +538,7 @@ fn late_resume_needs_fresh_detail_even_when_the_list_still_contains_the_work() {
         work: row("A", 42),
         pending_approvals: Vec::new(),
         independent_workflow: None,
+        context_stats: None,
     }));
     assert!(!app.works.detail_failed);
     assert_eq!(app.selected_work().unwrap().status, WorkStatus::Running);
@@ -680,6 +681,7 @@ fn project_scoped_writes_require_the_right_owner_even_when_the_work_is_off_page(
             work: foreign.clone(),
             pending_approvals: Vec::new(),
             independent_workflow: None,
+            context_stats: None,
         }),
     );
     assert_eq!(app.selected_work(), Some(&own));

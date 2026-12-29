@@ -46,7 +46,7 @@ pub(super) fn trigger(
             .child(icons::icon("chevron-down", 11.0, t.text_tertiary))
     } else {
         el().size(28.0, 28.0).center().child(
-            icons::icon(icon, if icon == "paperclip" { 18.0 } else { 16.0 }, t.text_secondary)
+            icons::icon(icon, if icon == "plus" || icon == "paperclip" { 18.0 } else { 16.0 }, t.text_secondary)
         )
     };
     let mut base = base

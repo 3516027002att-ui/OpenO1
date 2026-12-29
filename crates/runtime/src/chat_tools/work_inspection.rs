@@ -93,7 +93,17 @@ impl ChatWorkScope {
                     .filter(|w| can_wait(&w.status))
                     .map(|w| w.id.as_str()),
             );
-            return list_page(&works, &counts, args.offset, limit, budget);
+            let live_phases: HashMap<&str, String> = works
+                .iter()
+                .take(limit)
+                .filter(|w| can_wait(&w.status))
+                .filter_map(|w| {
+                    self.work_manager
+                        .live_metrics(&w.id)
+                        .map(|(phase, _)| (w.id.as_str(), phase))
+                })
+                .collect();
+            return list_page(&works, &counts, &live_phases, args.offset, limit, budget);
         };
         if args.offset != 0 || args.limit.is_some() {
             return Err(ToolError::RespondToModel(
@@ -120,6 +130,11 @@ impl ChatWorkScope {
         };
         let pending = pending_now();
         let live_steering = self.work_manager.live_steering(id);
+        let live_metrics = if can_wait(status) {
+            self.work_manager.live_metrics(id)
+        } else {
+            None
+        };
         let root = self.work_manager.work_runtime_dir(id).join("checkpoints");
         let result = tokio::task::spawn_blocking(move || {
             let binding = CheckpointBinding {
@@ -144,6 +159,8 @@ impl ChatWorkScope {
                 pending,
                 preview.report_status.as_deref(),
                 live_steering.as_ref(),
+                live_metrics.as_ref().map(|(phase, _)| phase.as_str()),
+                live_metrics.as_ref().map(|(_, usage)| *usage),
                 evidence.as_ref(),
                 evidence_status,
             );
@@ -164,6 +181,7 @@ impl ChatWorkScope {
 fn list_page(
     works: &[ChatWorkPreview],
     counts: &HashMap<&str, usize>,
+    live_phases: &HashMap<&str, String>,
     offset: usize,
     limit: usize,
     budget: usize,
@@ -174,9 +192,13 @@ fn list_page(
     for w in works.iter().take(limit) {
         let pending = counts.get(w.id.as_str()).copied().unwrap_or_default();
         let status = visible_status(&w.status, pending);
+        let phase = live_phases
+            .get(w.id.as_str())
+            .map(String::as_str)
+            .unwrap_or(w.phase.as_str());
         let mut item = json!({
             "work_id": w.id, "title": w.title, "status": status, "pending_approvals": pending,
-            "phase": w.phase,
+            "phase": phase,
             "execution_tier": w.execution_tier, "permission_tier": w.permission_tier,
             "max_permission_tier": w.max_permission_tier, "permission_revision": w.permission_revision,
             "summary": w.summary, "report_status": w.report_status,
@@ -253,6 +275,8 @@ impl<'a> WorkDetail<'a> {
         pending_approvals: usize,
         report_status: Option<&'a str>,
         steering: Option<&'a Value>,
+        live_phase: Option<&'a str>,
+        live_usage: Option<TokenUsage>,
         evidence: Option<&'a WorkEvidence>,
         checkpoint_status: &'a str,
     ) -> Self {
@@ -273,13 +297,13 @@ impl<'a> WorkDetail<'a> {
             title: &work.title,
             status: visible_status(work.status.as_str(), pending_approvals),
             pending_approvals,
-            phase: &work.phase,
+            phase: live_phase.unwrap_or(&work.phase),
             execution_tier: work.execution_tier,
             permission_tier: work.permission_tier,
             max_permission_tier: work.max_permission_tier,
             permission_revision: work.permission_revision,
             budget_mode: work.budget_mode,
-            usage: work.usage,
+            usage: live_usage.unwrap_or(work.usage),
             tool_calls_count: field("tool_calls_count")
                 .and_then(Value::as_u64)
                 .or_else(|| evidence.and_then(|v| v.tool_calls_count).map(|n| n as u64)),

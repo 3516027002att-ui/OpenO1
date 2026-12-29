@@ -1,7 +1,7 @@
 //! Read a single page of committed events. The SSE cursor is used solely
 //! for invalidation. No event is inserted into a page using a stream seq.
-use super::{Root, SCROLL, WorkRecord};
-use crate::api::dto::{WorkHistoryEvent, WorkHistoryPage};
+use super::{Root, WorkRecord};
+use crate::api::dto::{WorkHistoryEvent, WorkHistoryPage, WorkInjectionRecord};
 use crate::app::UiHint;
 use crate::ui::{adapter, icons, tokens, widgets, workdesk};
 use rune::{El, Tx, el, row};
@@ -50,6 +50,8 @@ pub(in crate::ui::workdesk) struct History {
     jump: Option<Move>,
     pub(super) detached: bool,
     expanded: HashSet<u64>,
+    injections: Vec<WorkInjectionRecord>,
+    expanded_injections: HashSet<String>,
 }
 
 fn get(root: &Root) -> &History {
@@ -79,6 +81,26 @@ pub(super) fn events(root: &Root) -> &[WorkHistoryEvent] {
         .map_or(&[], |p| p.events.as_slice())
 }
 
+pub(super) fn injections(root: &Root) -> &[WorkInjectionRecord] {
+    current(root).map_or(&[], |h| h.injections.as_slice())
+}
+
+pub(super) fn injection_expanded(root: &Root, id: &str) -> bool {
+    current(root).is_some_and(|h| h.expanded_injections.contains(id))
+}
+
+pub(super) fn toggle_injection(root: &mut Root, generation: u64, id: String) {
+    if generation != root.app.works.selection_generation()
+        || !injections(root).iter().any(|item| item.id == id)
+    {
+        return;
+    }
+    let set = &mut edit(root).expanded_injections;
+    if !set.remove(&id) {
+        set.insert(id);
+    }
+}
+
 pub(super) fn latest(root: &Root) -> bool {
     current(root).is_none_or(|h| h.bounds.is_empty())
 }
@@ -99,6 +121,10 @@ pub(super) fn set_detached(root: &mut Root, generation: u64, away: bool) -> bool
     }
     edit(root).detached = away;
     true
+}
+
+pub(super) fn observed_signal(root: &Root) -> Option<u64> {
+    current(root).and_then(|h| h.observed.map(|(sig, _)| sig))
 }
 
 pub(super) fn expanded(root: &Root, seq: u64) -> bool {
@@ -129,22 +155,31 @@ pub(super) fn selecting(root: &Root) -> bool {
 }
 
 pub(in crate::ui) fn poll(root: &mut Root, tx: &mut Tx) -> bool {
+    let mut changed = crate::ui::editor::poll_work_commands(root, tx);
     let scope = Scope::current(root);
     let reset = get(root).scope.is_some_and(|s| s != scope);
     if reset {
         *edit(root) = History::default();
+        changed = true;
     }
-    if !workdesk::in_conversation(root)
+    if root.app.selected_work().is_some_and(|w| {
+        matches!(w.status, crate::api::dto::WorkStatus::Running | crate::api::dto::WorkStatus::Queued)
+    }) || !root.app.works.active_tools.is_empty()
+    {
+        tx.wake_after(Duration::from_secs(1));
+    }
+    if !workdesk::work_conversation_visible(root)
         || !workdesk::online(root)
         || !supported(root)
         || get(root).pending
     {
-        return reset;
+        return changed;
     }
     if let Some(jump) = edit(root).jump.take() {
+        let target = super::scroll_key(root);
         match jump {
-            Move::Older | Move::Newer => tx.scroll_to_instant(SCROLL, 0.0, 0.0),
-            Move::Latest => tx.scroll_to_bottom_instant(SCROLL),
+            Move::Older | Move::Newer => tx.scroll_to_instant(target, 0.0, 0.0),
+            Move::Latest => tx.scroll_to_bottom_instant(target),
             Move::Refresh => {}
         }
     }
@@ -190,7 +225,15 @@ pub(in crate::ui) fn poll(root: &mut Root, tx: &mut Tx) -> bool {
     adapter::root_job(
         root,
         client,
-        move |c| crate::features::works::history(c, &read_id, before),
+        move |c| {
+            let page = crate::features::works::history(c, &read_id, before)?;
+            let injections = if before.is_none() {
+                crate::features::works::injections(c, &read_id).ok()
+            } else {
+                None
+            };
+            Ok((page, injections))
+        },
         move |root, result| {
             if Scope::current(root) != scope || get(root).scope != Some(scope) {
                 return UiHint::None;
@@ -203,7 +246,7 @@ pub(in crate::ui) fn poll(root: &mut Root, tx: &mut Tx) -> bool {
                 return UiHint::None;
             }
             let h = edit(root);
-            let Ok(page) = result else {
+            let Ok((page, injections)) = result else {
                 h.failed = true;
                 return UiHint::Instant;
             };
@@ -218,6 +261,11 @@ pub(in crate::ui) fn poll(root: &mut Root, tx: &mut Tx) -> bool {
             if !automatic || h.page.is_none() {
                 h.jump = Some(nav);
                 h.detached = !h.bounds.is_empty();
+            }
+            if let Some(list) = injections {
+                h.expanded_injections
+                    .retain(|iid| list.iter().any(|item| &item.id == iid));
+                h.injections = list;
             }
             h.expanded
                 .retain(|seq| page.events.binary_search_by_key(seq, |e| e.seq).is_ok());
@@ -299,8 +347,9 @@ pub(super) fn return_to_end(root: &Root) -> El {
             if reload {
                 request(root, tx, generation, Move::Latest);
             } else {
+                let target = super::scroll_key(root);
                 edit(root).detached = false;
-                tx.scroll_to_bottom_instant(SCROLL);
+                tx.scroll_to_bottom_instant(target);
             }
         },
     )

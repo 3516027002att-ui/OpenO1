@@ -279,8 +279,7 @@ pub(super) fn view(root: &Root, width: f32) -> El {
                 })
                 .font(tokens::section())
                 .color(t.text),
-            )
-            .child(widgets::caption("浏览和搜索不会把文件发给 AI。").wrap());
+            );
         if let Some(dir) = active_folder(root) {
             let serial = ex.serial;
             let active = root.ui.editor.active;

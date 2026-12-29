@@ -99,12 +99,32 @@ pub struct WorkCommandPage {
     pub next_before: Option<u64>,
 }
 
+/// Snapshot of a Work main agent's context-window occupancy and compaction state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkContextStats {
+    pub used_tokens: u64,
+    pub full_tokens: u64,
+    pub max_tokens: u64,
+    pub auto_compact_at_tokens: u64,
+    pub total_items: usize,
+    pub active_items: usize,
+    pub compacted_items: usize,
+    pub compacted_tokens: u64,
+    pub summary_tokens: u64,
+    pub percent: u8,
+}
+
 /// Public timeline projections. Deliberately independent of the raw event
 /// enum, so adding a field there can never leak it into a conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkHistoryKind {
-    AgentMessage { message: String },
+    AgentMessage {
+        message: String,
+        #[serde(rename = "r", alias = "role", default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+    Reasoning { text: String },
     ToolCall { name: String, success: bool, duration_ms: u64 },
     Phase { phase: String },
     State { status: String },
@@ -112,7 +132,14 @@ pub enum WorkHistoryKind {
     Steering { status: String, count: u64 },
     Boost { route: String, round: u64 },
     Verification { passed: bool },
-    Plan { completed: u64, total: u64 },
+    Plan {
+        completed: u64,
+        total: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steps: Vec<crate::plan::PlanItemArg>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        explanation: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +185,14 @@ pub enum PanelContent {
     Text { text: String },
     Html { html: String },
     File { path: String },
+    OpenUi {
+        doc_id: String,
+        title: String,
+        surface: String,
+        library: String,
+        mode: String,
+        revision: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +202,23 @@ pub enum EventMsg {
     PanelRequested {
         title: String,
         content: PanelContent,
+    },
+    /// Durable OpenUI document snapshot update (idempotent by `(doc_id, revision)`).
+    OpenUiUpdated {
+        doc_id: String,
+        owner_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_id: Option<String>,
+        title: String,
+        surface: String,
+        library_id: String,
+        revision: u64,
+    },
+    /// Reactive `$state` JSON snapshot update for an OpenUI document.
+    OpenUiStateChanged {
+        doc_id: String,
+        revision: u64,
+        state_json: String,
     },
     SessionConfigured {
         session_id: String,
@@ -179,11 +231,17 @@ pub enum EventMsg {
     AgentReasoningDelta {
         delta: String,
     },
+    /// Completed step-level public reasoning display text (persisted for replay).
+    AgentReasoning {
+        text: String,
+    },
     AgentMessageDelta {
         delta: String,
     },
     AgentMessage {
         message: String,
+        #[serde(alias = "r", default, skip_serializing_if = "Option::is_none")]
+        role: Option<crate::timeline::TimelineTextRole>,
     },
     ToolCallBegin {
         call_id: String,
@@ -300,6 +358,7 @@ pub enum EventMsg {
     },
     PlanUpdate(UpdatePlanArgs),
     TokenCount(TokenUsage),
+    WorkContextStats(WorkContextStats),
     Warning {
         message: String,
     },

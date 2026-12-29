@@ -211,7 +211,7 @@ pub(in crate::ui) fn send(root: &mut Root, selection: u64) {
     adapter::dispatch(root, Command::InjectWork { work_id, req });
 }
 
-pub(in crate::ui) fn view(root: &Root, work: &WorkRecord, selection: u64) -> El {
+pub(in crate::ui) fn view(root: &Root, work: &WorkRecord, selection: u64, width: f32) -> El {
     let app = &root.app;
     let t = tokens::tokens();
     let editor = &root.ui.inject_message;
@@ -248,6 +248,28 @@ pub(in crate::ui) fn view(root: &Root, work: &WorkRecord, selection: u64) -> El 
                 .injection_target(selection)
                 .then_some(&mut root.ui.inject_message)
         })
+        .on_input_key(move |root: &mut Root, event, _| {
+            if root.app.injection_target(selection) {
+                root.ui.compose.inject_period.note_key(event);
+            }
+            false
+        })
+        .on_input_paste(move |root: &mut Root, _, _| {
+            if root.app.injection_target(selection) {
+                root.ui.compose.inject_period.note_paste();
+            }
+            false
+        })
+        .on_input_change(move |root: &mut Root, _| {
+            if root.app.injection_target(selection) {
+                let enabled = root.app.prefs.display.auto_normalize_period;
+                crate::ui::composer::period::apply(
+                    &mut root.ui.inject_message,
+                    &mut root.ui.compose.inject_period,
+                    enabled,
+                );
+            }
+        })
         .on_submit(move |root: &mut Root, _| send(root, selection));
     let mut controls = row()
         .key("inject-controls")
@@ -264,6 +286,9 @@ pub(in crate::ui) fn view(root: &Root, work: &WorkRecord, selection: u64) -> El 
             .expanded(show_files)
             .disabled(sending),
         );
+    if let Some(permission) = crate::ui::workdesk::permissions::task_control(root, work, width) {
+        controls = controls.child(permission);
+    }
     if attached || !draft.uploads.is_empty() {
         let status = if attached {
             format!("已选 {} 份全文", draft.files.len())
@@ -294,20 +319,18 @@ pub(in crate::ui) fn view(root: &Root, work: &WorkRecord, selection: u64) -> El 
             .help("添加文本附件。只发片段时，在编辑器中选中并追加即可。"),
         );
     }
-    controls = controls.child(el().key("inject-spacer").grow(1.0)).child(
-        widgets::button(
-            if sending {
-                "发送中…"
-            } else {
-                "发送指令"
-            },
-            widgets::Tone::Secondary,
-            move |root| send(root, selection),
-        )
-        .key("inject-send")
-        .help(crate::ui::composer::send_help(root, "发送指令"))
-        .disabled(!enabled),
-    );
+    controls = controls.child(el().key("inject-spacer").grow(1.0));
+    if let Some(ring) = crate::ui::composer::work_context_ring(root, work) {
+        controls = controls.child(ring);
+    }
+    controls = controls.child(crate::ui::composer::send_arrow_button(
+        "inject-send",
+        if sending { "发送中…" } else { "发送指令" },
+        crate::ui::composer::send_help(root, "发送指令"),
+        enabled,
+        sending,
+        move |root, _| send(root, selection),
+    ));
     let mut pane = col()
         .key(format!("inject-{selection}"))
         .w_full()

@@ -91,6 +91,35 @@ impl BranchContextCache {
         };
         drop(removed);
     }
+
+    pub(super) fn peek_active_stats(
+        &self,
+        chat_id: &str,
+        branch_id: &str,
+        expected_leaf: Option<&str>,
+    ) -> Option<super::ChatContextStats> {
+        let leaf = expected_leaf?;
+        let index = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = index.get(&(chat_id.to_owned(), branch_id.to_owned()))?;
+        let slot = entry.slot.history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let history = slot.as_ref().filter(|h| h.leaf == leaf)?;
+        Some(super::ChatContextStats::from_context(&history.context))
+    }
+
+    /// Returns the existing warm slot for `(chat_id, branch_id)` without
+    /// evicting or detaching it. Used when compacting without a model change.
+    pub(super) fn existing_slot(&self, chat_id: &str, branch_id: &str) -> Option<Arc<BranchSlot>> {
+        let index = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        index
+            .get(&(chat_id.to_owned(), branch_id.to_owned()))
+            .map(|entry| Arc::clone(&entry.slot))
+    }
 }
 
 struct History {
@@ -135,6 +164,17 @@ impl BranchSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace(History { leaf, context });
         drop(previous);
+    }
+
+    pub(super) fn take_for_leaf(&self, expected_leaf: &str) -> Option<ContextManager> {
+        let mut slot = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref()?.leaf != expected_leaf {
+            return None;
+        }
+        Some(slot.take()?.context)
     }
 
     /// Reports need only the prompt view. Do not compact the authoritative

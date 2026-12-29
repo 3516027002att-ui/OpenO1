@@ -27,6 +27,10 @@ impl std::fmt::Debug for Reasoning {
 }
 
 impl Reasoning {
+    pub fn byte_capacity(&self) -> usize {
+        self.text.capacity()
+    }
+
     pub fn interrupted() -> Self {
         Self {
             incomplete: true,
@@ -88,7 +92,11 @@ impl Reasoning {
         if self.truncated {
             Some("思考过程不完整（已达到显示上限）")
         } else if self.incomplete {
-            Some("仅收到部分思考内容")
+            if self.visible {
+                Some("连接中断，仅收到部分思考内容")
+            } else {
+                Some("从当前步骤开始接收")
+            }
         } else {
             None
         }

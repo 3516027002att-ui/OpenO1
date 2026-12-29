@@ -127,6 +127,27 @@ pub fn view(root: &Root, width: f32) -> El {
             .child(text(label).font(tokens::body()).color(t.text_secondary))
             .on_press(shell::temporary_chat));
     }
+    let in_library = nav.screen == Screen::Library;
+    tools = tools.child(
+        button("资料库", in_library)
+            .key("sidebar-library")
+            .w_full()
+            .h(32.0)
+            .px(12.0)
+            .gap(9.0)
+            .checked(in_library)
+            .child(icons::icon(
+                "folder",
+                17.0,
+                if in_library { t.accent_text } else { t.text_secondary },
+            ))
+            .child(
+                text("资料库")
+                    .font(tokens::body())
+                    .color(if in_library { t.accent_text } else { t.text_secondary }),
+            )
+            .on_press(|root: &mut Root, tx: &mut rune::Tx| shell::go(root, Screen::Library, tx)),
+    );
     if searching { tools = tools.child(search_field(root)); }
     col()
         .key("sidebar")

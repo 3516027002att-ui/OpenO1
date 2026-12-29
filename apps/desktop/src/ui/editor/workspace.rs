@@ -385,12 +385,7 @@ pub(super) fn empty() -> El {
         .center().gap(10.0).px(20.0)
         .child(el().size(42.0,42.0).center().fill(t.sidebar_bg).radius(14.0)
             .child(icons::icon("file", 22.0, t.text_secondary)))
-        .child(text("打开文件，和 AI 一起改").font(tokens::section()).color(t.text))
-        .child(widgets::caption("选择一段文字即可引用或批注。").wrap())
         .child(row().items_center().gap(6.0)
             .child(widgets::button_tx("打开文件", widgets::Tone::Secondary, pick_files).key("workspace-open-file"))
             .child(widgets::button_tx("打开目录", widgets::Tone::Ghost, pick_folder).key("workspace-open-folder")))
-        .child(widgets::button("新建网页", widgets::Tone::Ghost, |root| {
-            super::scratch(root, "新网页.html", String::from("<!doctype html>\n<html lang=\"zh-CN\">\n<meta charset=\"utf-8\">\n<title>新网页</title>\n<body>\n  <h1>你好，世界</h1>\n</body>\n</html>\n"))
-        }).key("workspace-new-html"))
 }

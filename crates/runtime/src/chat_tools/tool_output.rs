@@ -28,14 +28,29 @@ pub(crate) fn chat_tool_scope(project: Option<&Project>) -> String {
 pub(crate) fn live_result(tool: &str) -> bool {
     matches!(
         tool,
-        "read_tool_output" | "inspect_work" | "memory_recall" | "save_explicit_memory" | "ask_user" | "set_work_permission"
+        "read_tool_output"
+            | "inspect_work"
+            | "memory_recall"
+            | "save_explicit_memory"
+            | "ask_user"
+            | "set_work_permission"
+            | "emit_milestone"
+            | "list_skills"
+            | "read_skill"
     )
+}
+
+pub(crate) enum TimelineEntry {
+    Text(String),
+    Milestone(String),
+    Tools { start: usize, end: usize },
 }
 
 pub(crate) struct TurnReceipts {
     pub(crate) node_id: String,
     pub(crate) scope: String,
     calls: Mutex<Vec<Value>>,
+    timeline: Mutex<Vec<TimelineEntry>>,
 }
 
 impl TurnReceipts {
@@ -44,7 +59,37 @@ impl TurnReceipts {
             node_id: openo1_storage::time::new_id("node"),
             scope,
             calls: Mutex::new(Vec::new()),
+            timeline: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn push_text(&self, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let mut timeline = self
+            .timeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(TimelineEntry::Text(prev)) = timeline.last_mut() {
+            if !prev.is_empty() {
+                prev.push_str("\n\n");
+            }
+            prev.push_str(&text);
+        } else {
+            timeline.push(TimelineEntry::Text(text));
+        }
+    }
+
+    pub(crate) fn push_milestone(&self, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let mut timeline = self
+            .timeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        timeline.push(TimelineEntry::Milestone(text));
     }
 
     pub(crate) fn push(&self, receipt: Value) -> usize {
@@ -54,16 +99,39 @@ impl TurnReceipts {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let index = calls.len();
         calls.push(receipt);
+        drop(calls);
+
+        let mut timeline = self
+            .timeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(TimelineEntry::Tools { end, .. }) = timeline.last_mut()
+            && *end == index
+        {
+            *end = index + 1;
+        } else {
+            timeline.push(TimelineEntry::Tools {
+                start: index,
+                end: index + 1,
+            });
+        }
         index
     }
 
-    pub(crate) fn take(&self) -> Vec<Value> {
-        std::mem::take(
+    pub(crate) fn take_with_timeline(&self) -> (Vec<Value>, Vec<TimelineEntry>) {
+        let calls = std::mem::take(
             &mut *self
                 .calls
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        );
+        let timeline = std::mem::take(
+            &mut *self
+                .timeline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        (calls, timeline)
     }
 }
 

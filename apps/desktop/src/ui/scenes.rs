@@ -111,6 +111,7 @@ fn build(long: bool) -> Preview {
             model: Some("deepseek-chat".into()),
             message: "正在流式输出这段回复".into(),
             reasoning: "先核对上一轮的结论，再给出改写。".into(),
+            step_has_reasoning_delta: false,
             tool_calls: vec![ToolCallView {
                 call_id: "call_preview".into(),
                 tool_name: "web_search".into(),
@@ -126,6 +127,9 @@ fn build(long: bool) -> Preview {
                 total_tokens: 316,
             },
             active: true,
+            segments: Vec::new(),
+            started_at: None,
+            elapsed_ms: None,
         })
     } else {
         None

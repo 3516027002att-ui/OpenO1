@@ -12,6 +12,7 @@ mod callback_tests;
 mod previews;
 pub(crate) use previews::local_image;
 mod drafts;
+pub(in crate::ui) use drafts::persist_composer_draft_immediate;
 mod first_turn;
 pub(crate) use first_turn::{first_turn_has_file, temporary_blocker, temporary_memory_locked};
 
@@ -230,6 +231,34 @@ fn bootstrap(root: &mut Root) {
     dispatch(root, Command::LoadBindings);
     if root.app.nav.screen == crate::app::Screen::Memory {
         dispatch(root, Command::LoadMemories { layer: None, status: None });
+    } else if root.app.nav.screen == crate::app::Screen::Library
+        && root.app.health.as_ref().is_none_or(|h| h.artifact_library)
+    {
+        dispatch(root, Command::LoadLibrary { reset: true });
+    }
+    if root.app.nav.screen == crate::app::Screen::Settings {
+        crate::ui::settings_view::refresh_max_agents(root);
+        crate::ui::settings_view::refresh_storage_policy(root);
+    } else {
+        crate::ui::settings_view::sync_pending_max_agents(root);
+        crate::ui::settings_view::sync_pending_storage_policy(root);
+    }
+    if root.app.health.as_ref().is_some_and(|h| h.library_v2)
+        && !root.app.is_preview()
+        && let Some(client) = root.app.client().cloned()
+    {
+        root_job(
+            root,
+            client,
+            features::artifacts::list_composer_drafts,
+            |root, res| {
+                if let Ok(resp) = res {
+                    drafts::restore_composer_drafts(root, resp.drafts);
+                    return UiHint::Instant;
+                }
+                UiHint::None
+            },
+        );
     }
 }
 
@@ -238,6 +267,109 @@ fn dispatch_with_client(root: &mut Root, client: Client, cmd: Command) {
     match cmd {
         // ---- system -------------------------------------------------------------
         C::Connect | C::CaptureScreen | C::LoadArtifactImage { .. } => {}
+        C::LoadLibrary { reset } => {
+            let lib = &mut root.app.library;
+            if !reset && (lib.loading || lib.loading_more) {
+                return;
+            }
+            let (before_ts_ms, before_id) = if reset {
+                (None, None)
+            } else {
+                match (lib.next_before_ts_ms, lib.next_before_id.clone()) {
+                    (Some(ts), Some(id)) if !id.is_empty() => (Some(ts), Some(id)),
+                    _ => return,
+                }
+            };
+            lib.generation = lib.generation.wrapping_add(1);
+            let generation = lib.generation;
+            lib.loading = reset;
+            lib.loading_more = !reset;
+            lib.error = None;
+            if reset {
+                lib.next_before_ts_ms = None;
+                lib.next_before_id = None;
+            }
+            let params = features::artifacts::LibraryQuery {
+                q: lib.query.clone(),
+                category: lib.category,
+                only_archived: lib.only_archived,
+                limit: 50,
+                before_ts_ms,
+                before_id,
+            };
+            let use_v2 = root.app.health.as_ref().is_some_and(|h| h.library_v2);
+            if use_v2 {
+                job(
+                    root,
+                    client,
+                    move |c| {
+                        let page = features::artifacts::list_entries(c, &params)?;
+                        let usage = if reset {
+                            features::artifacts::storage_usage(c).ok()
+                        } else {
+                            None
+                        };
+                        Ok((page, usage))
+                    },
+                    move |app, res| {
+                        if app.library.generation != generation {
+                            return UiHint::None;
+                        }
+                        app.library.loading = false;
+                        app.library.loading_more = false;
+                        match res {
+                            Ok((page, usage)) => {
+                                app.library.error = None;
+                                if let Some(u) = usage {
+                                    app.library.usage = Some(u);
+                                }
+                                if reset {
+                                    app.library.entries = page.items;
+                                } else {
+                                    for item in page.items {
+                                        if !app.library.entries.iter().any(|e| e.id == item.id) {
+                                            app.library.entries.push(item);
+                                        }
+                                    }
+                                }
+                                app.library.next_before_ts_ms = page.next_before_ts_ms;
+                                app.library.next_before_id = page.next_before_id;
+                                UiHint::Instant
+                            }
+                            Err(err) => {
+                                app.library.error = Some(err.user_message());
+                                UiHint::Instant
+                            }
+                        }
+                    },
+                );
+            } else {
+                job(
+                    root,
+                    client,
+                    move |c| features::artifacts::list(c, &params),
+                    move |app, res| apply::library_loaded(app, generation, reset, res),
+                );
+            }
+        }
+        C::UpdateArtifact { artifact_id, req } => {
+            if !root.app.library.updating.insert(artifact_id.clone()) {
+                return;
+            }
+            let id = artifact_id.clone();
+            let daemon = root.app.conn.daemon_generation;
+            job(
+                root,
+                client,
+                move |c| features::artifacts::update(c, &id, &req),
+                move |app, res| {
+                    if app.conn.daemon_generation != daemon {
+                        return UiHint::None;
+                    }
+                    apply::artifact_updated(app, &artifact_id, res)
+                },
+            );
+        }
         C::RefreshHealth | C::RefreshCapabilities | C::LoadLease | C::ResetEmergencyStop
         | C::ResolveApproval { .. } | C::LoadApprovals => control::dispatch(root, client, cmd),
 
@@ -290,7 +422,7 @@ fn dispatch_with_client(root: &mut Root, client: Client, cmd: Command) {
 
         // ---- chat turn & tree mutations -----------------------------------------
         C::Interrupt { .. } | C::EditNode { .. } | C::RevertNode { .. }
-        | C::UndoRevert { .. } | C::ActivateBranch { .. }
+        | C::UndoRevert { .. } | C::ActivateBranch { .. } | C::CompactChat { .. }
         | C::AddReaction { .. } | C::RemoveReaction { .. } => {
             mutations::dispatch(root, client, cmd)
         }
@@ -396,6 +528,7 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
     let mut resync: Option<u64> = None;
     let mut reconnect_reason: Option<String> = None;
     let mut closed: Option<String> = None;
+    let mut opened_ready = false;
 
     if let Some(stream) = root.ui.stream.as_ref() {
         if stream.generation != root.app.conn.stream_generation {
@@ -414,6 +547,11 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
                         root.app.clear_daemon_transients();
                     } else {
                         root.app.conn.phase = ConnPhase::Ready;
+                        if !root.app.conn.bootstrap_pending
+                            && root.app.conn.resync_pending.is_none()
+                        {
+                            opened_ready = true;
+                        }
                     }
                     root.app.conn.reconnect_at_ms = 0;
                     changed = true;
@@ -508,6 +646,14 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
     } else if root.app.conn.bootstrap_pending && root.app.conn.phase == ConnPhase::Ready {
         bootstrap(root);
         changed = true;
+    } else if opened_ready && root.app.conn.phase == ConnPhase::Ready {
+        if root.app.nav.screen == crate::app::Screen::Settings {
+            crate::ui::settings_view::refresh_max_agents(root);
+            crate::ui::settings_view::refresh_storage_policy(root);
+        } else {
+            crate::ui::settings_view::sync_pending_max_agents(root);
+            crate::ui::settings_view::sync_pending_storage_policy(root);
+        }
     }
 
     changed
@@ -609,6 +755,13 @@ fn finish_recovery(root: &mut Root, ticket: Recovery, result: Result<Recovered, 
                 // The subscription already delivered Opened. The callback's
                 // explicit poll drains the queued tail or observes its close.
                 root.app.conn.phase = ConnPhase::Ready;
+                if root.app.nav.screen == crate::app::Screen::Settings {
+                    crate::ui::settings_view::refresh_max_agents(root);
+                    crate::ui::settings_view::refresh_storage_policy(root);
+                } else {
+                    crate::ui::settings_view::sync_pending_max_agents(root);
+                    crate::ui::settings_view::sync_pending_storage_policy(root);
+                }
             } else {
                 start_stream(root);
             }
@@ -733,6 +886,9 @@ fn load_window(root: &mut Root, client: Client, request: WindowRequest) {
         return;
     }
     let guard = ChatRead::new(root);
+    let check_interrupted = root.app.health.as_ref().is_some_and(|h| h.library_v2)
+        && !root.app.nav.temporary
+        && !root.app.active_chat().is_some_and(|c| c.temporary);
     let chat = &mut root.app.chat;
     if chat.loading && !matches!(request, WindowRequest::Around { .. }) {
         return;
@@ -740,21 +896,75 @@ fn load_window(root: &mut Root, client: Client, request: WindowRequest) {
     let Some(chat_id) = chat.chat_id.clone() else { return };
     let Some(cursor) = request.cursor(chat) else { return };
     let branch = chat.branch_id.clone();
+    let chat_id_for_turn = chat_id.clone();
+    let branch_for_turn = branch.clone();
     chat.invalidate_window();
     chat.loading = true;
+    chat.interrupted_turn = None;
     let generation = chat.window_generation;
     root_job(root, client, move |client| {
         let page = features::chat::node_window(client, &chat_id, branch.as_deref(), cursor, PAGE_SIZE)?;
         validate_page(&page, &chat_id, branch.as_deref())?;
-        Ok(page)
-    }, move |root, page| {
+        let interrupted = if check_interrupted {
+            features::artifacts::latest_interrupted_turn(
+                client,
+                &chat_id_for_turn,
+                branch_for_turn.as_deref(),
+            )
+            .ok()
+            .and_then(|r| r.turn)
+        } else {
+            None
+        };
+        Ok((page, interrupted))
+    }, move |root, res| {
         if generation == root.app.chat.window_generation && guard.matches(&root.app)
-            && first_turn::retire_missing(root, page.as_ref().err())
+            && first_turn::retire_missing(root, res.as_ref().err())
         {
             return UiHint::Instant;
         }
-        finish_window(&mut root.app, guard, generation, &request, page)
+        match res {
+            Ok((page, interrupted)) => {
+                if generation == root.app.chat.window_generation && guard.matches(&root.app) {
+                    root.app.chat.interrupted_turn = interrupted;
+                }
+                finish_window(&mut root.app, guard, generation, &request, Ok(page))
+            }
+            Err(err) => finish_window(&mut root.app, guard, generation, &request, Err(err)),
+        }
     });
+}
+
+/// Continues an interrupted assistant turn directly from the existing `user_node`
+/// without duplicating the user bubble.
+pub fn continue_interrupted_turn(root: &mut Root) {
+    let Some(turn) = root.app.chat.interrupted_turn.clone() else {
+        return;
+    };
+    let Some(client) = root.app.client.clone() else {
+        return;
+    };
+    let chat_id = turn.chat_id.clone();
+    let turn_id = turn.turn_id.clone();
+    root.app.chat.interrupted_turn = None;
+    root_job(
+        root,
+        client,
+        move |c| features::artifacts::continue_interrupted_turn(c, &chat_id, &turn_id),
+        move |root, res| {
+            match res {
+                Ok(_) => {
+                    root.app.chat.stale = true;
+                }
+                Err(err) => {
+                    root.app
+                        .toast(ToastKind::Warning, format!("继续生成失败：{}", err.user_message()));
+                    root.app.chat.interrupted_turn = Some(turn.clone());
+                }
+            }
+            UiHint::Instant
+        },
+    );
 }
 
 fn finish_window(app: &mut crate::app::AppState, guard: ChatRead, generation: u64, request: &WindowRequest,
@@ -823,7 +1033,9 @@ pub fn poll(root: &mut Root, tx: &mut Tx) -> bool {
     changed |= control::poll(root, tx);
     changed |= questions::poll(root, tx);
     changed |= panels::poll(root);
+    changed |= crate::ui::openui::poll(root, tx);
     changed |= works::poll(root, tx);
+    changed |= crate::ui::workdesk::sync_panel_selection(root);
     changed |= crate::ui::workdesk::conversation::poll(root, tx);
     changed |= maybe_refresh_chat(root);
     changed |= reports::poll(root, tx);
@@ -847,8 +1059,29 @@ pub fn poll(root: &mut Root, tx: &mut Tx) -> bool {
         (a, 0) => a,
         (a, b) => a.min(b),
     };
-    if deadline != 0 {
-        tx.wake_after(Duration::from_millis(deadline.saturating_sub(now)));
+    let thinking_wait = if root.app.nav.screen == crate::app::Screen::Chat
+        && let Some(live) = root.app.visible_live()
+        && live.active
+        && let Some(started) = live.started_at
+    {
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let tick = (root.app.chat.turn_generation, elapsed_ms / 1000);
+        if root.ui.live_thinking_tick != Some(tick) {
+            root.ui.live_thinking_tick = Some(tick);
+            changed = true;
+        }
+        // Wake right on the next whole-second boundary so idle streaming never spins at 60fps.
+        Some(Duration::from_millis((1000 - (elapsed_ms % 1000)).max(16)))
+    } else {
+        root.ui.live_thinking_tick = None;
+        None
+    };
+    let mut wait = (deadline != 0).then(|| Duration::from_millis(deadline.saturating_sub(now)));
+    if let Some(thinking_wait) = thinking_wait {
+        wait = Some(wait.map_or(thinking_wait, |cur| cur.min(thinking_wait)));
+    }
+    if let Some(delay) = wait {
+        tx.wake_after(delay);
     }
     changed |= previews::poll(root, tx);
 
@@ -938,12 +1171,20 @@ fn guess_mime(name: &str) -> String {
         "bmp" => "image/bmp",
         "pdf" => "application/pdf",
         "json" => "application/json",
+        "xml" => "application/xml",
         "md" | "markdown" => "text/markdown",
-        "txt" | "log" | "csv" => "text/plain",
+        "txt" | "log" | "csv" | "tsv" | "ini" | "cfg" => "text/plain",
         "rs" => "text/rust",
         "ts" | "tsx" => "text/typescript",
-        "js" | "jsx" => "text/javascript",
+        "js" | "jsx" | "mjs" | "cjs" => "text/javascript",
         "py" => "text/x-python",
+        "go" => "text/x-go",
+        "java" => "text/x-java",
+        "c" | "h" => "text/x-c",
+        "cpp" | "cc" | "hpp" => "text/x-c++",
+        "sql" => "application/sql",
+        "sh" => "application/x-sh",
+        "bat" | "ps1" => "text/plain",
         "toml" => "text/toml",
         "yaml" | "yml" => "text/yaml",
         "html" | "htm" => "text/html",

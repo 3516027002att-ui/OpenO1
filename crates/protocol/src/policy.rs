@@ -56,6 +56,10 @@ pub enum OrchestrationProfileKind {
     #[default]
     Standard,
     Boost,
+    /// Dedicated dynamic workflow mode: deterministic JS orchestration scripts
+    /// fanning out concurrent subagents capped by `work_max_concurrent_agents`.
+    #[serde(alias = "dynamic_workflow", alias = "dynamic-workflow")]
+    Workflow,
     /// Deep multi-agent orchestration and Swarm path. This is the canonical
     /// replacement for the historical `deep_research` profile.
     #[serde(alias = "deep_research", alias = "deep-research")]
@@ -130,6 +134,40 @@ pub enum ProviderDialect {
     OpenAiCompatible,
     DeepSeek,
     OpenAiResponses,
+}
+
+/// Structured attribution for tool rejections, denials, and execution blockers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockerSource {
+    UserInstruction,
+    PermissionPolicy,
+    SkillRule,
+    AutoReview,
+    TechnicalFailure,
+}
+
+impl BlockerSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserInstruction => "user_instruction",
+            Self::PermissionPolicy => "permission_policy",
+            Self::SkillRule => "skill_rule",
+            Self::AutoReview => "auto_review",
+            Self::TechnicalFailure => "technical_failure",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "user_instruction" => Some(Self::UserInstruction),
+            "permission_policy" => Some(Self::PermissionPolicy),
+            "skill_rule" => Some(Self::SkillRule),
+            "auto_review" => Some(Self::AutoReview),
+            "technical_failure" => Some(Self::TechnicalFailure),
+            _ => None,
+        }
+    }
 }
 
 /// Unified 3-tier permission model across all capability domains (PRD §6.4).

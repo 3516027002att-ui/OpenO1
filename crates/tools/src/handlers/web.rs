@@ -28,7 +28,9 @@ use crate::web::SearchQuery;
 use crate::web::SearchResponse;
 use crate::web::SsrfGuard;
 use crate::web::build_search_provider;
+use crate::web::canonical_url_dedup_key;
 use crate::web::safe_http_fetch;
+use crate::web::sanitize_url_for_display;
 
 const MAX_BATCH_QUERIES: usize = 8;
 
@@ -62,6 +64,8 @@ struct WebSearchArgs {
     max_results: Option<usize>,
     #[serde(default)]
     topic: Option<String>,
+    #[serde(default)]
+    objective: Option<String>,
     #[serde(default)]
     include_domains: Vec<String>,
     #[serde(default)]
@@ -138,6 +142,11 @@ impl ToolHandler for WebSearchHandler {
                         "type": "string",
                         "description": "Optional topic hint (e.g. `general`, `news`)."
                     },
+                    "objective": {
+                        "type": "string",
+                        "maxLength": 1000,
+                        "description": "Optional ranking hint used by providers like Keenable. Do not include secrets or private context."
+                    },
                     "include_domains": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -206,6 +215,7 @@ impl ToolHandler for WebSearchHandler {
                 query: queries[0].clone(),
                 max_results,
                 topic: args.topic.clone(),
+                objective: args.objective.clone(),
                 include_domains: args.include_domains.clone(),
                 exclude_domains: args.exclude_domains.clone(),
             };
@@ -233,6 +243,7 @@ impl ToolHandler for WebSearchHandler {
                     query: q.clone(),
                     max_results,
                     topic: args.topic.clone(),
+                    objective: args.objective.clone(),
                     include_domains: args.include_domains.clone(),
                     exclude_domains: args.exclude_domains.clone(),
                 };
@@ -277,6 +288,9 @@ impl ToolHandler for WebSearchHandler {
 
         let mut rendered = String::new();
         let mut all_citations = Vec::new();
+        let mut per_query_stats = Vec::with_capacity(queries.len());
+        let mut seen_urls = std::collections::HashSet::new();
+        let mut duplicate_urls_removed = 0usize;
         let mut any_ok = false;
 
         for (idx, res) in responses.into_iter().enumerate() {
@@ -284,21 +298,62 @@ impl ToolHandler for WebSearchHandler {
             match res {
                 Ok(resp) => {
                     any_ok = true;
-                    rendered.push_str(&format!(
-                        "## Search: `{}` (provider: {}, {} results)\n",
-                        resp.query,
-                        resp.provider,
-                        resp.results.len()
-                    ));
-                    if resp.results.is_empty() {
-                        rendered.push_str("No results found.\n\n");
+                    let raw_count = resp.results.len();
+                    let mut unique_items = Vec::with_capacity(raw_count);
+                    let mut query_dups = 0usize;
+                    let mut domains: Vec<String> = Vec::new();
+                    for item in resp.results {
+                        let clean_url = sanitize_url_for_display(&item.url);
+                        let dedup_key = canonical_url_dedup_key(&clean_url);
+                        if !seen_urls.insert(dedup_key) {
+                            query_dups += 1;
+                            duplicate_urls_removed += 1;
+                            continue;
+                        }
+                        if domains.len() < 6
+                            && let Ok(parsed) = Url::parse(&clean_url)
+                            && let Some(host) = parsed.host_str()
+                        {
+                            let h = host.trim_start_matches("www.").to_ascii_lowercase();
+                            if !domains.iter().any(|d| d == &h) {
+                                domains.push(h);
+                            }
+                        }
+                        unique_items.push((item, clean_url));
+                    }
+
+                    if query_dups > 0 {
+                        rendered.push_str(&format!(
+                            "## Search: `{}` (provider: {}, {} unique / {} total)\n",
+                            resp.query,
+                            resp.provider,
+                            unique_items.len(),
+                            raw_count
+                        ));
                     } else {
-                        for (i, item) in resp.results.iter().enumerate() {
+                        rendered.push_str(&format!(
+                            "## Search: `{}` (provider: {}, {} results)\n",
+                            resp.query,
+                            resp.provider,
+                            unique_items.len()
+                        ));
+                    }
+                    if unique_items.is_empty() {
+                        if query_dups > 0 {
+                            rendered.push_str(&format!(
+                                "All {query_dups} result(s) already listed above.\n\n"
+                            ));
+                        } else {
+                            rendered.push_str("No results found.\n\n");
+                        }
+                    } else {
+                        for (i, (item, clean_url)) in unique_items.iter().enumerate() {
+                            let safe_title = sanitize_md_link_label(&item.title);
                             rendered.push_str(&format!(
                                 "{}. [{}]({})\n",
                                 i + 1,
-                                item.title,
-                                item.url
+                                safe_title,
+                                clean_url
                             ));
                             if !item.snippet.is_empty() {
                                 rendered.push_str(&format!("   {}\n", item.snippet));
@@ -307,17 +362,37 @@ impl ToolHandler for WebSearchHandler {
                                 "query": resp.query,
                                 "provider": resp.provider,
                                 "title": item.title,
-                                "url": item.url,
+                                "url": clean_url,
                                 "snippet": item.snippet,
                                 "published_date": item.published_date,
                                 "fetched_at_ms": resp.fetched_at_ms,
                             }));
                         }
+                        if query_dups > 0 {
+                            rendered.push_str(&format!(
+                                "({query_dups} duplicate result(s) already listed above.)\n"
+                            ));
+                        }
                         rendered.push('\n');
                     }
+                    per_query_stats.push(json!({
+                        "query": resp.query,
+                        "count": unique_items.len(),
+                        "raw_count": raw_count,
+                        "duplicates": query_dups,
+                        "domains": domains,
+                    }));
                 }
                 Err(err) => {
                     rendered.push_str(&format!("## Search: `{query}` (failed)\nError: {err}\n\n"));
+                    per_query_stats.push(json!({
+                        "query": query,
+                        "count": 0,
+                        "raw_count": 0,
+                        "duplicates": 0,
+                        "failed": true,
+                        "domains": [],
+                    }));
                 }
             }
         }
@@ -326,6 +401,8 @@ impl ToolHandler for WebSearchHandler {
             "provider": self.provider.provider_name(),
             "queries": queries,
             "citation_kind": "web_citation",
+            "duplicate_urls_removed": duplicate_urls_removed,
+            "per_query": per_query_stats,
             "results": all_citations,
         });
 
@@ -607,4 +684,25 @@ async fn maybe_persist_web_blob(
         .await
         .ok()
         .map(|art| art.artifact_id)
+}
+
+fn sanitize_md_link_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        prev_ws = false;
+        match ch {
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            other => out.push(other),
+        }
+    }
+    out.trim().to_string()
 }

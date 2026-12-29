@@ -47,13 +47,18 @@ use openo1_protocol::TokenUsage;
 use openo1_protocol::WorkModelSelection;
 use openo1_protocol::WorkerControlAction;
 use openo1_storage::CreateWork;
+use openo1_storage::CreateWorkAttachment;
 use openo1_storage::FileChangeKind as StorageFileChangeKind;
+use openo1_storage::LibraryRepo;
+use openo1_storage::LibraryStorageMode;
 use openo1_storage::Project;
 use openo1_storage::ProjectsRepo;
 use openo1_storage::RecordWorkFileChange;
+use openo1_storage::RecoveryRepo;
 use openo1_storage::UpdateWorkState;
 use openo1_storage::WorkCallbackPolicy;
 use openo1_storage::WorkCheckpointUpdate;
+use openo1_storage::WorkInjectionState;
 use openo1_storage::WorkNotificationKind;
 use openo1_storage::WorkRecord;
 use openo1_storage::WorkStatus;
@@ -78,12 +83,13 @@ use tokio_util::sync::CancellationToken;
 use crate::error::RuntimeError;
 use crate::error::RuntimeResult;
 use crate::event_bus::EventBus;
+use crate::event_bus::now_epoch_ms;
 use crate::lifecycle::{RuntimeLifecycle, TaskPermit};
 use crate::model_pool::ModelPool;
 use crate::model_pool::WorkModelPath;
 use crate::model_pool::WorkModels;
 
-mod permissions;
+pub(crate) mod permissions;
 mod project_memory;
 mod workspace;
 
@@ -110,6 +116,8 @@ pub struct WorkDispatchSpec {
     pub acceptance_criteria: Vec<String>,
     #[serde(default)]
     pub artifact_ids: Vec<String>,
+    #[serde(default)]
+    pub external_ref_ids: Vec<String>,
 }
 
 /// Request payload for `POST /v1/works` and Chat's `spawn_work` tool.
@@ -301,6 +309,9 @@ struct ActiveWorkHandle {
     cancel: CancellationToken,
     worker_control_tx: Option<mpsc::UnboundedSender<(String, WorkerControlAction)>>,
     progress: Arc<StdMutex<WorkProgress>>,
+    phase: Arc<StdRwLock<String>>,
+    usage: Arc<StdRwLock<TokenUsage>>,
+    context_stats: Arc<StdRwLock<Option<openo1_protocol::WorkContextStats>>>,
     done_rx: watch::Receiver<bool>,
 }
 
@@ -456,6 +467,8 @@ pub struct WorkManager {
     pub(crate) lifecycle: Arc<RuntimeLifecycle>,
     projects_repo: ProjectsRepo,
     works_repo: WorksRepo,
+    library_repo: LibraryRepo,
+    recovery_repo: RecoveryRepo,
     binary_artifact_writer: Arc<dyn BinaryArtifactWriter>,
     model_pool: Arc<ModelPool>,
     capabilities: Arc<CapabilityRegistry>,
@@ -463,9 +476,11 @@ pub struct WorkManager {
     event_bus: Arc<EventBus>,
     home_dir: PathBuf,
     daemon_loopback_port: Arc<AtomicU16>,
+    concurrency_gate: Arc<openo1_heraclitus::dynamic_workflow::ConcurrencyGate>,
     next_instance_id: AtomicU64,
     active_works: StdRwLock<HashMap<String, WorkSlotState>>,
     completion_observer: StdRwLock<Option<Arc<dyn WorkCompletionObserver>>>,
+    activity_observer: StdRwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl WorkManager {
@@ -473,6 +488,8 @@ impl WorkManager {
     pub fn new(
         projects_repo: ProjectsRepo,
         works_repo: WorksRepo,
+        library_repo: LibraryRepo,
+        recovery_repo: RecoveryRepo,
         binary_artifact_writer: Arc<dyn BinaryArtifactWriter>,
         model_pool: Arc<ModelPool>,
         capabilities: Arc<CapabilityRegistry>,
@@ -486,6 +503,8 @@ impl WorkManager {
             lifecycle: RuntimeLifecycle::new(),
             projects_repo,
             works_repo,
+            library_repo,
+            recovery_repo,
             binary_artifact_writer,
             model_pool,
             capabilities,
@@ -493,9 +512,13 @@ impl WorkManager {
             event_bus,
             home_dir,
             daemon_loopback_port,
+            concurrency_gate: openo1_heraclitus::dynamic_workflow::ConcurrencyGate::new(
+                openo1_heraclitus::dynamic_workflow::default_max_concurrent_agents(),
+            ),
             next_instance_id: AtomicU64::new(1),
             active_works: StdRwLock::new(HashMap::new()),
             completion_observer: StdRwLock::new(None),
+            activity_observer: StdRwLock::new(None),
         });
 
         // Wire DesktopLease state transitions directly onto EventBus AND auto-cancel the
@@ -622,6 +645,18 @@ impl WorkManager {
         .await;
     }
 
+    pub fn max_concurrent_agents(&self) -> usize {
+        self.concurrency_gate.limit()
+    }
+
+    pub fn set_max_concurrent_agents(&self, limit: usize) {
+        self.concurrency_gate.set_limit(limit);
+    }
+
+    pub fn concurrency_gate(&self) -> Arc<openo1_heraclitus::dynamic_workflow::ConcurrencyGate> {
+        Arc::clone(&self.concurrency_gate)
+    }
+
     pub fn active_work_count(&self) -> usize {
         self.active_works
             .read()
@@ -724,6 +759,24 @@ impl WorkManager {
         }))
     }
 
+    /// Snapshot in-memory phase and token usage for a running Work without
+    /// nesting the inner RwLocks under `active_works`.
+    pub(crate) fn live_metrics(&self, work_id: &str) -> Option<(String, TokenUsage)> {
+        let (phase, usage) = {
+            let works = self.active_works.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let handle = works.get(work_id)?.running()?;
+            (Arc::clone(&handle.phase), Arc::clone(&handle.usage))
+        };
+        let phase = phase
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let usage = *usage
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some((phase, usage))
+    }
+
     /// Waits for a running Work to reach completion (primarily for embedded CLI/test integration).
     pub async fn wait_for_work(&self, work_id: &str) -> RuntimeResult<WorkRecord> {
         let maybe_rx = {
@@ -746,7 +799,58 @@ impl WorkManager {
     // Create & Launch Concurrent Work
     // -----------------------------------------------------------------------
 
+    pub(crate) fn set_activity_observer(&self, observer: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .activity_observer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(observer);
+    }
+
+    fn note_activity(&self) {
+        if let Some(obs) = self
+            .activity_observer
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            obs();
+        }
+    }
+
+    pub fn has_active_work(&self) -> bool {
+        self.active_works
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|slot| matches!(slot, WorkSlotState::Running(_)))
+    }
+
+    pub async fn get_work_context_stats(
+        &self,
+        work_id: &str,
+    ) -> Option<openo1_protocol::WorkContextStats> {
+        let live = {
+            let guard = self
+                .active_works
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .get(work_id)
+                .and_then(|s| s.running())
+                .and_then(|h| h.context_stats.read().ok().and_then(|v| v.clone()))
+        };
+        if live.is_some() {
+            return live;
+        }
+        self.works_repo
+            .latest_work_context_stats(work_id)
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub async fn create_work(self: &Arc<Self>, req: StartWorkRequest) -> RuntimeResult<WorkRecord> {
+        self.note_activity();
         self.start_creation(req).await?.running().await
     }
 
@@ -820,7 +924,12 @@ impl WorkManager {
             let triage = IntakeTriage::boost(&req.prompt, &boost_input);
             BoostRoute::from_goal(&triage.goal).specialist()
                 .map_or(WorkModelPath::Standard, WorkModelPath::Boost)
-        } else if workflow_runtime.is_none() && tier == OrchestrationProfileKind::Standard {
+        } else if workflow_runtime.is_none()
+            && matches!(
+                tier,
+                OrchestrationProfileKind::Standard | OrchestrationProfileKind::Workflow
+            )
+        {
             WorkModelPath::Standard
         } else {
             WorkModelPath::Orchestrated { needs_planner: true }
@@ -883,11 +992,82 @@ impl WorkManager {
             workdir: Some(workspace_root.to_string_lossy().into_owned()),
             workspace_fingerprint: initial_fp,
         };
+        let mut work_attachments: Vec<CreateWorkAttachment> = Vec::new();
+        if let Some(ref spec) = req.dispatch_spec {
+            for aid in &spec.artifact_ids {
+                let id = aid.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                if id.starts_with("xref_") {
+                    let meta = self.library_repo.get_external_ref(id).await.ok().flatten();
+                    work_attachments.push(CreateWorkAttachment {
+                        artifact_id: None,
+                        external_ref_id: Some(id.to_owned()),
+                        display_name: meta
+                            .as_ref()
+                            .map(|x| x.display_name.clone())
+                            .unwrap_or_else(|| id.to_owned()),
+                        mime_type: meta
+                            .as_ref()
+                            .map(|x| x.mime_type.clone())
+                            .unwrap_or_default(),
+                        byte_len: meta.map_or(0, |x| x.byte_len),
+                        storage_mode: LibraryStorageMode::ExternalRef,
+                    });
+                } else if id.starts_with("art_") {
+                    let meta = self
+                        .library_repo
+                        .artifact_display_meta(id)
+                        .await
+                        .ok()
+                        .flatten();
+                    work_attachments.push(CreateWorkAttachment {
+                        artifact_id: Some(id.to_owned()),
+                        external_ref_id: None,
+                        display_name: meta
+                            .as_ref()
+                            .map(|(n, _, _)| n.clone())
+                            .unwrap_or_else(|| id.to_owned()),
+                        mime_type: meta
+                            .as_ref()
+                            .map(|(_, m, _)| m.clone())
+                            .unwrap_or_default(),
+                        byte_len: meta.map_or(0, |(_, _, l)| l),
+                        storage_mode: LibraryStorageMode::ManagedBlob,
+                    });
+                }
+            }
+            for xid in &spec.external_ref_ids {
+                let id = xid.trim();
+                if id.starts_with("xref_")
+                    && !work_attachments
+                        .iter()
+                        .any(|a| a.external_ref_id.as_deref() == Some(id))
+                {
+                    let meta = self.library_repo.get_external_ref(id).await.ok().flatten();
+                    work_attachments.push(CreateWorkAttachment {
+                        artifact_id: None,
+                        external_ref_id: Some(id.to_owned()),
+                        display_name: meta
+                            .as_ref()
+                            .map(|x| x.display_name.clone())
+                            .unwrap_or_else(|| id.to_owned()),
+                        mime_type: meta
+                            .as_ref()
+                            .map(|x| x.mime_type.clone())
+                            .unwrap_or_default(),
+                        byte_len: meta.map_or(0, |x| x.byte_len),
+                        storage_mode: LibraryStorageMode::ExternalRef,
+                    });
+                }
+            }
+        }
         let manager = Arc::clone(self);
         Ok(WorkStart(tokio::spawn(async move {
             let running_record = manager
                 .works_repo
-                .create_running_work(
+                .create_running_work_with_attachments(
                     input,
                     WorkWorkspace {
                         permissions: Some(permissions),
@@ -895,6 +1075,7 @@ impl WorkManager {
                         project,
                     },
                     req.expected_parent_project,
+                    work_attachments,
                 )
                 .await?;
             manager.publish_status(&running_record).await;
@@ -920,6 +1101,7 @@ impl WorkManager {
                 path,
                 model_router,
                 None,
+                0,
             );
             Ok(running_record)
         })))
@@ -968,6 +1150,7 @@ impl WorkManager {
         work_id: &str,
         req: ResumeWorkRequest,
     ) -> RuntimeResult<WorkRecord> {
+        self.note_activity();
         self.start_resume(work_id, req).await?.running().await
     }
 
@@ -1104,8 +1287,21 @@ impl WorkManager {
             .model_pool
             .build_work_router(work.model_override.as_ref(), work.reasoning_effort, path)
             .await?;
+        let prior_worked_ms = work
+            .result
+            .as_ref()
+            .and_then(|r| r.get("worked_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let consumed_ids = prepared.consumed_injection_ids().to_vec();
+        let ckpt_seq = prepared.checkpoint_seq();
         let manager = Arc::clone(self);
         Ok(WorkStart(tokio::spawn(async move {
+            let pending_injections = manager
+                .recovery_repo
+                .reconcile_injections_on_resume(&work.id, &consumed_ids, ckpt_seq)
+                .await
+                .unwrap_or_default();
             let running_record = manager
                 .works_repo
                 .update_work_state_checked(
@@ -1131,7 +1327,23 @@ impl WorkManager {
                 path,
                 model_router,
                 Some(prepared),
+                prior_worked_ms,
             );
+            for inj in pending_injections {
+                let _ = manager
+                    .inject_work_inner(
+                        &running_record.id,
+                        WorkInjection {
+                            injection_id: Some(inj.id),
+                            message: inj.message,
+                            artifact_ids: inj.artifact_ids,
+                            external_ref_ids: inj.external_ref_ids,
+                            target_worker_id: inj.target_worker_id,
+                        },
+                        false,
+                    )
+                    .await;
+            }
             Ok(running_record)
         })))
     }
@@ -1265,10 +1477,23 @@ impl WorkManager {
         }
     }
 
-    pub async fn inject_work(&self, work_id: &str, mut injection: WorkInjection) -> RuntimeResult<()> {
-        if injection.message.trim().is_empty() && injection.artifact_ids.is_empty() {
+    pub async fn inject_work(&self, work_id: &str, injection: WorkInjection) -> RuntimeResult<()> {
+        self.note_activity();
+        self.inject_work_inner(work_id, injection, true).await
+    }
+
+    async fn inject_work_inner(
+        &self,
+        work_id: &str,
+        mut injection: WorkInjection,
+        persist_new: bool,
+    ) -> RuntimeResult<()> {
+        if injection.message.trim().is_empty()
+            && injection.artifact_ids.is_empty()
+            && injection.external_ref_ids.is_empty()
+        {
             return Err(RuntimeError::InvalidArgument(
-                "injection must contain a non-empty message or artifact_ids".to_string(),
+                "injection must contain a non-empty message or attachment IDs".to_string(),
             ));
         }
         let progress = {
@@ -1292,33 +1517,105 @@ impl WorkManager {
                 Value::Null,
             ));
         };
-        let mut progress = progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if progress.single_agent && let Some(target) = injection.target_worker_id.take() {
-            if progress.boost || target != "standard_agent" {
+        // Validate targeting and open channel BEFORE inserting into `work_injections`
+        // so rejected requests never leave zombie `queued` rows behind.
+        {
+            let guard = progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.single_agent
+                && let Some(ref target) = injection.target_worker_id
+                && (guard.boost || target != "standard_agent")
+            {
                 return Err(RuntimeError::InvalidArgument(
                     "当前任务由单个 Agent 执行，请省略 target_worker_id 向任务补充指令。".into(),
                 ));
             }
+            if !guard.inject_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
+                return Err(RuntimeError::conflict(
+                    "work_not_running",
+                    "work",
+                    work_id,
+                    "work injection channel closed",
+                    Value::Null,
+                ));
+            }
         }
-        if !progress.inject_tx.as_ref().is_some_and(|tx| tx.send(injection).is_ok()) {
-            return Err(RuntimeError::conflict(
-                "work_not_running",
-                "work",
-                work_id,
-                "work injection channel closed",
-                Value::Null,
-            ));
-        }
-        if let Some(scope) = progress.steering_scope.clone() {
-            progress.queued = progress.queued.saturating_add(1);
-            self.event_bus.publish_ephemeral(
-                scope,
-                EventMsg::WorkSteering {
-                    run_id: work_id.to_owned(),
-                    status: "queued".into(),
-                    count: 1,
-                },
-            );
+        let persisted_id = if persist_new {
+            let mut art_ids = Vec::new();
+            let mut xref_ids = injection.external_ref_ids.clone();
+            for raw in &injection.artifact_ids {
+                let id = raw.trim();
+                if id.starts_with("xref_") {
+                    if !xref_ids.iter().any(|x| x == id) {
+                        xref_ids.push(id.to_owned());
+                    }
+                } else if !id.is_empty() && !art_ids.iter().any(|a| a == id) {
+                    art_ids.push(id.to_owned());
+                }
+            }
+            let record = self
+                .recovery_repo
+                .enqueue_work_injection(
+                    injection.injection_id.clone(),
+                    work_id,
+                    injection.target_worker_id.clone(),
+                    injection.message.clone(),
+                    art_ids,
+                    xref_ids,
+                )
+                .await?;
+            injection.injection_id = Some(record.id.clone());
+            Some(record.id)
+        } else {
+            None
+        };
+        let send_result = {
+            let mut progress = progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if progress.single_agent
+                && let Some(target) = injection.target_worker_id.take()
+                && (progress.boost || target != "standard_agent")
+            {
+                Err(RuntimeError::InvalidArgument(
+                    "当前任务由单个 Agent 执行，请省略 target_worker_id 向任务补充指令。".into(),
+                ))
+            } else if !progress
+                .inject_tx
+                .as_ref()
+                .is_some_and(|tx| tx.send(injection).is_ok())
+            {
+                Err(RuntimeError::conflict(
+                    "work_not_running",
+                    "work",
+                    work_id,
+                    "work injection channel closed",
+                    Value::Null,
+                ))
+            } else {
+                if let Some(scope) = progress.steering_scope.clone() {
+                    progress.queued = progress.queued.saturating_add(1);
+                    self.event_bus.publish_ephemeral(
+                        scope,
+                        EventMsg::WorkSteering {
+                            run_id: work_id.to_owned(),
+                            status: "queued".into(),
+                            count: 1,
+                        },
+                    );
+                }
+                Ok(())
+            }
+        };
+        if let Err(err) = send_result {
+            if let Some(id) = persisted_id {
+                let _ = self
+                    .recovery_repo
+                    .transition_injection_state(&id, WorkInjectionState::Cancelled, None)
+                    .await;
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -1715,10 +2012,11 @@ impl WorkManager {
         work: WorkRecord,
         effective_prompt: String,
         batch_id: Option<String>,
-        engine_cfg: HeraclitusEngineConfig,
+        mut engine_cfg: HeraclitusEngineConfig,
         path: WorkModelPath,
         models: WorkModels,
         prepared_resume: Option<PreparedWorkResume>,
+        prior_worked_ms: u64,
     ) {
         let work_id = work.id.clone();
         let instance_id = slot_guard.instance_id;
@@ -1753,6 +2051,10 @@ impl WorkManager {
             ..Default::default()
         }));
 
+        let phase_tracker = Arc::new(StdRwLock::new(work.phase.clone()));
+        let usage_tracker = Arc::new(StdRwLock::new(work.usage));
+        let context_stats_tracker = Arc::new(StdRwLock::new(None));
+
         {
             let mut active = self
                 .active_works
@@ -1767,6 +2069,9 @@ impl WorkManager {
                     cancel: cancel.clone(),
                     worker_control_tx: (!single_agent).then_some(ctrl_tx),
                     progress: Arc::clone(&progress),
+                    phase: Arc::clone(&phase_tracker),
+                    usage: Arc::clone(&usage_tracker),
+                    context_stats: Arc::clone(&context_stats_tracker),
                     done_rx,
                 }),
             );
@@ -1783,28 +2088,146 @@ impl WorkManager {
         );
 
         let mgr = Arc::clone(self);
+        if let Some(ref parent_chat_id) = work.parent_chat_id
+            && work.callback_policy != WorkCallbackPolicy::SilentInbox
+        {
+            struct WorkMilestoneObserver {
+                mgr: Arc<WorkManager>,
+                work_id: String,
+                project_id: Option<String>,
+                parent_chat_id: String,
+                parent_node_id: Option<String>,
+                batch_id: Option<String>,
+                callback_policy: WorkCallbackPolicy,
+                title: String,
+            }
+            #[async_trait]
+            impl openo1_tools::MilestoneObserver for WorkMilestoneObserver {
+                async fn on_milestone(
+                    &self,
+                    phase: &str,
+                    summary: &str,
+                    status: &str,
+                    evidence_refs: &[String],
+                    blocker_source: Option<openo1_protocol::BlockerSource>,
+                ) {
+                    let is_blocked = status == "blocked";
+                    if !is_blocked && self.callback_policy != WorkCallbackPolicy::ReportOnMilestone {
+                        return;
+                    }
+                    let observer = self
+                        .mgr
+                        .completion_observer
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let Some(obs) = observer else {
+                        return;
+                    };
+                    let mut payload = json!({
+                        "milestone": {
+                            "phase": phase,
+                            "summary": summary,
+                            "status": status,
+                            "evidence_refs": evidence_refs,
+                        }
+                    });
+                    if let Some(src) = blocker_source {
+                        payload["milestone"]["blocker_source"] = json!(src.as_str());
+                        payload["blocker_source"] = json!(src.as_str());
+                    }
+                    let report = WorkReportEvent {
+                        work_id: self.work_id.clone(),
+                        project_id: self.project_id.clone(),
+                        parent_chat_id: self.parent_chat_id.clone(),
+                        parent_node_id: self.parent_node_id.clone(),
+                        batch_id: self.batch_id.clone(),
+                        callback_policy: self.callback_policy,
+                        kind: if is_blocked {
+                            WorkNotificationKind::Blocked
+                        } else {
+                            WorkNotificationKind::Milestone
+                        },
+                        status: WorkStatus::Running,
+                        title: self.title.clone(),
+                        summary: format!("[{status}] {phase} — {summary}"),
+                        payload,
+                    };
+                    self.mgr
+                        .lifecycle
+                        .completion_callback(obs.on_work_report(report))
+                        .await;
+                }
+            }
+            engine_cfg.milestone_observer = Some(Arc::new(WorkMilestoneObserver {
+                mgr: Arc::clone(&mgr),
+                work_id: work_id.clone(),
+                project_id: work.project_id.clone(),
+                parent_chat_id: parent_chat_id.clone(),
+                parent_node_id: work.parent_node_id.clone(),
+                batch_id: batch_id.clone(),
+                callback_policy: work.callback_policy,
+                title: work.title.clone(),
+            }));
+        }
         tokio::spawn(async move {
             // Keep RAII `slot_guard` alive across the entire task so even panics/aborts release
             // `active_works` and signal `done_tx`.
             let slot_guard = slot_guard;
 
-            let phase_tracker = Arc::new(StdRwLock::new(work.phase.clone()));
-            let usage_tracker = Arc::new(StdRwLock::new(work.usage));
             let phase_cb = Arc::clone(&phase_tracker);
             let usage_cb = Arc::clone(&usage_tracker);
+            let stats_cb = Arc::clone(&context_stats_tracker);
             let progress_cb = Arc::clone(&progress);
+            let last_sync_ms = Arc::new(AtomicU64::new(0));
+            let sync_repo = mgr.works_repo.clone();
+            let sync_work_id = work_id.clone();
+            let sync_handle = tokio::runtime::Handle::try_current().ok();
             let (ev_tx, bridge_handle) = mgr.event_bus.spawn_tracked_event_bridge(
                 scope.clone(),
                 Arc::clone(&mgr.approval_broker),
-                Some(Box::new(move |msg: &EventMsg| match msg {
+                Some(Box::new(move |ev_scope: &EventScope, msg: &EventMsg| match msg {
                     EventMsg::OrchestrationPhaseChanged { to_phase, .. } => {
                         if let Ok(mut p) = phase_cb.write() {
                             *p = to_phase.clone();
                         }
+                        if let Some(ref handle) = sync_handle {
+                            let repo = sync_repo.clone();
+                            let wid = sync_work_id.clone();
+                            let phase = Some(to_phase.clone());
+                            let usage = usage_cb.read().ok().map(|u| *u);
+                            last_sync_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                            handle.spawn(async move {
+                                let _ = repo.update_work_progress(&wid, phase, usage).await;
+                            });
+                        }
                     }
                     EventMsg::TokenCount(u) => {
-                        if let Ok(mut acc) = usage_cb.write() {
+                        let next_usage = if let Ok(mut acc) = usage_cb.write() {
                             *acc += *u;
+                            Some(*acc)
+                        } else {
+                            None
+                        };
+                        let now = now_epoch_ms();
+                        let prev = last_sync_ms.load(Ordering::Relaxed);
+                        if now.saturating_sub(prev) >= 5_000
+                            && last_sync_ms
+                                .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                                .is_ok()
+                            && let Some(ref handle) = sync_handle
+                        {
+                            let repo = sync_repo.clone();
+                            let wid = sync_work_id.clone();
+                            let phase = phase_cb.read().ok().map(|p| p.clone());
+                            handle.spawn(async move {
+                                let _ = repo.update_work_progress(&wid, phase, next_usage).await;
+                            });
+                        }
+                    }
+                    EventMsg::WorkContextStats(stats) if ev_scope.worker_id.is_none() => {
+                        if let Ok(mut slot) = stats_cb.write() {
+                            *slot = Some(stats.clone());
                         }
                     }
                     EventMsg::BoostProgress { .. }
@@ -1820,6 +2243,17 @@ impl WorkManager {
                 Some(slot_guard.permit.clone()),
             );
 
+            let mut interactive_tools = mgr.questions.tools(scope.clone());
+            interactive_tools.register(crate::chat_tools::ReadAttachmentTool::for_work(
+                mgr.recovery_repo.clone(),
+                mgr.library_repo.clone(),
+                work_id.clone(),
+            ));
+            let recovery_obs = mgr.recovery_repo.clone();
+            let rt_handle = tokio::runtime::Handle::try_current().ok();
+            let injection_tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>> =
+                Arc::default();
+            let injection_tasks_obs = Arc::clone(&injection_tasks);
             let engine = HeraclitusEngine::with_capabilities(
                 engine_cfg,
                 models.router,
@@ -1827,7 +2261,31 @@ impl WorkManager {
                 work_approvals,
                 Arc::clone(&mgr.approval_broker),
             ).with_injection_barrier(Arc::clone(&progress))
-              .with_interactive_tools(mgr.questions.tools(scope.clone()));
+              .with_injection_observer(Arc::new(move |iid, state, ckpt_seq| {
+                  let target_state = match state {
+                      "delivered" => WorkInjectionState::Delivered,
+                      "in_context" => WorkInjectionState::InContext,
+                      _ => return,
+                  };
+                  let repo = recovery_obs.clone();
+                  let id = iid.to_owned();
+                  if let Some(ref handle) = rt_handle {
+                      let jh = handle.spawn(async move {
+                          if let Err(err) = repo
+                              .transition_injection_state(&id, target_state, ckpt_seq)
+                              .await
+                          {
+                              tracing::warn!(injection_id = %id, %err, "failed updating work injection state");
+                          }
+                      });
+                      let mut tasks = injection_tasks_obs
+                          .lock()
+                          .unwrap_or_else(std::sync::PoisonError::into_inner);
+                      tasks.retain(|t| !t.is_finished());
+                      tasks.push(jh);
+                  }
+              }))
+              .with_interactive_tools(interactive_tools);
             let engine = if single_agent && !boost && let Some(project_id) = &work.project_id {
                 engine.with_project_memory_tool(Arc::new(project_memory::ProjectMemoryRecall {
                     repo: mgr.projects_repo.clone(),
@@ -1837,6 +2295,7 @@ impl WorkManager {
                 engine
             };
 
+            let run_started = std::time::Instant::now();
             let outcome_res: Result<HeraclitusRunOutcome, String> = match prepared_resume {
                 Some(prepared) => engine
                     .resume_prepared(
@@ -1860,6 +2319,9 @@ impl WorkManager {
                     )
                     .await),
             };
+            let worked_ms = prior_worked_ms.saturating_add(
+                u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
 
             // Close admission first, including callers that already looked up
             // this instance. Count the final model receipt only after drain.
@@ -1867,6 +2329,14 @@ impl WorkManager {
             progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner).inject_tx = None;
             drop(ev_tx);
             let _ = bridge_handle.await;
+            let pending_obs = std::mem::take(
+                &mut *injection_tasks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for jh in pending_obs {
+                let _ = jh.await;
+            }
             let progress = std::mem::take(
                 &mut *progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
             );
@@ -2012,6 +2482,7 @@ impl WorkManager {
                             "receipt_ids": receipt_ids,
                             "touched_files": diff_files,
                             "remaining_gaps": remaining_gaps,
+                            "worked_ms": worked_ms,
                         });
                         (
                             status,
@@ -2028,7 +2499,10 @@ impl WorkManager {
                             WorkStatus::Failed,
                             "aborted".to_string(),
                             format!("Work '{}' failed: {err_str}", work.title),
-                            None,
+                            Some(json!({
+                                "worked_ms": worked_ms,
+                                "error": err_str,
+                            })),
                             Some(err_str),
                             usage,
                         )
@@ -2189,7 +2663,9 @@ impl WorkManager {
         cfg.capability_policy = capability_policy;
         cfg.budget = EffectiveBudget::with_mode(budget_mode);
         cfg.execution_tier = match profile_kind {
-            OrchestrationProfileKind::Standard => WorkExecutionTier::Standard,
+            OrchestrationProfileKind::Standard | OrchestrationProfileKind::Workflow => {
+                WorkExecutionTier::Standard
+            }
             OrchestrationProfileKind::Boost => WorkExecutionTier::Boost,
             OrchestrationProfileKind::Pro => WorkExecutionTier::Pro,
         };
@@ -2199,6 +2675,8 @@ impl WorkManager {
         cfg.resource_coordinator = Some(Arc::clone(self.capabilities.coordinator()));
         cfg.daemon_loopback_port = self.current_loopback_port();
         cfg.binary_artifact_writer = Some(Arc::clone(&self.binary_artifact_writer));
+        cfg.max_concurrent_agents = Some(self.concurrency_gate.limit());
+        cfg.concurrency_gate = Some(Arc::clone(&self.concurrency_gate));
         cfg
     }
 
@@ -2239,6 +2717,12 @@ impl WorkManager {
                 block.push_str(&format!(
                     "- Attached Artifact IDs: {}\n",
                     spec.artifact_ids.join(", ")
+                ));
+            }
+            if !spec.external_ref_ids.is_empty() {
+                block.push_str(&format!(
+                    "- Attached External Ref IDs: {}\n",
+                    spec.external_ref_ids.join(", ")
                 ));
             }
             if let Some(input) = boost.as_deref_mut() {

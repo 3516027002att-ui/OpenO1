@@ -57,6 +57,7 @@ enum AppendMode {
     AtHead {
         effort: Option<ReasoningEffort>,
         reports: Vec<String>,
+        turn_id: Option<String>,
     },
 }
 
@@ -90,6 +91,50 @@ impl ChatsRepo {
             ).optional()?.flatten();
             Ok(value.map(|s| serde_json::from_str(&s)).transpose()?)
         }).await
+    }
+
+    /// Verifies that `ref_id` (`art_...` or `xref_...`) is attached to at least one
+    /// visible ancestor `chat_node` along the active branch lineage.
+    pub async fn visible_attachment_ref(
+        &self,
+        chat_id: &str,
+        branch_id: &str,
+        project_id: Option<&str>,
+        ref_id: &str,
+    ) -> StorageResult<bool> {
+        let chat_id = chat_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        let project_id = project_id.map(str::to_owned);
+        let ref_id = ref_id.to_owned();
+        self.chat_db(&chat_id)
+            .read_interactive(move |conn| {
+                let found: bool = conn.query_row(
+                    "WITH RECURSIVE lineage(id, parent_id, depth) AS (
+                        SELECT n.id, n.parent_id, n.depth FROM chats c JOIN chat_nodes n
+                        ON n.id = c.active_leaf_node_id AND n.chat_id = c.id
+                        WHERE c.id = ?1 AND c.active_branch_id = ?2 AND c.project_id IS ?3
+                              AND n.visibility = 'visible'
+                        UNION ALL
+                        SELECT p.id, p.parent_id, p.depth FROM chat_nodes p JOIN lineage child
+                        ON p.id = child.parent_id AND p.depth + 1 = child.depth
+                        WHERE p.chat_id = ?1 AND p.visibility = 'visible'
+                     )
+                     SELECT EXISTS(
+                         SELECT 1 FROM lineage l
+                         JOIN chat_nodes n ON n.id = l.id
+                         CROSS JOIN json_each(n.attachments_json) item
+                         WHERE n.attachments_json <> '[]'
+                           AND (
+                               json_extract(item.value, '$.artifact_id') = ?4
+                               OR json_extract(item.value, '$.external_ref_id') = ?4
+                           )
+                     )",
+                    params![chat_id, branch_id, project_id, ref_id],
+                    |row| row.get(0),
+                )?;
+                Ok(found)
+            })
+            .await
     }
 
     pub fn new(db: DbEngine) -> Self {
@@ -443,7 +488,11 @@ impl ChatsRepo {
     pub async fn purge_temporary_chats(&self) -> StorageResult<()> {
         self.db.write_tx(move |tx| {
             tx.execute_batch(
-                "DELETE FROM event_log WHERE chat_id IN (SELECT id FROM chats WHERE temporary = 1);
+                "DELETE FROM artifact_refs
+                 WHERE owner_kind = 'openui_document'
+                   AND owner_id IN (SELECT doc_id FROM openui_documents WHERE chat_id IN (SELECT id FROM chats WHERE temporary = 1));
+                 DELETE FROM openui_documents WHERE chat_id IN (SELECT id FROM chats WHERE temporary = 1);
+                 DELETE FROM event_log WHERE chat_id IN (SELECT id FROM chats WHERE temporary = 1);
                  DELETE FROM approvals WHERE chat_id IN (SELECT id FROM chats WHERE temporary = 1);
                  UPDATE chat_nodes SET parent_id = NULL WHERE chat_id IN (SELECT id FROM chats WHERE temporary = 1);
                  DELETE FROM chats WHERE temporary = 1;"
@@ -472,6 +521,16 @@ impl ChatsRepo {
                 for nid in node_ids {
                     delete_fts_document(tx, RecallEntityKind::ChatNode.as_str(), &nid)?;
                 }
+                tx.execute(
+                    "DELETE FROM artifact_refs
+                     WHERE owner_kind = 'openui_document'
+                       AND owner_id IN (SELECT doc_id FROM openui_documents WHERE chat_id = ?1)",
+                    params![id],
+                )?;
+                tx.execute(
+                    "DELETE FROM openui_documents WHERE chat_id = ?1",
+                    params![id],
+                )?;
                 // SQLite checks parent_id RESTRICT as each node is cascaded,
                 // even when its children are due to be deleted too. Detach only
                 // this chat's nodes, including reverted and inactive branches.
@@ -512,7 +571,34 @@ impl ChatsRepo {
         input: AppendChatNode,
         effort: Option<ReasoningEffort>,
     ) -> StorageResult<(ChatNode, Option<String>)> {
-        self.append_node_inner(input, AppendMode::AtHead { effort, reports: Vec::new() }).await
+        self.append_node_inner(
+            input,
+            AppendMode::AtHead {
+                effort,
+                reports: Vec::new(),
+                turn_id: None,
+            },
+        )
+        .await
+    }
+
+    /// Same-transaction write of `user_node` and `chat_turns` row for crash recovery.
+    /// Automatically skips `chat_turns` insertion for temporary chats.
+    pub async fn append_at_head_with_title_and_turn(
+        &self,
+        input: AppendChatNode,
+        effort: Option<ReasoningEffort>,
+        turn_id: String,
+    ) -> StorageResult<(ChatNode, Option<String>)> {
+        self.append_node_inner(
+            input,
+            AppendMode::AtHead {
+                effort,
+                reports: Vec::new(),
+                turn_id: Some(turn_id),
+            },
+        )
+        .await
     }
 
     /// The report and its inbox acknowledgements must either both commit or
@@ -523,7 +609,16 @@ impl ChatsRepo {
         if reports.is_empty() || input.role != ChatRole::Assistant {
             return Err(StorageError::InvalidArgument("Expected an assistant report and its source IDs".into()));
         }
-        self.append_node_inner(input, AppendMode::AtHead { effort: None, reports }).await.map(|(node, _)| node)
+        self.append_node_inner(
+            input,
+            AppendMode::AtHead {
+                effort: None,
+                reports,
+                turn_id: None,
+            },
+        )
+        .await
+        .map(|(node, _)| node)
     }
 
     async fn append_node_inner(
@@ -535,9 +630,13 @@ impl ChatsRepo {
         self.chat_db(&input.chat_id)
             .write_tx(move |tx| {
                 let chat = fetch_chat_tx(tx, &input.chat_id)?;
-                let effort = match mode {
-                    AppendMode::ResolveParent => None,
-                    AppendMode::AtHead { effort, reports } => {
+                let (effort, pending_turn_id) = match mode {
+                    AppendMode::ResolveParent => (None, None),
+                    AppendMode::AtHead {
+                        effort,
+                        reports,
+                        turn_id,
+                    } => {
                         if input.branch_id.as_ref() != Some(&chat.active_branch_id)
                             || input.parent_id != chat.active_leaf_node_id
                         {
@@ -550,7 +649,7 @@ impl ChatsRepo {
                         if !reports.is_empty() {
                             super::works::notifications::acknowledge_at_head(tx, &chat, &reports, now)?;
                         }
-                        effort
+                        (effort, turn_id)
                     }
                 };
                 let parent_id = match input.parent_id {
@@ -584,9 +683,12 @@ impl ChatsRepo {
                     .id
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| new_id("node"));
-                let preview = make_preview_text(&input.content_text);
+                let content_without_notes =
+                    openo1_protocol::strip_timeline_notes(&input.content_text, &input.metadata);
+                let clean_text = openo1_openui::strip_protocol_markers(&content_without_notes);
+                let preview = make_preview_text(&clean_text);
                 let title = (input.role == ChatRole::User && titles::eligible(&chat))
-                    .then(|| titles::initial(&input.content_text, &input.attachments, &input.annotations));
+                    .then(|| titles::initial(&clean_text, &input.attachments, &input.annotations));
 
                 let attachments_json = serde_json::to_string(&input.attachments)?;
                 let annotations_json = serde_json::to_string(&input.annotations)?;
@@ -598,6 +700,16 @@ impl ChatsRepo {
                     .transpose()?;
                 let metadata_json = serde_json::to_string(&input.metadata)?;
 
+                let reasoning_text = if chat.temporary {
+                    None
+                } else {
+                    input.reasoning_text.and_then(|text| {
+                        let cap = openo1_protocol::event::REASONING_DISPLAY_BYTES;
+                        let end = text.floor_char_boundary(text.len().min(cap));
+                        let clipped = &text[..end];
+                        (!clipped.trim().is_empty()).then(|| clipped.to_owned())
+                    })
+                };
                 tx.execute(
                     "INSERT INTO chat_nodes (
                         id, chat_id, parent_id, branch_id, branch_role, visibility,
@@ -608,7 +720,7 @@ impl ChatsRepo {
                      ) VALUES (
                         ?1, ?2, ?3, ?4, 'active', 'visible',
                         NULL, ?5, ?6, ?7, ?8,
-                        ?9, ?10, NULL,
+                        ?9, ?10, ?17,
                         ?11, ?12, '[]',
                         ?13, ?14, ?15, ?16
                      )",
@@ -629,6 +741,7 @@ impl ChatsRepo {
                         usage_json,
                         metadata_json,
                         u64_to_i64(now),
+                        reasoning_text,
                     ],
                 )?;
 
@@ -656,7 +769,43 @@ impl ChatsRepo {
                         &input.chat_id,
                         input.role.as_str(),
                         &preview,
-                        &input.content_text,
+                        &clean_text,
+                    )?;
+                }
+
+                if !chat.temporary
+                    && input.role == ChatRole::User
+                    && let Some(tid) = pending_turn_id.as_deref()
+                {
+                    super::recovery::insert_chat_turn_tx(
+                        tx,
+                        tid,
+                        &input.chat_id,
+                        &branch_id,
+                        &node_id,
+                        now,
+                    )?;
+                }
+
+                if !chat.temporary && !input.attachments.is_empty() {
+                    for item in &input.attachments {
+                        if let Some(aid) = item.artifact_id()
+                            && aid.starts_with("art_")
+                        {
+                            super::library::upsert_artifact_ref_tx(
+                                tx,
+                                aid,
+                                "chat_node",
+                                &node_id,
+                                now,
+                            )?;
+                        }
+                    }
+                    super::library::backfill_library_source_from_attachments_tx(
+                        tx,
+                        &input.attachments,
+                        &input.chat_id,
+                        &node_id,
                     )?;
                 }
 
@@ -674,7 +823,7 @@ impl ChatsRepo {
                     role: input.role,
                     content_text: input.content_text,
                     preview_text: preview,
-                    reasoning_text: None,
+                    reasoning_text,
                     attachments: input.attachments,
                     annotations: input.annotations,
                     reactions: Vec::new(),
@@ -704,7 +853,7 @@ impl ChatsRepo {
             conn.query_row(
                 "SELECT id, chat_id, parent_id, branch_id, branch_role, visibility,
                         revert_group_id, dream_state, depth, seq, role,
-                        content_text, preview_text, NULL,
+                        content_text, preview_text, reasoning_text,
                         attachments_json, annotations_json, reactions_json,
                         tool_calls_json, usage_json, metadata_json, created_at_ms
                  FROM chat_nodes WHERE id = ?1 AND (?2 IS NULL OR chat_id = ?2)",
@@ -751,13 +900,20 @@ impl ChatsRepo {
                 let new_branch_id = new_id("br");
                 let new_node_id = new_id("node");
                 let seq = next_chat_seq(tx, &chat_id)?;
-                let preview = make_preview_text(&new_content_text);
+                let mut new_metadata = target.metadata;
+                if let Some(obj) = new_metadata.as_object_mut() {
+                    obj.remove("timeline");
+                }
+                let edit_without_notes =
+                    openo1_protocol::strip_timeline_notes(&new_content_text, &new_metadata);
+                let clean_edit_text = openo1_openui::strip_protocol_markers(&edit_without_notes);
+                let preview = make_preview_text(&clean_edit_text);
                 let final_attachments = attachments.unwrap_or(target.attachments);
                 let final_annotations = annotations.unwrap_or(target.annotations);
 
                 let attachments_json = serde_json::to_string(&final_attachments)?;
                 let annotations_json = serde_json::to_string(&final_annotations)?;
-                let metadata_json = serde_json::to_string(&target.metadata)?;
+                let metadata_json = serde_json::to_string(&new_metadata)?;
 
                 tx.execute(
                     "INSERT INTO chat_nodes (
@@ -800,7 +956,8 @@ impl ChatsRepo {
                     params![chat_id, new_branch_id, new_node_id, u64_to_i64(now)],
                 )?;
 
-                if !is_temporary(tx, &chat_id)? && matches!(target.role, ChatRole::User | ChatRole::Assistant) {
+                let temp_chat = is_temporary(tx, &chat_id)?;
+                if !temp_chat && matches!(target.role, ChatRole::User | ChatRole::Assistant) {
                     upsert_fts_document(
                         tx,
                         RecallEntityKind::ChatNode.as_str(),
@@ -808,7 +965,28 @@ impl ChatsRepo {
                         &chat_id,
                         target.role.as_str(),
                         &preview,
-                        &new_content_text,
+                        &clean_edit_text,
+                    )?;
+                }
+                if !temp_chat && !final_attachments.is_empty() {
+                    for item in &final_attachments {
+                        if let Some(aid) = item.artifact_id()
+                            && aid.starts_with("art_")
+                        {
+                            super::library::upsert_artifact_ref_tx(
+                                tx,
+                                aid,
+                                "chat_node",
+                                &new_node_id,
+                                now,
+                            )?;
+                        }
+                    }
+                    super::library::backfill_library_source_from_attachments_tx(
+                        tx,
+                        &final_attachments,
+                        &chat_id,
+                        &new_node_id,
                     )?;
                 }
 
@@ -832,7 +1010,7 @@ impl ChatsRepo {
                     reactions: Vec::new(),
                     tool_calls: Vec::new(),
                     usage: None,
-                    metadata: target.metadata,
+                    metadata: new_metadata,
                     created_at_ms: now,
                 };
 
@@ -867,7 +1045,8 @@ impl ChatsRepo {
                 let new_node_id = new_id("node");
                 let seq = next_chat_seq(tx, &chat_id)?;
                 let depth = parent.depth.saturating_add(1);
-                let preview = make_preview_text(&content_text);
+                let clean_branch_text = openo1_openui::strip_protocol_markers(&content_text);
+                let preview = make_preview_text(&clean_branch_text);
                 let attachments_json = serde_json::to_string(&attachments)?;
                 let annotations_json = serde_json::to_string(&annotations)?;
 
@@ -911,7 +1090,8 @@ impl ChatsRepo {
                     params![chat_id, new_branch_id, new_node_id, u64_to_i64(now)],
                 )?;
 
-                if !is_temporary(tx, &chat_id)? && matches!(role, ChatRole::User | ChatRole::Assistant) {
+                let temp_chat = is_temporary(tx, &chat_id)?;
+                if !temp_chat && matches!(role, ChatRole::User | ChatRole::Assistant) {
                     upsert_fts_document(
                         tx,
                         RecallEntityKind::ChatNode.as_str(),
@@ -919,7 +1099,28 @@ impl ChatsRepo {
                         &chat_id,
                         role.as_str(),
                         &preview,
-                        &content_text,
+                        &clean_branch_text,
+                    )?;
+                }
+                if !temp_chat && !attachments.is_empty() {
+                    for item in &attachments {
+                        if let Some(aid) = item.artifact_id()
+                            && aid.starts_with("art_")
+                        {
+                            super::library::upsert_artifact_ref_tx(
+                                tx,
+                                aid,
+                                "chat_node",
+                                &new_node_id,
+                                now,
+                            )?;
+                        }
+                    }
+                    super::library::backfill_library_source_from_attachments_tx(
+                        tx,
+                        &attachments,
+                        &chat_id,
+                        &new_node_id,
                     )?;
                 }
 
@@ -1039,8 +1240,9 @@ impl ChatsRepo {
             branch_id: String,
             branch_role: String,
             role: String,
-            preview: String,
+            _preview: String,
             content: String,
+            metadata_json: String,
             depth: i64,
             seq: i64,
         }
@@ -1048,7 +1250,7 @@ impl ChatsRepo {
         self.chat_db(&chat_id)
             .write_tx(move |tx| {
                 let mut stmt = tx.prepare(
-                    "SELECT id, branch_id, branch_role, role, preview_text, content_text, depth, seq
+                    "SELECT id, branch_id, branch_role, role, preview_text, content_text, metadata_json, depth, seq
                      FROM chat_nodes
                      WHERE chat_id = ?1 AND revert_group_id = ?2 AND visibility = 'reverted'
                      ORDER BY depth ASC, seq ASC",
@@ -1060,10 +1262,11 @@ impl ChatsRepo {
                             branch_id: row.get(1)?,
                             branch_role: row.get(2)?,
                             role: row.get(3)?,
-                            preview: row.get(4)?,
+                            _preview: row.get(4)?,
                             content: row.get(5)?,
-                            depth: row.get(6)?,
-                            seq: row.get(7)?,
+                            metadata_json: row.get(6)?,
+                            depth: row.get(7)?,
+                            seq: row.get(8)?,
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1109,14 +1312,21 @@ impl ChatsRepo {
                     if !temporary && item.branch_role == "active"
                         && (item.role == "user" || item.role == "assistant")
                     {
+                        let restored_without_notes = openo1_protocol::strip_timeline_notes_json(
+                            &item.content,
+                            &item.metadata_json,
+                        );
+                        let clean_restored =
+                            openo1_openui::strip_protocol_markers(&restored_without_notes);
+                        let clean_preview = make_preview_text(&clean_restored);
                         upsert_fts_document(
                             tx,
                             RecallEntityKind::ChatNode.as_str(),
                             &item.id,
                             &chat_id,
                             &item.role,
-                            &item.preview,
-                            &item.content,
+                            &clean_preview,
+                            &clean_restored,
                         )?;
                     }
                     if item.branch_role == "active"
@@ -1427,6 +1637,88 @@ impl ChatsRepo {
             .await
     }
 
+    /// Sums reported `TokenUsage` across every visible assistant node along the
+    /// active branch lineage (indexed parent walk inside one WAL snapshot).
+    /// Returns `None` when the branch has no reported token counters yet.
+    pub async fn active_branch_usage(
+        &self,
+        chat_id: &str,
+        branch_id: &str,
+        expected_leaf: Option<&str>,
+    ) -> StorageResult<Option<openo1_protocol::TokenUsage>> {
+        let Some(leaf) = expected_leaf.map(str::to_owned) else {
+            return Ok(None);
+        };
+        let chat_id = chat_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        self.chat_db(&chat_id)
+            .read_interactive(move |conn| {
+                let tx = conn.unchecked_transaction()?;
+                let current: bool = tx
+                    .query_row(
+                        "SELECT active_branch_id = ?2 AND active_leaf_node_id IS ?3
+                         FROM chats WHERE id = ?1",
+                        params![chat_id, branch_id, leaf],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !current {
+                    return Ok(None);
+                }
+
+                let mut node_query = tx.prepare_cached(
+                    "SELECT parent_id, visibility, seq, role, usage_json, metadata_json
+                     FROM chat_nodes WHERE id = ?1 AND chat_id = ?2",
+                )?;
+                let mut total = openo1_protocol::TokenUsage::default();
+                let mut any_reported = false;
+                let mut visited = HashSet::new();
+                let mut next = Some(leaf);
+                while let Some(id) = next {
+                    let mut rows = node_query.query(params![id, chat_id])?;
+                    let Some(row) = rows.next()? else {
+                        break;
+                    };
+                    let visibility = row.get::<_, String>(1)?;
+                    if visibility == "reverted" {
+                        break;
+                    }
+                    if !visited.insert(row.get::<_, i64>(2)?) {
+                        break;
+                    }
+                    let role = row.get::<_, String>(3)?;
+                    if role == "assistant" {
+                        let usage_json: Option<String> = row.get(4)?;
+                        let metadata_json: String = row.get(5)?;
+                        let mut u = usage_json
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<openo1_protocol::TokenUsage>(raw).ok())
+                            .unwrap_or_default();
+                        if u.cached_input_tokens == 0
+                            && let Ok(meta) = serde_json::from_str::<serde_json::Value>(&metadata_json)
+                            && let Some(hit) = meta
+                                .get("prompt_cache_hit_tokens")
+                                .and_then(serde_json::Value::as_u64)
+                        {
+                            u.cached_input_tokens = hit;
+                        }
+                        if u.input_tokens > 0
+                            || u.output_tokens > 0
+                            || u.total_tokens > 0
+                            || u.cached_input_tokens > 0
+                        {
+                            total += u;
+                            any_reported = true;
+                        }
+                    }
+                    next = row.get::<_, Option<String>>(0)?;
+                }
+                Ok(any_reported.then_some(total))
+            })
+            .await
+    }
+
     /// Cursor-paginated virtualized window query over the active (or specified) branch lineage.
     ///
     /// - `before_depth`: fetch up to `limit` nodes strictly older than `before_depth` (scrolling up).
@@ -1561,7 +1853,7 @@ impl ChatsRepo {
                     let mut sql = String::from(
                         "SELECT id, chat_id, parent_id, branch_id, branch_role, visibility,
                                 revert_group_id, dream_state, depth, seq, role,
-                                content_text, preview_text, NULL,
+                                content_text, preview_text, reasoning_text,
                                 attachments_json, annotations_json, reactions_json,
                                 tool_calls_json, usage_json, metadata_json, created_at_ms
                          FROM chat_nodes WHERE id IN (",
@@ -1699,7 +1991,7 @@ impl ChatsRepo {
                 let mut stmt = conn.prepare(
                     "SELECT n.id, n.chat_id, n.parent_id, n.branch_id, n.branch_role, n.visibility,
                             n.revert_group_id, n.dream_state, n.depth, n.seq, n.role,
-                            n.content_text, n.preview_text, NULL,
+                            n.content_text, n.preview_text, n.reasoning_text,
                             n.attachments_json, n.annotations_json, n.reactions_json,
                             n.tool_calls_json, n.usage_json, n.metadata_json, n.created_at_ms
                      FROM chat_nodes n
@@ -1805,7 +2097,7 @@ fn fetch_visible_node_tx(
     let node = conn.query_row(
         "SELECT id, chat_id, parent_id, branch_id, branch_role, visibility,
                 revert_group_id, dream_state, depth, seq, role,
-                content_text, preview_text, NULL,
+                content_text, preview_text, reasoning_text,
                 attachments_json, annotations_json, reactions_json,
                 tool_calls_json, usage_json, metadata_json, created_at_ms
          FROM chat_nodes WHERE id = ?1 AND chat_id = ?2",
@@ -2025,7 +2317,7 @@ pub(crate) fn row_to_chat_node_sql(row: &Row<'_>) -> rusqlite::Result<StorageRes
     let role = ChatRole::parse(&row.get::<_, String>(10)?).unwrap_or(ChatRole::User);
     let content_text: String = row.get(11)?;
     let preview_text: String = row.get(12)?;
-    // Column 13 is a NULL compatibility slot. Never load legacy raw reasoning.
+    let reasoning_text: Option<String> = row.get(13)?;
     let attachments_json: String = row.get(14)?;
     let annotations_json: String = row.get(15)?;
     let reactions_json: String = row.get(16)?;
@@ -2058,7 +2350,7 @@ pub(crate) fn row_to_chat_node_sql(row: &Row<'_>) -> rusqlite::Result<StorageRes
             role,
             content_text,
             preview_text,
-            reasoning_text: None,
+            reasoning_text: reasoning_text.filter(|text| !text.trim().is_empty()),
             attachments,
             annotations,
             reactions,
@@ -2118,24 +2410,33 @@ mod chat_window_tests {
     }
 
     #[tokio::test]
-    async fn chat_reasoning_is_neither_persisted_nor_loaded_from_legacy_rows() -> StorageResult<()> {
+    async fn chat_reasoning_persists_for_normal_chats_and_stays_null_for_temporary_chats() -> StorageResult<()> {
         let (_temp, storage, chat_id, _) = make_chat_with_nodes(0).await;
         let node = storage.chats().append_node(AppendChatNode {
             id: None, chat_id, parent_id: None, branch_id: None, role: ChatRole::Assistant,
-            content_text: "answer".into(), reasoning_text: Some("private".into()),
+            content_text: "answer".into(), reasoning_text: Some("public reasoning".into()),
             attachments: vec![], annotations: vec![], tool_calls: vec![], usage: None,
             metadata: serde_json::json!({}), dream_state: DreamState::Pending,
         }).await?;
-        assert!(node.reasoning_text.is_none());
-        storage.db().write_tx(|tx| {
-            assert_eq!(tx.execute(
-                "UPDATE chat_nodes SET reasoning_text = 'legacy' WHERE reasoning_text IS NULL", [],
-            )?, 1);
-            Ok(())
-        }).await?;
+        assert_eq!(node.reasoning_text.as_deref(), Some("public reasoning"));
         let loaded = storage.chats().get_node(&node.id).await?.unwrap();
         assert_eq!(loaded, node);
-        assert!(!serde_json::to_string(&loaded)?.contains("legacy"));
+        assert!(serde_json::to_string(&loaded)?.contains("public reasoning"));
+
+        let temp_chat = storage.chats().create_chat(CreateChat {
+            temporary: true,
+            ..Default::default()
+        }).await?;
+        let temp_node = storage.chats().append_node(AppendChatNode {
+            id: None, chat_id: temp_chat.id, parent_id: None, branch_id: None, role: ChatRole::Assistant,
+            content_text: "answer".into(), reasoning_text: Some("ephemeral".into()),
+            attachments: vec![], annotations: vec![], tool_calls: vec![], usage: None,
+            metadata: serde_json::json!({}), dream_state: DreamState::Skipped,
+        }).await?;
+        assert!(temp_node.reasoning_text.is_none());
+        assert!(storage.chats().get_node(&temp_node.id).await?.is_none());
+        let loaded_temp = storage.chats().get_chat_node(&temp_node.chat_id, &temp_node.id).await?.unwrap();
+        assert!(loaded_temp.reasoning_text.is_none());
         storage.shutdown().await
     }
 

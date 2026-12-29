@@ -269,7 +269,7 @@ impl LiveMenu {
                         && app.chat.error.is_none()
                 }
                 Origin::Work { generation } => {
-                    super::in_conversation(root)
+                    super::work_conversation_visible(root)
                         && app.works.selection_generation() == *generation
                         && app.works.selected.as_ref() == Some(&self.id)
                 }
@@ -335,7 +335,7 @@ pub(in crate::ui) fn chat_control(root: &Root, id: &str) -> Option<El> {
     ))
 }
 
-pub(super) fn task_control(root: &Root, work: &WorkRecord, width: f32) -> Option<El> {
+pub(in crate::ui) fn task_control(root: &Root, work: &WorkRecord, width: f32) -> Option<El> {
     if !supported(root)
         || !active(work)
         || work.permission_revision.is_none()
@@ -519,14 +519,24 @@ pub(in crate::ui) fn popup(root: &Root) -> Option<El> {
         .permission_menu
         .as_ref()
         .filter(|m| m.current(root))?;
-    let anchor = anchor(&menu.id, matches!(menu.origin, Origin::Chat { .. }));
+    let is_chat = matches!(menu.origin, Origin::Chat { .. });
+    if !is_chat
+        && !root
+            .app
+            .selected_work()
+            .is_some_and(|w| super::conversation::injection_visible(root, w))
+    {
+        return None;
+    }
+    let anchor = anchor(&menu.id, is_chat);
+    let align = if is_chat { Align::End } else { Align::Start };
     let t = tokens::tokens();
     let mut frame = col()
         .key(MENU)
         .role("menu")
         .label("调整任务权限")
-        .anchored_fit(&anchor, Side::Top, Align::End, 8.0)
-        .anchored_in("stage")
+        .anchored_fit(&anchor, Side::Top, align, 8.0)
+        .anchored_in("root")
         .w(250.0)
         .min_h(0.0)
         .max_h(246.0)

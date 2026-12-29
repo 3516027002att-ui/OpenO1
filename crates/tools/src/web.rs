@@ -793,6 +793,8 @@ pub struct SearchQuery {
     pub max_results: usize,
     #[serde(default)]
     pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
     #[serde(default)]
     pub include_domains: Vec<String>,
     #[serde(default)]
@@ -859,6 +861,18 @@ pub enum SearchProviderConfig {
         #[serde(default)]
         api_key: Option<String>,
     },
+    /// Optional Keenable provider built strictly on OpenO1's `SsrfGuard`.
+    /// Keyless `/v1/search/public` does NOT provide ZDR; never enable silently as default.
+    Keenable {
+        #[serde(default)]
+        api_key: Option<String>,
+        #[serde(default)]
+        base_url: Option<String>,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        disable_cards: Option<bool>,
+    },
     GenericHttp {
         name: String,
         endpoint_url: String,
@@ -910,7 +924,34 @@ impl SearchProviderConfig {
                 api_key: std::env::var("SEARXNG_API_KEY").ok(),
             };
         }
+        if let Ok(key) = std::env::var("KEENABLE_API_KEY")
+            && !key.trim().is_empty()
+        {
+            return Self::Keenable {
+                api_key: Some(key.trim().to_string()),
+                base_url: std::env::var("KEENABLE_BASE_URL").ok(),
+                mode: std::env::var("KEENABLE_MODE").ok(),
+                disable_cards: env_opt_bool("KEENABLE_DISABLE_CARDS"),
+            };
+        }
+        if env_opt_bool("KEENABLE_PUBLIC_SEARCH") == Some(true) {
+            return Self::Keenable {
+                api_key: None,
+                base_url: std::env::var("KEENABLE_BASE_URL").ok(),
+                mode: std::env::var("KEENABLE_MODE").ok(),
+                disable_cards: env_opt_bool("KEENABLE_DISABLE_CARDS"),
+            };
+        }
         Self::DuckDuckGoHtml
+    }
+}
+
+fn env_opt_bool(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -928,6 +969,17 @@ pub fn build_search_provider(config: SearchProviderConfig) -> Arc<dyn SearchProv
         SearchProviderConfig::Searxng { base_url, api_key } => {
             Arc::new(SearxngSearchProvider::new(base_url, api_key))
         }
+        SearchProviderConfig::Keenable {
+            api_key,
+            base_url,
+            mode,
+            disable_cards,
+        } => Arc::new(KeenableSearchProvider::new(
+            api_key,
+            base_url,
+            mode,
+            disable_cards,
+        )),
         SearchProviderConfig::GenericHttp {
             name,
             endpoint_url,
@@ -1297,6 +1349,307 @@ impl SearchProvider for SearxngSearchProvider {
     }
 }
 
+/// Lightweight Keenable search provider built strictly on OpenO1's `reqwest` + `SsrfGuard`.
+/// Does not pull in the external `keenable` crate. Defaults to `mode: "realtime"` and
+/// `disable_cards: true` to avoid the synthetic card-generation latency tail and expiring URLs.
+pub struct KeenableSearchProvider {
+    api_key: Option<String>,
+    endpoint: String,
+    host: String,
+    mode: &'static str,
+    disable_cards: bool,
+}
+
+impl KeenableSearchProvider {
+    pub fn new(
+        api_key: Option<String>,
+        base_url: Option<String>,
+        mode: Option<String>,
+        disable_cards: Option<bool>,
+    ) -> Self {
+        let key = api_key.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        let base = base_url
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://api.keenable.ai".to_string());
+        let endpoint = if base.ends_with("/v1/search") || base.ends_with("/v1/search/public") {
+            base
+        } else if key.is_some() {
+            format!("{base}/v1/search")
+        } else {
+            format!("{base}/v1/search/public")
+        };
+        let host = host_from_url_or_default(&endpoint, "api.keenable.ai");
+        let mode = match mode.as_deref().map(str::trim) {
+            Some("pro") => "pro",
+            _ => "realtime",
+        };
+        Self {
+            api_key: key,
+            endpoint,
+            host,
+            mode,
+            disable_cards: disable_cards.unwrap_or(true),
+        }
+    }
+}
+
+#[async_trait]
+impl SearchProvider for KeenableSearchProvider {
+    fn provider_name(&self) -> &str {
+        "keenable"
+    }
+
+    fn endpoint_host(&self) -> &str {
+        &self.host
+    }
+
+    async fn search(
+        &self,
+        req: &SearchQuery,
+        guard: &SsrfGuard,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResponse, ToolError> {
+        let (client, url) = build_pinned_client(&self.endpoint, guard, false, cancel).await?;
+        let mut body = json!({
+            "query": req.query,
+            "mode": self.mode,
+            "disable_cards": self.disable_cards,
+            "max_results": req.max_results.clamp(1, 15),
+            "snippet_max_length": 500,
+        });
+        if let Some(obj) = req
+            .objective
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body["objective"] = json!(take_bytes_at_char_boundary(obj, 1000));
+        }
+        if req.include_domains.len() == 1 {
+            let site = req.include_domains[0].trim();
+            if !site.is_empty() {
+                body["site"] = json!(site);
+            }
+        }
+        if !req.exclude_domains.is_empty() {
+            body["exclude_domains"] = json!(req.exclude_domains);
+        }
+
+        let mut builder = client
+            .post(url)
+            .header(USER_AGENT, OPENO1_USER_AGENT)
+            .header("X-Keenable-Title", "OpenO1")
+            .json(&body);
+        if let Some(ref key) = self.api_key {
+            builder = builder.header("X-API-Key", key);
+        }
+
+        let resp = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into())),
+            r = builder.send() => {
+                r.map_err(|e| ToolError::RespondToModel(format!("keenable request failed: {e}")))?
+            }
+        };
+        let status = resp.status();
+        let raw_bytes = read_bounded_response(resp, DEFAULT_MAX_BODY_BYTES, cancel).await?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&raw_bytes);
+            return Err(ToolError::RespondToModel(format!(
+                "keenable search failed with HTTP {status}: {}",
+                take_bytes_at_char_boundary(&text, 300)
+            )));
+        }
+        let val: Value = serde_json::from_slice(&raw_bytes)
+            .map_err(|e| ToolError::RespondToModel(format!("invalid keenable JSON response: {e}")))?;
+        // Isolate untrusted metadata: only extract structured `results` items;
+        // explicitly drop API `warnings`, `cards`, or any extra instruction-like fields.
+        let mut results = extract_generic_results(&val, "results", req.max_results);
+        if req.include_domains.iter().any(|d| !d.trim().is_empty()) {
+            results.retain(|item| domain_matches_any(&item.url, &req.include_domains));
+        }
+        if !req.exclude_domains.is_empty() {
+            results.retain(|item| !domain_matches_any(&item.url, &req.exclude_domains));
+        }
+        Ok(SearchResponse {
+            provider: self.provider_name().to_string(),
+            query: req.query.clone(),
+            results,
+            fetched_at_ms: now_epoch_ms(),
+        })
+    }
+}
+
+async fn read_bounded_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, ToolError> {
+    if let Some(cl) = resp.content_length()
+        && cl as usize > max_bytes
+    {
+        return Err(ToolError::RespondToModel(format!(
+            "search response Content-Length ({cl} bytes) exceeds limit ({max_bytes} bytes)"
+        )));
+    }
+    let mut body = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into())),
+            c = resp.chunk() => c.map_err(|e| ToolError::RespondToModel(format!("failed reading search response: {e}")))?,
+        };
+        let Some(bytes) = chunk else {
+            break;
+        };
+        if body.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(ToolError::RespondToModel(format!(
+                "search response exceeded {max_bytes} bytes"
+            )));
+        }
+        body.extend_from_slice(&bytes);
+    }
+    Ok(body)
+}
+
+fn domain_matches_any(raw_url: &str, rules: &[String]) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    rules.iter().any(|rule| {
+        let r = rule.trim().trim_end_matches('.').to_ascii_lowercase();
+        !r.is_empty()
+            && (host_lower == r
+                || (host_lower.len() > r.len()
+                    && host_lower.ends_with(&r)
+                    && host_lower.as_bytes()[host_lower.len() - r.len() - 1] == b'.'))
+    })
+}
+
+/// Strips indisputable ad-click/analytics tracking query parameters before display or citation.
+pub fn sanitize_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return trimmed.to_string();
+    }
+    if parsed.query().is_none() {
+        return trimmed.to_string();
+    }
+    let mut removed = false;
+    let mut kept: Vec<(String, String)> = Vec::new();
+    for (k, v) in parsed.query_pairs() {
+        if is_tracking_query_param(&k) {
+            removed = true;
+        } else {
+            kept.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    if !removed {
+        return trimmed.to_string();
+    }
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut ser = parsed.query_pairs_mut();
+        ser.clear();
+        for (k, v) in kept {
+            ser.append_pair(&k, &v);
+        }
+    }
+    parsed.into()
+}
+
+/// Deterministic canonical key for cross-query URL deduplication (strips tracking params,
+/// fragment, default ports, lowercases scheme/host, sorts remaining query params).
+pub fn canonical_url_dedup_key(raw: &str) -> String {
+    let cleaned = sanitize_url_for_display(raw);
+    let Ok(mut parsed) = Url::parse(&cleaned) else {
+        return cleaned.to_ascii_lowercase();
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return cleaned;
+    }
+    parsed.set_fragment(None);
+    if let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) {
+        let _ = parsed.set_host(Some(&host));
+    }
+    if let Some(port) = parsed.port()
+        && ((parsed.scheme() == "http" && port == 80)
+            || (parsed.scheme() == "https" && port == 443))
+    {
+        let _ = parsed.set_port(None);
+    }
+    let path = parsed.path().to_owned();
+    if path.len() > 1 && path.ends_with('/') {
+        parsed.set_path(path.trim_end_matches('/'));
+    }
+    if parsed.query().is_some() {
+        let mut pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        pairs.sort();
+        if pairs.is_empty() {
+            parsed.set_query(None);
+        } else {
+            let mut ser = parsed.query_pairs_mut();
+            ser.clear();
+            for (k, v) in pairs {
+                ser.append_pair(&k, &v);
+            }
+        }
+    }
+    parsed.into()
+}
+
+fn is_tracking_query_param(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "utm_", "hsa_", "mtm_", "pk_", "mc_", "oly_", "vero_", "ga_",
+    ];
+    if PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "clickid"
+            | "click_id"
+            | "gclid"
+            | "gclsrc"
+            | "fbclid"
+            | "msclkid"
+            | "dclid"
+            | "yclid"
+            | "wbraid"
+            | "gbraid"
+            | "ttclid"
+            | "twclid"
+            | "li_fat_id"
+            | "igshid"
+            | "spm"
+            | "scm"
+            | "rb_clickid"
+            | "srsltid"
+            | "_hsenc"
+            | "_hsmi"
+            | "mkt_tok"
+            | "fb_action_ids"
+            | "fb_action_types"
+            | "fb_source"
+    )
+}
+
 pub struct GenericHttpSearchProvider {
     name: String,
     endpoint_url: String,
@@ -1489,22 +1842,24 @@ fn extract_generic_results(root: &Value, field: &str, max_results: usize) -> Vec
     };
     let mut out = Vec::with_capacity(arr.len().min(max_results));
     for item in arr.iter().take(max_results.clamp(1, 15)) {
-        let url = item
+        let raw_url = item
             .get("url")
             .or_else(|| item.get("link"))
             .and_then(Value::as_str)
             .unwrap_or("")
-            .trim()
-            .to_string();
-        if url.is_empty() {
+            .trim();
+        if raw_url.is_empty()
+            || (!raw_url.starts_with("http://") && !raw_url.starts_with("https://"))
+        {
             continue;
         }
-        let title = item
+        let url = sanitize_url_for_display(raw_url);
+        let raw_title = item
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or(&url)
-            .trim()
-            .to_string();
+            .trim();
+        let title = collapse_inline_ws(raw_title);
         let snippet = item
             .get("content")
             .or_else(|| item.get("snippet"))
@@ -1524,9 +1879,12 @@ fn extract_generic_results(root: &Value, field: &str, max_results: usize) -> Vec
         let published_date = item
             .get("published_date")
             .or_else(|| item.get("publishedDate"))
+            .or_else(|| item.get("published_at"))
+            .or_else(|| item.get("acquired_at"))
             .or_else(|| item.get("age"))
             .and_then(Value::as_str)
-            .map(str::to_string);
+            .map(collapse_inline_ws)
+            .filter(|s| !s.is_empty());
         out.push(SearchResultItem {
             title,
             url,
@@ -1563,7 +1921,7 @@ fn parse_duckduckgo_html_results(html: &str, max_results: usize) -> Vec<SearchRe
         let Some(raw_href) = extract_html_attr(tag_attrs, "href") else {
             continue;
         };
-        let url = unwrap_ddg_redirect(&raw_href);
+        let url = sanitize_url_for_display(&unwrap_ddg_redirect(&raw_href));
         if !url.starts_with("http://") && !url.starts_with("https://") {
             continue;
         }

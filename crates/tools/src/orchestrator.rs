@@ -3,6 +3,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use openo1_protocol::ApprovalPolicy;
+use openo1_protocol::BlockerSource;
 use openo1_protocol::EventMsg;
 use openo1_protocol::ReviewDecision;
 use openo1_protocol::TruncationPolicy;
@@ -60,12 +61,39 @@ impl ToolOrchestrator {
         let result = Self::execute_inner(handler, invocation).await;
         let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        let result = match result {
+        let mut result = match result {
             Ok(out) => out,
-            Err(ToolError::RespondToModel(msg)) => ToolResult::err(msg),
+            Err(ToolError::Blocked {
+                blocker_source,
+                message,
+            }) => ToolResult::err_with_blocker(message, blocker_source),
+            Err(ToolError::RespondToModel(msg)) => {
+                ToolResult::err_with_blocker(msg, BlockerSource::TechnicalFailure)
+            }
             Err(ToolError::Aborted(msg)) => ToolResult::err(format!("Tool call aborted: {msg}")),
-            Err(ToolError::Fatal(msg)) => ToolResult::err(format!("Fatal error: {msg}")),
+            Err(ToolError::Fatal(msg)) => {
+                ToolResult::err_with_blocker(format!("Fatal error: {msg}"), BlockerSource::TechnicalFailure)
+            }
         };
+        if result.metadata.is_null() {
+            result.metadata = serde_json::json!({});
+        }
+        if !result.success
+            && let Some(src) = result
+                .metadata
+                .get("blocker_source")
+                .and_then(Value::as_str)
+                .and_then(BlockerSource::parse)
+        {
+            let tag = format!("[blocker_source={}]", src.as_str());
+            if !result.content.starts_with(&tag) {
+                result.content = format!("{tag} {}", result.content);
+            }
+        }
+        if let Some(obj) = result.metadata.as_object_mut() {
+            obj.entry("duration_ms".to_string())
+                .or_insert_with(|| Value::from(duration_ms));
+        }
 
         emitter
             .emit(EventMsg::ToolCallEnd {
@@ -98,19 +126,25 @@ impl ToolOrchestrator {
                 .capability_policy
                 .is_capability_enabled(cap)
         {
-            return Err(ToolError::RespondToModel(format!(
-                "Rejected: capability '{}' is disabled under current policy",
-                cap.as_str()
-            )));
+            return Err(ToolError::blocked(
+                BlockerSource::PermissionPolicy,
+                format!(
+                    "Rejected: capability '{}' is disabled under current policy",
+                    cap.as_str()
+                ),
+            ));
         }
 
         if !workspace_tool_allowed(handler.name(), &invocation.context.capability_policy)
             || !invocation.context.permits_work_tool(handler)
         {
-            return Err(ToolError::RespondToModel(format!(
-                "Rejected: '{}' is disabled under current workspace permissions",
-                handler.name()
-            )));
+            return Err(ToolError::blocked(
+                BlockerSource::PermissionPolicy,
+                format!(
+                    "Rejected: '{}' is disabled under current workspace permissions",
+                    handler.name()
+                ),
+            ));
         }
 
         // 1. Enforce ToolAccessScope BEFORE checking SessionApprovals or handler policy.
@@ -128,9 +162,10 @@ impl ToolOrchestrator {
                 &invocation.context.cwd,
             )
         {
-            return Err(ToolError::RespondToModel(format!(
-                "Tool access denied by scope: {reason}"
-            )));
+            return Err(ToolError::blocked(
+                BlockerSource::PermissionPolicy,
+                format!("Tool access denied by scope: {reason}"),
+            ));
         }
 
         // 2. Evaluate approval requirement and acquire human confirmation BEFORE holding any resource lock.
@@ -141,7 +176,10 @@ impl ToolOrchestrator {
         match requirement {
             ApprovalRequirement::Skip => {}
             ApprovalRequirement::Forbidden { reason } => {
-                return Err(ToolError::RespondToModel(format!("Rejected: {reason}")));
+                return Err(ToolError::blocked(
+                    BlockerSource::PermissionPolicy,
+                    format!("Rejected: {reason}"),
+                ));
             }
             ApprovalRequirement::NeedsApproval {
                 key,
@@ -150,9 +188,10 @@ impl ToolOrchestrator {
             } => {
                 if !invocation.context.session_approved(&key)? {
                     if invocation.context.approval_policy == ApprovalPolicy::Never {
-                        return Err(ToolError::RespondToModel(format!(
-                            "Approval required but policy is never: {reason}"
-                        )));
+                        return Err(ToolError::blocked(
+                            BlockerSource::PermissionPolicy,
+                            format!("Approval required but policy is never: {reason}"),
+                        ));
                     }
 
                     let req = ApprovalRequest {
@@ -197,8 +236,9 @@ impl ToolOrchestrator {
                             invocation.context.remember_approval(key)?;
                         }
                         ReviewDecision::Denied => {
-                            return Err(ToolError::RespondToModel(
-                                "Tool call was denied by user".to_string(),
+                            return Err(ToolError::blocked(
+                                BlockerSource::UserInstruction,
+                                "Tool call was denied by user",
                             ));
                         }
                         ReviewDecision::Abort => {

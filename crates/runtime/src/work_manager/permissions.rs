@@ -3,11 +3,74 @@
 use super::*;
 
 #[derive(Default, Deserialize)]
-struct WorkPreferences {
-    work_execution_tier: Option<OrchestrationProfileKind>,
-    work_permission_tier: Option<PermissionTier>,
-    work_fixed_execution_tier: Option<OrchestrationProfileKind>,
-    work_fixed_permission_tier: Option<PermissionTier>,
+pub(crate) struct WorkPreferences {
+    pub(crate) work_execution_tier: Option<OrchestrationProfileKind>,
+    pub(crate) work_permission_tier: Option<PermissionTier>,
+    pub(crate) work_fixed_execution_tier: Option<OrchestrationProfileKind>,
+    pub(crate) work_fixed_permission_tier: Option<PermissionTier>,
+    pub(crate) work_max_concurrent_agents: Option<u16>,
+    pub(crate) library_storage_policy: Option<openo1_storage::StoragePolicy>,
+}
+
+/// Validates `"work_max_concurrent_agents"` from `PUT /v1/settings` or device preferences.
+/// Returns `Ok(None)` for `null` (reset to CPU-derived default), or `Ok(Some(1..=256))`.
+pub(crate) fn parse_max_concurrent_agents_value(value: &Value) -> RuntimeResult<Option<usize>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let raw = n.as_u64().ok_or_else(|| {
+                RuntimeError::InvalidArgument(
+                    "work_max_concurrent_agents 必须是 1 到 256 之间的整数，或为 null 以使用默认值。".into(),
+                )
+            })?;
+            openo1_heraclitus::dynamic_workflow::validate_max_concurrent_agents(raw)
+                .map(Some)
+                .map_err(RuntimeError::InvalidArgument)
+        }
+        _ => Err(RuntimeError::InvalidArgument(
+            "work_max_concurrent_agents 必须是 1 到 256 之间的整数，或为 null 以使用默认值。".into(),
+        )),
+    }
+}
+
+impl WorkPreferences {
+    pub(crate) fn effective_permission_tier(&self) -> PermissionTier {
+        self.work_fixed_permission_tier
+            .or(self.work_permission_tier)
+            .unwrap_or(PermissionTier::FullAccess)
+    }
+}
+
+/// Shared fail-closed loader for `desktop-display.json`.
+/// Missing file returns defaults; malformed JSON returns an explicit error
+/// rather than silently escalating to `FullAccess`.
+pub(crate) async fn load_device_preferences(
+    home_dir: &std::path::Path,
+) -> RuntimeResult<WorkPreferences> {
+    match tokio::fs::read(home_dir.join("desktop-display.json")).await {
+        Ok(bytes) => serde_json::from_slice(
+            bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes),
+        )
+        .map_err(|_| {
+            RuntimeError::InvalidArgument(
+                "无法读取已保存的设备权限与模式设置。请检查桌面设置或修复 desktop-display.json。".into(),
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(WorkPreferences::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Matches Work's file read/write permission tier while keeping Shell,
+/// Browser, and Computer-Use disabled in Chat.
+pub(crate) fn chat_file_capability_policy(tier: PermissionTier) -> CapabilityPolicy {
+    let mut policy = CapabilityPolicy::from_tier(tier);
+    policy.allow_shell = false;
+    policy.allow_browser_read = false;
+    policy.allow_browser_interact = false;
+    policy.allow_desktop_screen_read = false;
+    policy.allow_computer_use = false;
+    policy
 }
 
 pub(super) struct LiveWork {
@@ -27,14 +90,7 @@ impl WorkManager {
         let prefs = if req.execution_tier.is_some() && req.permission_tier.is_some() {
             WorkPreferences::default()
         } else {
-            match tokio::fs::read(self.home_dir.join("desktop-display.json")).await {
-                Ok(bytes) => serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
-                    .map_err(|_| RuntimeError::InvalidArgument(
-                        "无法读取已保存的 Work 权限与模式。请检查桌面设置或为这次任务明确选择两项。".into(),
-                    ))?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => WorkPreferences::default(),
-                Err(e) => return Err(e.into()),
-            }
+            load_device_preferences(&self.home_dir).await?
         };
         // Preserve fixed vs. remembered precedence even if the selected value
         // is no longer available. Never silently replace an explicit request.
@@ -42,8 +98,7 @@ impl WorkManager {
         req.execution_tier = Some(req.execution_tier
             .or_else(|| saved.filter(|tier| *tier != OrchestrationProfileKind::Pro))
             .unwrap_or_default());
-        req.permission_tier = Some(req.permission_tier.or(prefs.work_fixed_permission_tier)
-            .or(prefs.work_permission_tier).unwrap_or(PermissionTier::FullAccess));
+        req.permission_tier = Some(req.permission_tier.unwrap_or_else(|| prefs.effective_permission_tier()));
         Ok(())
     }
 

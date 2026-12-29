@@ -162,6 +162,9 @@ The API returns structured errors as `application/json` with `error.code`, `erro
 | `work_intents` | Chat 和 Work 识别 `/plan`、`/goal`（§7.6） | 保留命令草稿，禁止当作普通指令发送。Work 的 `/plan` 还要求 `work_permissions`。 |
 | `user_questions` | 查询和回答 `ask_user` 问题（§7.7） | 不请求问题接口。工具审批仍走 §9.3。 |
 | `panel_requests` | 接收 `show_in_panel` 的右栏展示请求（§7.8） | 不依赖服务主动打开右栏。 |
+| `artifact_library` | 资料库列表与元数据更新（`GET /v1/artifacts`、`PATCH /v1/artifacts/{id}`，§5.4–§5.5） | 桌面资料库页提示更新并重启本机服务，不发起列表请求。 |
+| `library_v2` | 方案 A 解耦资料库（`library_entries`、`external_file_refs`、4 层 FileId 定位、存储策略、GC、草稿与中断回合恢复，§5.6） | 桌面自动回退至 `/v1/artifacts` |
+| `openui_v1` | OpenUI Lang 受控原生 UI 协议、SQLite v14 `openui_documents` 与 `/v1/openui/*` 端点（§7.9） | 不发起 `/v1/openui/*` 请求 |
 
 `work_boost_route=true` 表示服务支持手选 Boost 路由（§9.1）。缺失或为 `false` 时，只能使用自动分流。已有手选草稿保留原选择并提示兼容性问题，避免旧服务忽略字段。
 
@@ -195,6 +198,8 @@ The API returns structured errors as `application/json` with `error.code`, `erro
   "chat_typing_lease": true,
   "chat_branch_notifications": true,
   "temporary_chat_in_memory": true,
+  "artifact_library": true,
+  "library_v2": true,
   "pid": 18420,
   "uptime_ms": 48210,
   "latest_event_seq": 128,
@@ -349,8 +354,9 @@ Content-addressed global SHA-256 store (`art_<64 lowercase hex chars>`) with cro
 Supports **two** upload modes:
 
 1. **Raw Binary Upload** (recommended for large images/files; max `64 MiB`):
-   - Send the actual MIME type where possible. For missing or `application/octet-stream` types the daemon inspects the leading bytes. A Content-Type starting with `application/json` selects the Base64 envelope below. Use `application/octet-stream` for a raw JSON file.
-   - Optional headers are `X-Artifact-Kind` and `X-Artifact-Name`. The default kind is `image` for images, `text` for text and `upload` otherwise. Query parameters `kind` and `original_name` take precedence over their headers. Omit unknown `width` and `height` values. Supplied dimensions must be unsigned 32-bit integers.
+   - Send the actual MIME type where possible. For missing or `application/octet-stream` types the daemon inspects the first 512 bytes (UTF-8 boundary safe). Pass `X-Artifact-Encoding: raw` or `?encoding=raw` to force raw binary streaming upload (including `.json` files with `Content-Type: application/json`), or `X-Artifact-Encoding: base64-json` / `?encoding=base64` to force the Base64 JSON envelope below. Without an explicit encoding override, `Content-Type: application/json` is treated as the Base64 envelope only when no `original_name` query parameter or `X-Artifact-Name` header is provided.
+   - Optional headers are `X-Artifact-Kind`, `X-Artifact-Name`, `X-Artifact-Library` (`true`/`1`), and `X-Artifact-Encoding` (`raw`/`base64-json`). The default kind is `image` for raster images (`image/svg+xml` defaults to `upload`), `text` for `text/*`, and `upload` otherwise. Query parameters `kind` and `original_name` take precedence over their headers. Omit unknown `width` and `height` values. Supplied dimensions must be unsigned 32-bit integers.
+   - Pass `library=true` (query parameter, JSON field, or `X-Artifact-Library: true` header) to explicitly include the artifact in the user library (`library_entries` is created/unarchived while keeping `artifacts` CAS provenance immutable on SHA-256 conflict). Uploads with `kind` in `upload` / `image` default to `add_to_library = true`; `raw_tool_output` and `imported_reasoning_archive` are never added to the library even if `library=true`, and internal `tool_runtime` paths stay excluded.
    - Body: raw binary bytes.
 2. **JSON Base64 Upload** (`Content-Type: application/json`, 44 MiB maximum for the entire encoded body). This example uploads a one-pixel PNG.
    ```json
@@ -399,7 +405,55 @@ Streams the immutable blob directly from disk in 64 KiB chunks (zero full-file R
 
 ### 5.3 `GET /v1/artifacts/{id}/meta`
 
-Returns `{ "artifact": ArtifactMetadata }` (`200 OK` or `404 Not Found`).
+Returns `{ "artifact": ArtifactMetadata }` (`200 OK` or `404 Not Found`). `ArtifactMetadata` includes optional SQLite v5 columns (`project_id`, `source_chat_id`, `source_node_id`, `archived`, `external_source`) with serde defaults for backwards compatibility.
+
+### 5.4 `GET /v1/artifacts`
+
+Keyset cursor-paginated listing of user-visible library artifacts ordered by `(COALESCE(metadata.library_added_at_ms, created_at_ms) DESC, artifact_id DESC)`.
+- Excludes internal `imported_reasoning_archive`, `raw_tool_output`, and `tool_runtime` images unless explicitly promoted with `in_library = true`.
+- Query parameters:
+  - `q`: optional case-insensitive substring match across `original_name`, `vision_caption`, and `mime_type` (wildcards escaped).
+  - `category`: `all` (default) | `document` | `image`.
+  - `include_archived` / `only_archived`: boolean filters (default `false`).
+  - `limit`: default `50`, clamped to `1..=200`.
+  - `before_ts_ms` & `before_id`: composite keyset cursor from the previous page's `next_before_ts_ms` / `next_before_id`.
+- Response `200 OK`: `{ "items": [ ArtifactMetadata, ... ], "next_before_ts_ms"?: u64, "next_before_id"?: string }`.
+
+### 5.5 `PATCH /v1/artifacts/{id}`
+
+Updates user-managed library metadata (`original_name` and/or `archived`). Validates `art_<64hex>` format, strips control characters, and rejects an empty trimmed `original_name` (`400 invalid_argument`).
+- Request body: `{ "original_name"?: string, "archived"?: bool }`
+- Response `200 OK`: `{ "artifact": ArtifactMetadata }` (or `404 not_found`).
+
+### 5.6 Schema v12: Option A Library Entries, External Refs, Recovery & GC
+
+- **Raw `.json` disambiguation on `POST /v1/artifacts`**:
+  - `X-Artifact-Encoding: raw` or `?encoding=raw` ALWAYS forces raw streaming upload (even when `Content-Type: application/json`).
+  - `X-Artifact-Encoding: base64-json` or `?encoding=base64` ALWAYS selects the Base64 JSON envelope.
+  - Otherwise, `application/json` is treated as Base64 JSON envelope only when neither `original_name` query nor `X-Artifact-Name` header is present.
+  - Sniff buffer is 512 bytes and tolerates truncated trailing multi-byte UTF-8 sequences while rejecting NUL bytes.
+- **Library entries (`/v1/library/entries`, Schema v15 latest-only dedup)**:
+  - `GET /v1/library/entries?q=&category=&storage_mode=&include_archived=&only_archived=&limit=&before_ts_ms=&before_id=` -> `{ items: [LibraryEntry], next_before_ts_ms?, next_before_id? }`（按 `updated_at_ms DESC, id DESC` 游标分页；重复上传或同字节重传自动取消归档并顶到最新）
+  - 逻辑文件去重优先级：强键 `(source_volume_guid, source_file_id_128)` → 规范化本机路径 `source_path_norm`（兼容原子保存更换 `FileId`）→ 弱回退键 `(project_id, base_mime, lower(trim(display_name)))`（仅吸收无路径/历史条目，不合并不同目录同名文件）。仅移除旧 `library_entries`，底层 SHA-256 `artifacts` 与历史 `chat_nodes` 引用保持完整。
+  - `POST /v1/artifacts`（raw query 与 JSON envelope）均支持可选来源字段：`project_id`、`source_chat_id`、`source_node_id`、`source_work_id`、`source_path`（仅在本机无回水探测 `FileId`，不读云盘正文）。`chat_nodes` 发送/编辑/分叉及 `create_running_work` 同事务 `COALESCE` 回填 `source_chat_id` / `source_node_id` / `source_work_id`。
+  - `PATCH /v1/library/entries/{id}` (`{ display_name?, archived? }`) -> `{ entry }`
+  - `DELETE /v1/library/entries/{id}` -> `{ deleted: true, gc: GcReport }`（立即移除条目与引用计数，关联 Blob 仍遵循 GC 5 分钟安全宽限期）
+  - `POST /v1/library/entries/{id}/pin` -> `{ entry }`（一键固定为独立 CAS 副本 `fallback_artifact_id`）
+- **External local file references (`/v1/library/external-refs`)**:
+  - `POST /v1/library/external-refs` (`{ path, display_name?, mime_type?, project_id?, source_chat_id?, source_node_id?, source_work_id?, add_to_library? }`) -> `201 Created` `{ external_ref, entry?, deduplicated }`（若旧 `external_file_refs` 行仍被历史会话/Work/草稿/固定副本引用，则新建 `xref_*` 而不覆写历史 `byte_len`；`mark_external_refs_modified_by_agent` 仅更新最新一条活跃引用）
+  - `POST /v1/library/external-refs/{id}/verify` (`{ project_root? }`) -> `{ external_ref, layer, note? }`（4 层 Windows `FileId` 优先定位 + 云端占位符 `FILE_FLAG_NO_RECALL` 防护）
+  - `POST /v1/library/external-refs/{id}/relocate` (`{ path }`) -> `{ external_ref }`
+- **Storage policy, usage & GC**:
+  - `GET /v1/library/storage-policy` / `PUT /v1/library/storage-policy` (`{ policy: "smart" | "always_managed" | "always_external" }`)
+  - `GET /v1/library/storage-usage` -> `LibraryStorageUsage`（含 `managed_entry_count` / `managed_entry_bytes`、`internal_blob_count` / `internal_blob_bytes` 拆分；`external_ref_count` / `external_ref_bytes` 仅统计 `library_entries` 中的活跃 `external_ref` 条目；`unreferenced_blob_count` / `unreferenced_blob_bytes` 严格对齐 GC 5 分钟宽限期与 `imported_reasoning_archive` 排除规则）
+- **Schema v14 `artifact_refs` 扩展**：`v14_openui_documents.sql` 在 `PRAGMA foreign_keys = OFF` 保护下原子重建 `artifact_refs`（`WITHOUT ROWID`），新增 `'openui_document'` `owner_kind` 并重建 `idx_artifact_refs_owner`，使持久 Canvas 文档可独立维持 `art_*` 引用计数（临时聊天不写入主库或共享 `artifact_refs`）。
+  - `POST /v1/library/gc` -> `GcReport`（保护 `work_file_changes` 回滚链、`imported_reasoning_archive`、`chat_nodes` 的 `attachments_json`/`tool_calls_json`（如 `raw_artifact_ref`）、`openui_documents`、`work_attachments`、`work_injections`、`fallback_artifact_id`、`works.checkpoint_artifact_id`、`composer_drafts`、`manual_pin`；跳过 `created_at_ms` 或 `last_accessed_at_ms` 在最近 5 分钟宽限期内的条目；逐行使用 `SAVEPOINT` 跳过仍被外键引用的行并在磁盘删除失败时保留元数据待重试；仅在实际移除 Blob 文件时计入 `deleted_blob_files` 与 `reclaimed_bytes`）
+- **Crash recovery & Work attachments/injections**:
+  - `GET /v1/composer-drafts`, `PUT /v1/composer-drafts/{key}`, `DELETE /v1/composer-drafts/{key}`（临时聊天严格禁止写入）
+  - `GET /v1/chats/{id}/interrupted-turn?branch_id=` -> `{ turn: ChatTurnRecord | null }`
+  - `POST /v1/chats/{id}/turns/{turn_id}/continue` -> `202 Accepted`（基于原 `user_node` 续跑，不重复创建用户气泡）
+  - `GET /v1/works/{id}/attachments` -> `{ attachments: [WorkAttachmentRecord] }`
+  - `GET /v1/works/{id}/injections` -> `{ injections: [WorkInjectionRecord] }`
 
 ---
 
@@ -512,7 +566,9 @@ Omit `branch_id` to read the active branch. During recovery, read the tree first
   - 模型接收用户正文及按顺序编码的引用快照。每项只包含 `quote`、`note` 以及可选的 `reply`、`source_file`、`source_line`、`source`。终端的公开来源为 `local_terminal` 或 `agent_command`。不发送批注 ID、目标节点或缓冲区标识及偏移。桌面选择文件片段后会移除目标草稿中同一文件的全文附件。服务仍会按下述规则展开用户另行提交的附件。
   - `attachments` 传工件 ID 数组。上传的图片在节点中表示为 `image_artifact`，其他文件为 `file_artifact`，含 `artifact_id`、`mime_type` 以及可选 `name`、`byte_len`。工件不存在时返回 `404 not_found`。
   - 普通聊天只为当前用户节点显式附加的 `kind="upload"`、MIME 为 `text/*` 的文件展开正文。按 ID 去重，校验长度、SHA-256 和 UTF-8 后，将文件 ID、名称和正文作为参考数据送入当轮请求。校验失败会中止本轮。历史附件不逐轮重新展开，其他文件的引用不代表已提取正文。
-  - 桌面临时聊天仅将文本附件的名称和正文作为参考数据附在 `content`，不上传为持久工件。临时回合不会自动展开 `file_artifact`。通过 `/v1/artifacts` 单独上传的文件独立保存，删除聊天不会一并删除它们。
+  - 桌面临时聊天仅将文本附件的名称和正文作为参考数据附在 `content`，不上传为持久工件，也不进入资料库。临时回合不会自动展开 `file_artifact`。通过 `/v1/artifacts` 单独上传的文件独立保存，删除聊天不会一并删除它们。
+  - 助手回复落盘时，`chat_nodes.metadata.thinking_ms` 记录本回合从开始调用模型到完成返回的单调时钟耗时（毫秒整数），用于消息上方显示「已思考 xxx」。该字段仅为标量耗时元数据，不含任何推理原文；后台 `work_report` 节点不写入该字段。
+  - Chat 回合与 Work 共享 `desktop-display.json` 设备级文件读写权限偏好（`work_fixed_permission_tier` → `work_permission_tier` → 默认 `full_access`），开放 `read_file`、`list_dir`、`grep_files`、`apply_patch`、`update_plan` 工具并继续尊重 `restricted` / `read_only` 与 `/plan` 只读约束；不开放 `shell`、`browser`、`computer_use`。偏好文件存在但 JSON 损坏时 fail-closed 报错终止回合，不静默提权。后台 `work_report` 维持严格只读。
   - The desktop sends the draft's `expected_branch_id`. Older callers may omit it. A stale branch returns `409 chat_branch_changed` before provider lookup, even when the current branch would return `503 provider_not_configured`. The append transaction checks both the branch and leaf observed by the daemon during preparation. A changed head also returns `409 chat_branch_changed`. Keep the original draft and refresh the tree. Never redirect or resend it automatically.
   - 同一 Chat 只能同时运行一个回合，冲突可返回 `409 busy`。显式 `reasoning_effort` 与用户节点在同一事务中写入会话。省略时依次沿用会话、实际角色绑定和模型默认值。用 `application/merge-patch+json` 向会话提交 `{"reasoning_effort":null}` 可清空会话默认值，传 `"none"` 则明确关闭思考（§4.5.1）。Chat 更新、发送、重试与分叉均不传 `execution_tier` 或 `model_override`。
   - 仅在本次写入为未命名的普通会话生成初始标题时，回执携带 `chat_title`。服务使用用户正文、批注或附件名称在本机命名，与消息在同一事务中提交。命令前缀、附件正文、选区原文和终端输出不参与命名。无需额外模型请求。临时聊天、已锁定、已有自定义标题或外部导入的会话不触发此操作。旧客户端可忽略此字段，客户端不得用缺少此字段的回执清空已有标题。
@@ -551,7 +607,7 @@ Chat 每轮重新加载当前项目的 `instructions` 和允许参考的项目�
 
 Chat 常驻工具，后台汇报给用户回合让出执行权。单次交互默认不限制模型往返次数、累计工具次数、累计 Token 或整项时长。模型上下文、单次输出配置、工具权限及审批仍生效。空答、只有思考、截断、流内错误及格式不完整的工具批次都不能产生成功终态。错误响应中的调用整批不执行。之前已执行的工具不会因此自动回滚。
 
-新完成的助手节点在 `tool_calls` 中记录 `call_id`、`tool_name`、`success`、`output_preview`、`truncated`、`tool_scope` 及可选的 `raw_artifact_ref`。`tool_scope` 由服务端根据项目 ID、创建时间、工作区模式、目录配置和能力策略生成，无项目时为空字符串。旧记录可缺少此字段。客户端无需生成或回传它。
+新完成的助手节点在 `tool_calls` 中记录 `call_id`、`tool_name`、`success`、`duration_ms`、`arguments_preview`（脱敏且截断至 320 字节，`apply_patch` 固定为 `"apply_patch"`）、`output_preview`、`truncated`、`tool_scope`、可选的 `raw_artifact_ref`，以及面向检索/抓取工具的精简 `display_meta`（`web_search` 投影 `provider`/`queries`/`per_query`/`duplicate_urls_removed`/`result_count`/最多 12 条无摘要 `items`；`web_fetch` 投影清洗后 `url`/`domain`/`title`/`status_code`/`raw_body_bytes`/`singleflight_hit`，仅保留长度 ≤ 1024 字节且完整的 `http`/`https` URL）。当单轮同时包含多步正文与工具调用时，`content_text` 按时间顺序拼接各步已接受的可读正文（仅在 `on_accepted_step_text` 记录，排除未采纳的 `/goal` 草稿；以 `\n\n` 分隔，各步 OpenUI 围栏均提取入 `openui_documents`），并在 `metadata.timeline` 中写入零重复描述符：`[{ "k": "text", "r": "note"?, "s": utf8_start, "e": utf8_end }, { "k": "openui", "i": doc_index }, { "k": "tools", "s": tool_start, "e": tool_end }]`（保留 `"k": "text"` 向后兼容，工具批次前短平非结构化过程文本标记 `"r": "note"`，未知 `"r"` 视作正文；模型上下文回放、`search_fts` 与个人/项目 `dream_sources` 均跳过 `"r": "note"`，纯备注节点写入 `dream_state = 'skipped'`，编辑节点 `edit_node` 会移除陈旧的 `metadata.timeline`）。`tool_scope` 由服务端根据项目 ID、创建时间、工作区模式、目录配置和能力策略生成，无项目时为空字符串。旧记录可缺少这些新增字段。搜索方言新增可选 `keenable`（显式配置或 `KEENABLE_API_KEY` / `KEENABLE_PUBLIC_SEARCH=true` 启用，`base_url` 留空默认 `https://api.keenable.ai`，复用 `SsrfGuard` 与 DNS 钉扎客户端及有界响应读取；默认保持 `duckduckgo_html`；默认 `mode: "realtime"` 与 `disable_cards: true`，支持可选 `objective` 排序提示并隔离非结果元数据；`web_search` 批内按规范化 URL 去重并剥离追踪参数）。`WorkHistoryKind::AgentMessage` 支持可选 `"r": "note" | "milestone"` 字段。
 
 模型工具 `read_tool_output` 仅接受 `node_id`、从零开始的 `index` 与可选的 `start_byte`。当前回合可使用截断提示里的临时节点标识，成功保存后沿用该标识。续读将上一页的 `next_byte` 作为 UTF-8 字节偏移传回。每页核对当前回合或可见祖先、项目和权限，从磁盘读取后再核对回执。不接受任意工件 ID。缺少可验证的 `tool_scope` 或原文引用时最多返回已有预览。
 
@@ -700,6 +756,21 @@ Editing, branching from or reverting a hidden node returns `409 conflict` with `
 | `text` | 非空文本、代码或草稿 | `{"kind":"text","text":"正文"}` |
 | `html` | 非空的自包含离线网页源码 | `{"kind":"html","html":"<!doctype html><p>预览</p>"}` |
 | `file` | Work 工作区内可读普通文件的 `path`，建议使用相对路径 | `{"kind":"file","path":"C:\\Projects\\OpenO1\\note.md"}` |
+| `openui` | 声明式 OpenUI Lang `source`（可选 `doc_id`、`surface`、`library`） | `{"kind":"openui","doc_id":"ouid_...","title":"...","surface":"canvas","library":"openo1-core","mode":"read_only","revision":1}` |
+
+### 7.9 OpenUI Lang 受控原生 UI（`/v1/openui/*`，Schema v14）
+
+- **双轨存储与隔离**：`chat_nodes.content_text` 仅存人类可读散文/摘要；纯 OpenUI 且散文为空的节点写入 `dream_state = 'skipped'`。DSL 源码、`$state` JSON、查询缓存与 `revision` 存入独立表 `openui_documents`；临时聊天随私有内存 SQLite 连接一同运行 `v14` 迁移，不落盘主库。
+- **历史回放与前缀缓存**：`chat_node_to_response_item` / `chat_node_into_response_item`、标题、预览和 FTS5 写入前统一调用 `strip_protocol_markers()` 剥离残余围栏与 `]]>openui:*` 段。`ui_load_schema`（`archive_output=false`）挂于 `register_turn_tools`，不向常驻系统提示词注入内容。
+- **安全约束**：默认 `read_only` profile 禁止 `Mutation(...)`、`@Run(...)` 与非常量 `Query` 工具名；`UiToolRegistry` 显式白名单拒绝 `shell`/`exec_command`/`shell_command`/`apply_patch`/`browser`/`computer_use`；`@OpenUrl` 与 `url` 校验强限 `http:`/`https:` 并拒绝 `openo1d` 回环端口；`Query` 绝不进入 LLM `tool_calls` 链。
+- **端点清单**（全部挂载于 `security_and_idempotency_middleware`，`4 MiB` JSON 上限）：
+  - `GET /v1/openui/library` → `{ library, mode: "read_only", allowed_tools }`
+  - `GET /v1/openui/documents?chat_id=&branch_id=&work_id=` → `{ documents }`
+  - `GET /v1/openui/documents/{id}?chat_id=` → `{ document }`
+  - `PATCH /v1/openui/documents/{id}/state`（`expected_revision` CAS）→ `{ document }`，发布 `open_ui_state_changed`
+  - `POST /v1/openui/documents/{id}/events`（`@ToAssistant`，**强制 `Idempotency-Key`** + 校验节点仍在可见祖先链）→ `{ doc_id, chat_id, turn_id, user_node_id }`
+  - `POST /v1/openui/query`（只读 `UiToolRegistry` 白名单）→ `{ doc_id, tool_name, data }`
+  - `POST /v1/openui/documents/{id}/patch`（Canvas Edit Mode，**强制 `Idempotency-Key`** + `expected_revision` + 可选 `(component_id, expected_slice_hash)` CAS，PR #2048 BFS 保留 `$state` 原子合并）→ `{ document }`，发布 `open_ui_updated`
 
 Chat 仅可直接提供文本或 HTML。Work 文件须通过工作区读取授权、路径和实际文件检查。事件传送规范化绝对路径，不含文件内容。客户端打开前再次核对任务、目录与路径。展示请求不能授权执行命令、跳转外部网址或覆盖已有文件。
 
@@ -825,7 +896,7 @@ Work 不直接读取 Chat 的个人记忆、项目指令或项目 Dream 记忆�
 - **`PATCH /v1/works/{id}`** 仅接受 `{"pinned":true}` 或 `{"pinned":false}`，拒绝其他字段。成功返回 `200 OK` 和 `{"id":"…","pinned":true}`。只修改置顶状态，保留任务执行状态、更新时间、归属与工作区。
 - **`GET /v1/works/{id}`** -> `200 OK`: `{ "work": WorkRecord, "pending_approvals": [ PendingApprovalView, ... ] }`
   - 可选顶层布尔字段 `independent_workflow` 用于区分旧档位记录中的独立工作流。对于可恢复且档位记作 `pro` 的历史任务，仅当服务确认独立工作流检查点时才允许返回 `true`。缺失或为 `false` 时，客户端不得开放该档位的续跑入口。服务仍在实际续跑时复核。
-  - 单 Agent 的 `result` 包含 `tool_calls_count`、`receipt_ids`、`touched_files`、`remaining_gaps`、`checkpoint_synced`、`abort_reason` 和 `steering`。工具调用次数与成功次数不同。取消、模型错误或达到显式限制时摘要记录停止原因，不能用工具阶段答复冒充完成。父会话通知保留回执引用与剩余问题。
+  - 单 Agent 的 `result` 包含 `tool_calls_count`、`receipt_ids`、`touched_files`、`remaining_gaps`、`checkpoint_synced`、`abort_reason`、`worked_ms` 和 `steering`。`worked_ms` 为单调时钟累计活跃工作耗时（毫秒整数，跨暂停/恢复累加，排除挂起空档；失败分支亦保留在 `result.worked_ms` 供后续恢复/诊断）。工具调用次数与成功次数不同。取消、模型错误或达到显式限制时摘要记录停止原因，不能用工具阶段答复冒充完成。父会话通知保留回执引用与剩余问题。
   - 普通 Boost 本次执行结束后，`work.result.boost_progress` 保存最新进度事件，`verification` 保存最近的核验事件并附加对应的 `round`。两项均可能缺失。上一轮判决不能用于判断当前轮是否通过。以 `remaining_gaps` 和最终 Work 状态确认交付结果。`result.steering` 保存本次执行的 `delivered` 与 `undelivered` 总数，替换实时计数。
   - `boost_progress.sampling` 记录本轮专员请求选定的参数。按 `mode` 区分五种情况。自动调温用 `automatic` 和 `temperature_bps`，可追加 `top_k`。只调 Top-P 用 `top_p` 和 `top_p_bps`。手动温度用 `manual` 和 `temperature_bps`。手动温度不适用时用 `manual_unsupported`，没有自动参数时用 `provider_default`。两个 `_bps` 字段均除以 10000 得到实际数值。Solo、尚未派发、未知传输端和旧记录可缺少整项。字段不代表供应商已执行请求。
 - **`GET /v1/works/{id}/history?before=120&limit=64`** 返回 `WorkHistoryPage { work_id, events, next_before }`。省略 `before` 读取最新页，游标为不含边界的持久化序号，与 SSE 序号独立。默认 64 条，零值返回 400，大于 1000 时取 1000。大消息可能使页面提前结束。条目升序，`next_before=null` 表示已到最早记录。任务不存在或属于临时会话时返回 404。
@@ -1047,7 +1118,9 @@ data: {"seq":129,"ts_ms":1765965601234,"scope":{"project_id":"proj_01","chat_id"
 | `tool_call_begin` | Yes | Tool invocation began (`call_id`, `tool_name`, `arguments_preview`) |
 | `tool_call_end` | Yes | Tool invocation finished (`call_id`, `tool_name`, `success`, `duration_ms`, `output_preview`) |
 | `questions_changed` | Ring only | Global pending count hint (`pending`). The scope identifies the caller whose question changed. Refresh `GET /v1/questions` (§7.7). |
-| `panel_requested` | Yes | Display request with `title` and a nested `content` object tagged by `kind` (`text`, `html`, `file`). Route by Work first, then Chat (§7.8). |
+| `panel_requested` | Yes | Display request with `title` and a nested `content` object tagged by `kind` (`text`, `html`, `file`, `openui`). Route by Work first, then Chat (§7.8). |
+| `open_ui_updated` | Yes | Persisted OpenUI document update (`doc_id`, `owner_kind`, `node_id?`, `title`, `surface`, `library_id`, `revision`). Idempotent by `(doc_id, revision)` (§7.9). |
+| `open_ui_state_changed` | Yes | Reactive `$state` snapshot update (`doc_id`, `revision`, `state_json`) applied monotonically by `revision` (§7.9). |
 | `approval_requested` | Yes | Non-blocking approval required (`approval_id`, `scope_id`, `call_id`, `tool_name`, `reason`, `summary`) |
 | `approval_resolved` | Yes | Approval resolved (`approval_id`, `scope_id`, `call_id`, `decision`) |
 | `desktop_lease_changed` | Ring only | Desktop lease acquired/released/emergency-stopped (`state`) |
@@ -1070,13 +1143,7 @@ data: {"seq":129,"ts_ms":1765965601234,"scope":{"project_id":"proj_01","chat_id"
 | `turn_complete` | Yes | Turn completed (`turn_id`, `last_agent_message?`, `usage`, `tool_calls_count`). For a Chat reply, the assistant node was committed before this event. |
 | `shutdown_complete` | Yes | Session/daemon graceful shutdown |
 
-**Chat and Work reasoning.** Only show a collapsed 思考 disclosure after a nonblank provider-visible text or summary delta arrives for the matching live Chat turn or the selected Work’s main agent. Exclude signatures, ciphertext, private content and worker streams. The daemon broadcasts the text only to current subscribers. The replay ring retains a marker carrying scope and sequence with an empty payload. A matching replay across that marker returns a single `resync_required` and no partial history, even when the cursor needs a SQLite prefix. An unrelated scope can replay normally. A subscription skips the prefix already covered by replay or lag recovery.
-
-Responses accepts public `summary_text` parts of a reasoning item. Streamed deltas and completion snapshots share the same `(output_index, summary_index)` prefix. Chat Completions accepts `reasoning_details` entries of type `reasoning.summary` or `reasoning.text`, and the string fields `reasoning_content` and `reasoning`. Each completion uses a single representation. These are display inputs only. The native DeepSeek continuation protocol is handled independently (§4.5.1).
-
-Chat, Standard and Boost Solo can stream this field incrementally. Delegated Boost releases only the accepted final synthesis's display text as a single Work-scoped delta immediately before `agent_message`, after both delivery gates pass. Discarded drafts, intermediate workers and deterministic reports cannot create a disclosure.
-
-The desktop limits each turn to 256 KiB, truncates at a UTF-8 boundary and flags gaps and truncation as incomplete. Completed Chat turns share a FIFO cache of up to 32 entries and 1 MiB of allocated text. The last selected Work can retain its disclosure while visiting Chat. Validate the project, parent Chat, Work and main agent before displaying early events. A resumed Work can reuse its turn ID. Never join segments across an unverified gap. Keep the text in memory. Never backfill from a Work or an older `reasoning_text` field, log or persist it, or populate `/v1/thinking-threads` from it. New Chat nodes store no raw reasoning. Reading a legacy node omits this field and leaves the historical database bytes intact.
+**Chat and Work reasoning (updated 2026-12-28).** Non-temporary Chats persist provider-visible display reasoning (capped at 256 KiB UTF-8) in `chat_nodes.reasoning_text`, and non-temporary Works persist one durable `agent_reasoning` event per step in `event_log` projected by `GET /v1/works/{id}/history` as `WorkHistoryKind::Reasoning { text }`. Live streaming `agent_reasoning_delta` events remain in the bounded SSE replay ring for non-temporary scopes; temporary Chats remain strictly live-only with empty ring markers and no persistence. Signatures, ciphertext, private reasoning and worker streams are excluded. `GET /v1/works/{id}` now includes optional `context_stats` (`WorkContextStats`), and live main-agent steps emit `work_context_stats` events mirroring `ChatContextStats`. `WorkHistoryKind::Plan` now optionally carries up to 24 sanitized `steps` and `explanation`.
 
 **Recovery procedure.** On `resync_required`, retain the subscription, invalidate stale reads and pause delivery to the UI. Buffer the live tail in a bounded queue with backpressure. Reopening after every snapshot can lose live-only deltas repeatedly. Pause writes that depend on stale state, keeping emergency stop available. Retain the applied cursor and hold the response epoch and `latest_seq` separately. For a selected Chat read the tree, then the outline and node window for the returned active branch. Also read the current Work list, the selected Work detail and Diff when applicable, pending approvals and desktop lease.
 

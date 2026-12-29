@@ -2,9 +2,13 @@
 //! The selection, attachment workers and pending writes live in the adapter.
 mod details;
 mod menus;
+pub(in crate::ui) mod period;
 mod usage;
 
 pub(super) use usage::work_usage;
+pub(super) use usage::work_context_ring;
+pub(super) use usage::context_tooltip;
+pub(super) use usage::work_context_tooltip;
 
 use crate::app::panels::PanelWrite;
 use crate::app::state::ChatWrite;
@@ -42,10 +46,16 @@ pub(super) fn effort_name(value: crate::api::dto::ReasoningEffort) -> &'static s
 #[derive(Default)]
 pub struct ComposeUi {
     menu: Option<Menu>,
+    context_hover: bool,
+    work_context_hover: bool,
+    pub(in crate::ui) chat_period: period::Guard,
+    pub(in crate::ui) inject_period: period::Guard,
 }
 
 impl ComposeUi {
     pub fn dismiss(&mut self) -> bool {
+        self.context_hover = false;
+        self.work_context_hover = false;
         self.menu.take().is_some()
     }
 }
@@ -138,6 +148,9 @@ fn send_blocker(root: &Root) -> Option<&'static str> {
     if adapter::send_review(root).is_some() {
         return Some("请先核对上次请求的结果");
     }
+    if crate::ui::slash::is_compact_only(&root.ui.composer.text) {
+        return app.chat.compacting.then_some("正在压缩上下文，请稍候");
+    }
     app.models.submission_blocker()
 }
 
@@ -146,6 +159,20 @@ pub(super) fn send(root: &mut Root, tx: &mut Tx) {
         if has_message(root) && !posting(root) && !root.ui.composer.is_composing() {
             root.app.toast(ToastKind::Info, reason);
         }
+        return;
+    }
+    if crate::ui::slash::is_compact_only(&root.ui.composer.text) {
+        root.ui.compose.dismiss();
+        if let Some(chat_id) = root.app.chat.chat_id.clone() {
+            adapter::dispatch(
+                root,
+                Command::CompactChat {
+                    chat_id,
+                    expected_branch_id: root.app.chat.branch_id.clone(),
+                },
+            );
+        }
+        tx.focus(INPUT, false);
         return;
     }
     root.ui.compose.dismiss();
@@ -258,11 +285,18 @@ fn footer(root: &Root, width: f32, compact: bool) -> El {
         None
     };
     let fork = root.app.composer.branch_from.is_some();
-    // Attachment, divider, send, spacer and gaps. The effort control
-    // switches to an icon when the full label would crowd the model.
+    let context = usage::context_ring(root);
+    // Attachment, divider, send, optional context ring, spacer and gaps. The
+    // effort control switches to an icon when the full label would crowd the model.
     let show_effort = !fork && !needs_hidden_effort(root);
-    let effort_width = if compact { 28.0 } else { 104.0 };
-    let reserved = 28.0 + 1.0 + 34.0 + 4.0 * 4.0 + if show_effort { effort_width + 4.0 } else { 0.0 };
+    let effort_width = if compact { 28.0 } else { 88.0 };
+    let context_width = if context.is_some() { 58.0 } else { 0.0 };
+    let reserved = 28.0
+        + 1.0
+        + 34.0
+        + 4.0 * 4.0
+        + context_width
+        + if show_effort { effort_width + 4.0 } else { 0.0 };
     let max_model =
         (width - reserved - if status.is_some() { 80.0 } else { 0.0 }).clamp(34.0, 192.0);
     let needs_setup = has_message(root)
@@ -294,12 +328,57 @@ fn footer(root: &Root, width: f32, compact: bool) -> El {
     } else {
         bar = bar.child(el().key("composer-footer-spacer").min_w(0.0).grow(1.0));
     }
+    if let Some(ring) = context {
+        bar = bar.child(ring);
+    }
     bar.child(action(root))
 }
 
 fn needs_hidden_effort(root: &Root) -> bool {
     let models = &root.app.models;
     models.chat_choice().map_or(models.providers_ready, |choice| choice.capabilities().efforts.is_empty())
+}
+
+pub(in crate::ui) fn send_arrow_button(
+    key: &'static str,
+    label: &'static str,
+    help: String,
+    enabled: bool,
+    posting: bool,
+    on_press: impl Fn(&mut Root, &mut Tx) + 'static,
+) -> El {
+    let t = tokens::tokens();
+    let button = el()
+        .role("button")
+        .size(34.0, 34.0)
+        .center()
+        .radius(11.0)
+        .focus_ring(2.0, 2.0, t.iris_a)
+        .motion(motion::indicator())
+        .key(key)
+        .label(label)
+        .help(help)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .fill(if enabled {
+            t.accent_text
+        } else {
+            t.card.mix(t.accent, 0.18)
+        })
+        .child(icons::icon(
+            if posting { "clock" } else { "arrow-up" },
+            18.0,
+            if enabled { t.card } else { t.accent_text },
+        ));
+    if enabled {
+        button
+            .hover(t.text_secondary)
+            .press(t.press_overlay)
+            .press_scale(motion::PRESS_SCALE)
+            .on_press(on_press)
+    } else {
+        button
+    }
 }
 
 fn action(root: &Root) -> El {
@@ -364,33 +443,16 @@ fn action(root: &Root) -> El {
         "发送消息"
     };
     let enabled = blocked.is_none();
-    let button = button
-        .key(if fork {
+    send_arrow_button(
+        if fork {
             "composer-send-fork"
         } else {
             "composer-send"
-        })
-        .label(label)
-        .help(blocked.map_or_else(|| send_help(root, label), str::to_owned))
-        .focusable(enabled)
-        .disabled(!enabled)
-        .fill(if enabled {
-            t.accent_text
-        } else {
-            t.card.mix(t.accent, 0.18)
-        })
-        .child(icons::icon(
-            if posting(root) { "clock" } else { "arrow-up" },
-            18.0,
-            if enabled { t.card } else { t.accent_text },
-        ));
-    if enabled {
-        button
-            .hover(t.text_secondary)
-            .press(t.press_overlay)
-            .press_scale(motion::PRESS_SCALE)
-            .on_press(send)
-    } else {
-        button
-    }
+        },
+        label,
+        blocked.map_or_else(|| send_help(root, label), str::to_owned),
+        enabled,
+        posting(root),
+        send,
+    )
 }

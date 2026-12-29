@@ -14,6 +14,9 @@ type Session = Arc<Mutex<Option<Connection>>>;
 #[derive(Default)]
 pub(crate) struct TemporaryChats {
     active: RwLock<HashMap<String, Session>>,
+    // Maps temporary OpenUI `doc_id` -> owning temporary `chat_id` so document
+    // lookups without a `chat_id` query parameter stay strictly in-memory.
+    openui_docs: RwLock<HashMap<String, String>>,
     // Existing client-chosen IDs predate the new namespace. Do not hide their history.
     legacy_persistent: HashSet<String>,
     // New clients use a reserved prefix, requiring no per-chat state after
@@ -91,6 +94,10 @@ impl TemporaryChats {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
+        self.openui_docs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, cid| cid != id);
         drop(guard);
         let _ = tokio::task::spawn_blocking(move || drop(connection)).await;
         true
@@ -98,6 +105,10 @@ impl TemporaryChats {
 
     pub(crate) async fn close_all(&self) {
         // Called after the writer has stopped accepting chat registrations.
+        self.openui_docs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let sessions = std::mem::take(
             &mut *self
                 .active
@@ -190,7 +201,28 @@ impl ChatsRepo {
             .await
     }
 
-    pub(super) fn chat_db(&self, id: &str) -> ChatDb<'_> {
+    /// Registers a temporary OpenUI document ID against its owning temporary chat.
+    pub(crate) fn register_openui_doc(&self, doc_id: String, chat_id: String) {
+        self.db
+            .temporary_chats
+            .openui_docs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(doc_id, chat_id);
+    }
+
+    /// Resolves the temporary chat owning `doc_id`, if any.
+    pub(crate) fn lookup_openui_temp_chat(&self, doc_id: &str) -> Option<String> {
+        self.db
+            .temporary_chats
+            .openui_docs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(doc_id)
+            .cloned()
+    }
+
+    pub(crate) fn chat_db(&self, id: &str) -> ChatDb<'_> {
         if !self.is_temporary_id(id) {
             return ChatDb::Persistent(&self.db);
         }
@@ -206,13 +238,13 @@ impl ChatsRepo {
     }
 }
 
-pub(super) enum ChatDb<'a> {
+pub(crate) enum ChatDb<'a> {
     Persistent(&'a DbEngine),
     Temporary(String, Option<Session>),
 }
 
 impl ChatDb<'_> {
-    pub(super) async fn read_interactive<T: Send + 'static>(
+    pub(crate) async fn read_interactive<T: Send + 'static>(
         self,
         read: impl FnOnce(&Connection) -> StorageResult<T> + Send + 'static,
     ) -> StorageResult<T> {
@@ -222,7 +254,7 @@ impl ChatDb<'_> {
         }
     }
 
-    pub(super) async fn write_tx<T: Send + 'static>(
+    pub(crate) async fn write_tx<T: Send + 'static>(
         self,
         write: impl FnOnce(&Transaction<'_>) -> StorageResult<T> + Send + 'static,
     ) -> StorageResult<T> {

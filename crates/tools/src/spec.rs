@@ -121,6 +121,34 @@ impl ToolResult {
         }
     }
 
+    pub fn err_with_metadata(content: impl Into<String>, metadata: serde_json::Value) -> Self {
+        Self {
+            content: content.into(),
+            success: false,
+            metadata,
+            attachments: Vec::new(),
+        }
+    }
+
+    pub fn err_with_blocker(
+        content: impl Into<String>,
+        source: openo1_protocol::BlockerSource,
+    ) -> Self {
+        let msg = content.into();
+        let tag = format!("[blocker_source={}]", source.as_str());
+        let formatted = if msg.starts_with(&tag) {
+            msg
+        } else {
+            format!("{tag} {msg}")
+        };
+        Self {
+            content: formatted,
+            success: false,
+            metadata: serde_json::json!({ "blocker_source": source.as_str() }),
+            attachments: Vec::new(),
+        }
+    }
+
     pub fn with_attachment(mut self, item: ContentItem) -> Self {
         self.attachments.push(item);
         self

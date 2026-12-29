@@ -13,7 +13,7 @@ pub struct ChatProjectMemory {
     pub created_at_ms: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectDreamPlan {
     project_memories: Vec<ProjectDigest>,
@@ -54,7 +54,8 @@ impl ProjectDreamBatch {
                AND substr(CAST(s.content_text AS BLOB), ?7 + 1, ?9) = ?10",
         )?;
         for s in &self.sources {
-            if s.text.is_empty()
+            let raw_bytes = s.raw_slice.as_deref().unwrap_or(&s.text).as_bytes();
+            if raw_bytes.is_empty()
                 || !check.exists(params![
                     self.project_id,
                     s.id,
@@ -64,8 +65,8 @@ impl ProjectDreamBatch {
                     s.role.as_str(),
                     s.offset,
                     s.total_bytes,
-                    s.text.len(),
-                    s.text.as_bytes(),
+                    raw_bytes.len(),
+                    raw_bytes,
                 ])?
             {
                 return Err(stale(&s.id));
@@ -166,9 +167,10 @@ impl MemoryRepo {
                 };
                 let mut stmt = tx.prepare_cached(
                     "SELECT s.node_id, s.chat_id, s.role, s.created_at_ms, s.seq, '', 0,
-                        q.byte_offset, s.content_text
+                        q.byte_offset, s.content_text, n.metadata_json
                  FROM chat_project_dream_progress q INDEXED BY idx_chat_project_dream_pending
                  CROSS JOIN chat_project_dream_sources s
+                 JOIN chat_nodes n ON n.id = s.node_id
                  WHERE q.complete = 0 AND q.project_id = ?1 AND s.node_rowid <= ?2
                    AND s.node_id = q.node_id AND s.project_id = q.project_id
                  ORDER BY q.created_at_ms, q.seq, q.node_id",

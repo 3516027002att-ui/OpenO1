@@ -575,7 +575,9 @@ async fn run_prompt(cli: Cli, raw_prompt: String) -> anyhow::Result<bool> {
     engine.workflow = workflow.map(Arc::new);
     if engine.workflow.is_none() {
         engine.execution_tier = match profile {
-            OrchestrationProfileKind::Standard => WorkExecutionTier::Standard,
+            OrchestrationProfileKind::Standard | OrchestrationProfileKind::Workflow => {
+                WorkExecutionTier::Standard
+            }
             OrchestrationProfileKind::Boost => WorkExecutionTier::Boost,
             OrchestrationProfileKind::Pro => WorkExecutionTier::Pro,
         };
@@ -591,7 +593,9 @@ async fn run_prompt(cli: Cli, raw_prompt: String) -> anyhow::Result<bool> {
             model: None,
             max_turns: None,
         },
-        OrchestrationProfileKind::Boost | OrchestrationProfileKind::Pro => Op::BoostTurn {
+        OrchestrationProfileKind::Boost
+        | OrchestrationProfileKind::Workflow
+        | OrchestrationProfileKind::Pro => Op::BoostTurn {
             items: vec![UserInputItem::text(prompt_text)],
             cwd,
             profile,
@@ -646,10 +650,13 @@ async fn run_prompt(cli: Cli, raw_prompt: String) -> anyhow::Result<bool> {
                         let _ = std::io::stdout().flush();
                         streamed_any_delta = true;
                     }
-                    EventMsg::AgentMessage { message } => {
+                    EventMsg::AgentMessage { message, role } => {
                         if streamed_any_delta {
                             println!();
                             streamed_any_delta = false;
+                        }
+                        if role == Some(openo1_protocol::TimelineTextRole::Milestone) {
+                            println!("[milestone] {message}");
                         } else {
                             println!("{message}");
                         }

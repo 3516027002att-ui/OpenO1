@@ -60,7 +60,7 @@ OpenO1 以 **Chat（T1）+ Work（T0）** 双核架构与 **极度模块化、�
 ### 1.4 五条不可动摇的架构第一性原理
 
 1. **极致灵活与全链路热插拔（DSH / Cordis 万物皆插件）**：底层仅保留极小且稳固的恢复层（Checkpoint、回滚、权限与不变量校验），上层所有工具、Prompt 片段、工作流、Boost 编排策略、UI 组件均封装为独立可热插拔、可撤销副作用的 Capability 单元。
-2. **Chat 与 Work 分工**　两者共用运行时，各自管理项目。Chat 可联网、处理显式附件、派发任务并接收子任务汇报。Work 在授权的工作区执行，不能自行发起新 Chat。父会话只确定汇报去向，不授予目录权限。
+2. **Chat 与 Work 分工**　两者共用运行时，各自管理项目。Chat 与无项目派发的 Work 共用 `desktop-display.json` 设备级权限偏好（默认完全权限 `full_access`，具体权限统一在「设置」中修改）。在完全权限下，无需绑定工作区即可通过绝对路径直接读取宿主机目录，Chat 不得因未绑定工作区而拒绝读取或强推用户建项目；Chat 支持 `read_file`、`list_dir`、`grep_files`、`apply_patch`、`update_plan`（不含 `shell`、`browser`、`computer_use`），继续尊重用户在设置中选择的 `restricted` / `read_only` 以及 `/plan` 只读约束，配置文件损坏时拒绝启动回合而不静默提权。`spawn_work` 始终继承设备级权限设置，模型不得以参数覆写或将“不改文件”降级为锁死读范围的沙箱 `read_only`；后台 `work_report` 维持严格只读。Work 保留检查点/回滚账本，不能自行发起新 Chat。父会话只确定汇报去向；若用户在设置中收紧权限，或选择了具体 Work 项目，则受相应目录权限约束。
 3. **Local-first 与用户主权**：所有原始聊天记录、双轨五层记忆、聊天织网、思想演化思考线、资料空间文件、去重图片池、工作区快照与执行产物全部存放在用户本地，完整归属用户。
 4. **DeepSeek 主力务实边界与 Prefix-Cache 友好**：以 DeepSeek 作为默认主力基线，但保持模型端点开放；通过 `ProviderDialect` 隔离各供应商差异，不将私有字段泄漏到上层。Chat 上下文遵循稳定的 4-Zone 顺序与追加式记忆注入规则，控制稳定前缀变动以提高 Prefix-Cache 复用率。
 5. **宁静技术（Calm Technology）与电影级流体交互**：将“流光溢彩珍珠白”不仅作为审美外衣，更升华为外围静默状态感知场；全链路动效严格以已归档 60fps 参考视频的物理参数与光学语法为唯一准绳。
@@ -218,7 +218,7 @@ OpenO1 底层参考 **DSH（Host / Client 双 Surface）** 与 **Cordis（Spatio
 ### 3.2 左侧栏（Left Sidebar）
 
 1. **左侧顶部功能区**：
-   - **新对话与新任务**　Chat 显示「新对话」和独立的「临时聊天」，Work 显示「新建任务」。`Ctrl + N` 跟随当前模式。已打开项目时，新建内容归入该项目。
+   - **新对话与新任务**　Chat 显示「新对话」和独立的「临时聊天」，Work 显示「新建任务」，其下方统一提供「资料库」入口。`Ctrl + N` 跟随当前模式。已打开项目时，新建内容归入该项目。
    - **文件输入**　文件可拖入窗口，也可直接交给 `OpenO1.exe` 打开。首次启动与复用窗口均按调用者的工作目录解析相对路径。桌面在后台按顺序识别，允许取消。目标未变时，文件加入当前 Chat 或新 Work 草稿，并在右侧打开。拖入目录只打开目录树。普通 Chat 和新建 Work 可发送编辑后的文本，运行中的 Work 可通过补充指令追加已选文件。完整资料空间的资产检索、归档与复用见 §6.1。
    - **连接器**：MCP、Telegram / 飞书、Notion、Canva 等连接器属于完整产品目标。桌面入口按真实接入状态呈现，不展示未实现能力的假入口；各连接器、权限适配和 UI 均作为工作块完成并纳入同一交付；
    - **左下角设置**　齿轮和“设置”文字共用一个入口，收纳记忆、模型和设置，旁边提供键盘快捷键。保留会话导航，不展示头像、账户名或登录入口。记忆中心只展示**用户指令**（L-A1）与**希望 Agent 记住的**（L-A2），支持新增、编辑与删除。Chat 项目的指令与专属记忆从该项目的设置进入。个人被动记忆、聊天关系网和思考线仍由后台管理。
@@ -239,9 +239,9 @@ OpenO1 底层参考 **DSH（Host / Client 双 Surface）** 与 **Cordis（Spatio
    - **切换器与会话树入口（2026-12-26 定案）**
      - `Chat / Work` 以可左右拨动的胶囊呈现，与中栏水平中心对齐。开合或拖动左右栏时重新计算中线。点击、快捷键和拖动均可切换，拖动时指示块跟手，松手后吸附至近侧，支持连续反向切换。「减少动态」下保留选择反馈。标题和窗口控件不能挤偏胶囊。
      - **会话树 / 分支切换按钮**放在会话标题旁，一键展开当前会话的平行分支图谱与版本切换。
-   - **Chat 输入区**　选择模型会更新所有对话共用的 Chat 角色。显式指定的思考强度随消息保存到会话。分叉沿用会话设置。新对话、既有会话、分叉及紧凑菜单均不提供执行档位，普通发送和重试不读写执行档位。 Chat 和 Work 的模型菜单直接从供应商和模型开始，手动指定 Work 模型后在底部提供「恢复按角色分配」。
-   - **Work 输入区**　任务输入框底部放置档位、模型、思考强度和权限小菜单，右端为启动操作。执行档位和任务权限分别支持记住上次选择或在设置中固定。档位收起时只显示当前选择。可选 Standard「普通任务」和 Boost「兼顾预算和质量」。窄窗可将模型、强度缩为带说明的图标。已有任务显示自身实际档位。桌面手动启动时使用 `unlimited`，不提供预算选择器。用户可以在对话中让 Chat 为派发的单项 Work 指定 Token 上限。行为定义见 §5.1。
-   - **斜杠命令**　在 Chat 或新建 Work 的输入框开头输入 `/` 打开命令菜单。悬停选项显示完整说明，上下键切换，Tab 或回车补全，Esc 收起。中文输入法选词优先。只识别本次用户正文开头的独立命令，忽略前导空白，引用、附件和运行中的补充指令不能改变执行方式。命令缺少任务说明或服务尚不支持时，保留草稿并说明原因。
+   - **Chat 输入区**　添加文件或截图入口使用加号（`+`）图标。选择模型会更新所有对话共用的 Chat 角色。显式指定的思考强度会记忆到本机偏好（`desktop-display.json` 的 `chat_reasoning_effort`，选回默认时显式存 `null` 清除），同时随消息保存到会话；按钮选定后直接显示当前强度名（如 `关闭思考`、`最低`、`低`、`中`、`高`、`超高`、`最高`），仅未确定强度时显示「思考强度」。分叉沿用会话设置。新对话、既有会话、分叉及紧凑菜单均不提供执行档位，普通发送和重试不读写执行档位。 Chat 和 Work 的模型菜单直接从供应商和模型开始，手动指定 Work 模型后在底部提供「恢复按角色分配」。
+   - **Work 输入区**　任务输入框底部放置档位、模型、思考强度和权限小菜单，右端为启动操作。执行档位和任务权限分别支持记住上次选择或在设置中固定。档位收起时只显示当前选择。可选 Standard「普通任务」、Boost「兼顾预算和质量」与 Dynamic Workflow「脚本编排多代理并发」（Pro 仍锁定展示）。窄窗可将模型、强度缩为带说明的图标。已有任务显示自身实际档位。桌面手动启动时使用 `unlimited`，不提供预算选择器。用户可以在对话中让 Chat 为派发的单项 Work 指定 Token 上限。行为定义见 §5.1。
+   - **斜杠命令**　在 Chat 或新建 Work 的输入框开头输入 `/` 打开命令菜单。Chat 支持 `/plan`、`/goal` 与 `/compact`（手动非破坏性压缩当前对话框上下文，调用 `POST /v1/chats/{id}/compact`），新建 Work 支持 `/plan` 与 `/goal`。悬停选项显示完整说明，上下键切换，Tab 或回车补全，Esc 收起。中文输入法选词优先。只识别本次用户正文开头的独立命令，忽略前导空白，引用、附件和运行中的补充指令不能改变执行方式。`/compact` 无需附带正文；命令缺少任务说明或服务尚不支持时，保留草稿并说明原因。
    - **只读规划**　`/plan` 只读分析、提问、更新计划和展示结果，不能写入、执行命令、派发或调权。Work 规划本次固定 Standard，实际权限与允许的最高权限均为只读，停用专员路线及可执行工作流。移除命令可回到原来的选择，设备偏好不变。
    - **持续执行**　`/goal` 沿用当前档位和权限。多步目标用 `update_plan` 记录进度，计划尚未完成时继续推进。外部条件阻塞时说明所缺条件和具体步骤，连续无进展时单独标记停滞。Work 在有有效检查点时可暂停并恢复，不能把中途答复当作目标完成。
    - **交互提问**　Chat 和 Work 通过 `ask_user` 发来选择题。每题显示来源，选项可悬停看详情，也可自行输入、跳过或暂时收起。多题可翻页。断线后从本机服务恢复仍在等待的问题。取消任务或变更 Work 权限会撤回旧问题，迟到的回答无效。等待答复或审批的时间不计入对应专员的空闲时间，其他专员照常运行。跳过不授予操作权限。普通保存、状态汇报和工具审批均不走提问框。
@@ -250,22 +250,27 @@ OpenO1 底层参考 **DSH（Host / Client 双 Surface）** 与 **Cordis（Spatio
    - **多轮工具上下文**　DeepSeek Chat Completions 在思考开启并携带工具时，可向同一模型、同一客户端回传仍在内存中的原始推理。切换供应商、模型或客户端后不转发。缺少原始推理的历史助手消息和对应工具结果以标明来源的历史引用回放。报告合成和压缩摘要不读取原始推理，新建 Standard 检查点不保存推理，旧检查点恢复时先校验原始内容再过滤。
    - **提交方式**　「设置」中的「发送键」可独立拨到「回车」或「Ctrl + 回车」，默认后者，普通回车换行。Shift + 回车始终换行。Chat、分叉、消息编辑、批注、新建 Work 和补充指令共用这项本机偏好，提交按钮保留。Work 的任务名称选填，在名称栏按 Enter 转到指令栏。中文输入法选词期间的回车只用于确认输入。
    - **任务归属与导航**　新建 Work 可关联当前普通会话、选择 Work 项目或独立启动。按工作项目或父会话分别保存标题、正文、档位、模型、思考强度和附件。前进、后退恢复原来的项目和会话关联，保留未提交的任务指令与所选档位。恢复目标会话期间暂停发送和启动，切换归属后清除上一范围的任务详情、Diff 和待确认操作。新建项目或任务的回执晚到时，不得把用户带离后来打开的页面。右栏已列出任务时，新建页中间不重复显示任务列表。
-   - **任务对话**　从侧栏、近期任务、右栏列表、Chat 的任务通知或可核实的委派回执打开任务时，进入独立的 Work 中栏对话。原页面未改变时，成功启动的新任务也进入这里。返回时恢复来源页、草稿、任务和面板状态。任务指令靠右，执行过程与助手正文靠左。运行时底部允许补充指令、附件和选区批注，结束后可另开任务。待审批、失败、未送达和需核对的工作区变更直接可见。右栏继续承载执行者、工作区、更改和审批。
+   - **任务对话**　从侧栏、近期任务或可核实的委派回执打开任务时，进入独立的 Work 中栏对话。Chat 底部汇报条「查看」和工具卡片「查看任务」改为留在 Chat 中直接展开右侧工作面板并显示该 Work 的对话；右栏 `任务` 标签不再展示独立的 `< 任务详情` 页。原页面未改变时，成功启动的新任务也进入中栏对话。返回时恢复来源页、草稿、任务和面板状态。任务指令与补充指令（含 Chat `steer_work` 及其他客户端写入 `work_injections` 的指令，按 `GET /v1/works/:id/injections` 同步并展示逐条送达状态）靠右，执行过程与助手正文靠左。运行时底部允许补充指令、附件（中栏）和选区批注，结束后可另开任务。待审批、失败、未送达和需核对的工作区变更直接可见；工作目录、Boost 分流/轮次/待解决项、专员暂停/继续/停止/引导按钮、执行计划、用量与公开证据收进对话内默认收起的「执行详情」折叠条。右栏继续承载工作区、更改和审批。
+   - **任务工作区与权限边界**　Chat 与无绑定 Work 项目时派发的 Work 共用设备级权限设置（默认完全权限 `full_access`，具体权限在「设置 → 默认权限（Chat 与 Work）」修改）。在完全权限下，即使未绑定工作区（Work 的 cwd 仍为独立 `scratch` 目录），Chat、Work 以及 Boost 下的只读专员/核验员/规划员/综合员仍可通过绝对路径直接读取用户指定的宿主机目录（只读角色继续严格禁止写入，且受实时 `set_work_permission` 降级即时生效约束）。Chat 调用 `spawn_work` 始终继承设备级权限，模型不能通过 `permission_tier` 参数覆写用户设置或将“只读审查/不改文件”翻译成锁死读范围的沙箱 `read_only`；此类约束应写在 `constraints`/`prompt` 中。只有用户在「设置」中改为 `restricted` / `read_only`（或在新建 Work UI 手动单次覆盖、或使用 `/plan`）时，读写才收紧到工作区目录。
    - **等待审批**　只要运行中的任务有待处理请求，侧栏、近期任务、详情和任务对话就显示「等待审批」。Chat 中已核实的派发回执可直接定位子任务的审批。窄窗保留顶栏入口。Windows 托盘以圆点和数量提示，右键可进入审批队列，托盘不显示命令或文档内容。临时读取失败自动退避重试，允许手动刷新。审批必须由用户决定，客户端不重发决策，不因等待时间长自动放行或取消。
-   - **Token 统计**　用户在「设置」的「Token 统计」中切换「总 Token」和「输出 Token」，默认显示总量。切换只影响显示，不改变任务预算。Chat 与 Work 在输入框外侧下方单独列出实际用量与缓存命中的输入量，消息操作栏不重复显示。Chat 以最近一次回复为准，生成中可显示本次调用。Work 优先使用任务累计，只有查看期间的增量时明确标注。无数据时隐藏，缓存不重复计入总量。
+   - **Token 统计与上下文占用**　用户在「设置」的「Token 统计」中切换「总 Token」和「输出 Token」，默认显示总量。切换只影响显示，不改变任务预算。Chat 与 Work 在输入框外侧下方以数据库图标紧凑显示**当前对话框累计消耗**与缓存命中率（`<数值> tok · 缓存命中 <百分比>%`），不再显示「本次调用」或「查看期间」字样，悬停可查看精确输入/输出/缓存明细；无数据时隐藏，缓存不重复计入总量。Chat 与 Work 发送箭头左侧均显示矢量环形进度与百分比指示上下文占用（分别来自 Chat `ChatContextStats` 与 Work `WorkContextStats` / `ContextManager` 状态，上限默认 100,000 tokens），鼠标悬停弹出详情卡片（当前/上限、活跃消息、已压缩历史、缓存命中率与 80% 自动压缩阈值；Chat 提示可通过 `/compact` 自主压缩）。
    - **启动结果未确认**　桌面在当前进程内保留未确认的启动请求、原分支和幂等键。相同请求在原服务的幂等窗口内可复用原键。换服务、超出窗口、分支或任务设置发生变化时，先请用户核对任务列表。「已核对」只在本机确认，启动需要用户另行点击。等待回执期间修改的草稿继续保留。
    - **首次使用**　空白首页保持简洁。服务端确认没有启用的语言模型时，用户输入内容后可直接进入「设置模型」。此时保留 Chat 和 Work 各自的草稿，不创建空会话或启动任务。设置完成后由用户手动提交。加载中和读取失败分别处理，不能据此判定用户尚未配置模型。
 
 2. **主体对话流与精细交互**：
    - **连续阅读**　参考 Claude / Cowork 的流式阅读体验。合并同一回合的连续增量，优先复用已稳定的正文，只更新仍在增长的 Markdown 尾部。代码围栏、公式和表格尚未完整时保持可读，避免反复挤动已读内容。仅新片段柔和显现，高吞吐或减少动态时直接显示。用户上翻时保留阅读位置，回到底部才继续自动跟随。中断和失败保留已收到的内容，明确区分中止、失败与完成。
    - **流式输出与工具追踪**：支持流式文本、折叠式工具调用回执与来源内联引用（参考视频 Kyoto 原语：顶部来源池圆点弧线飞入正文展开内联引用胶囊 + 句子按来源珍珠柔光显影后沉淀为墨黑）；
-   - **调用记录**　Chat 按回合归并工具回执，Work 在相邻正文和补充指令之间合并连续操作，默认只显示一行中文摘要。展开可核对各步骤、次数与实际耗时，失败和待审批在收起时仍可见。通过 Work 历史接口按需向前或向后翻页，翻阅和选取原文时保持位置。重连时即使仅收到结束事件，也显示已确认的结果。停止或失败后，在当前分支临时保留已收到的正文和回执，缺少结果的调用标为「结果未确认」。开始下一轮或离开当前分支时清理，不把未完成的回答写进历史。Work 详情展示本次查看期间最近八条工具结果。任务结束后，以服务保存的次数为准，不将实时回执重复计入总数。
-   - **思考过程可见性（2026-12-26）**　仅当 API 明确返回可展示的思考文本或摘要时，Chat 回合和所选 Work 的主执行者才显示默认收起的「思考」。有内容后可随时展开或收回。空片段、签名、密文、内部推理和仅有计数的响应均不生成入口。不从正文猜测或拼接隐藏内容。桌面仅在对应分支或任务内存中保留收到的 `agent_reasoning_delta`，不把专员片段混入主回复。服务端只向当前订阅者广播原文，回放环仅留带作用域和序号的空标记。重连遇到匹配的标记时只发 `resync_required`，其他项目和会话的回放不受影响。实时新节点不存原文，旧节点读取时也不返回 `reasoning_text`。禁止把实时推理原文写入事件表、日志、诊断、附件或 Thinking Threads。思考线只从 `/v1/thinking-threads` 读取，客户端也不接触 Host 内部的 `ReasoningTree`。**例外（仅限外部历史导入归档）**：通过 `openo1 import-openai` 导入的 OpenAI ChatGPT 历史 `thoughts` / `reasoning_recap` 节点不写入 `chat_nodes.reasoning_text`，而是折叠归档为不可变的 `ArtifactStore` JSON blob（`kind = "imported_reasoning_archive"`），仅通过 `chat_nodes.metadata_json.imported_reasoning` 指针保留，与实时推理链路严格隔离。
+   - **调用记录**　Chat 按回合归并连续工具回执与夹杂的简短过程备注为单个 episode（共享稳定键 `chat-episode/{turn_id}/{episode_idx}`，避免流式到落盘之间闪烁或折叠丢失）；流式期间尚未确认的短平过程文本保持低强调实时状态胶囊（`motion::status_text` + 等宽数字），仅在确认无后续工具或转为结构化内容时升级为正文，若随后出现工具调用则原地并入该 episode。`Kind::WebSearch`（搜索）与 `Kind::WebFetch`（打开网页）拆开呈现，标记重复查询，并区分 `read_tool_output`（已读全文）与 `read_file`（读取文件）。默认展开为「证据视图」（查询标签含结果数/域名/重复标记、缩进网页卡片、去重灰色备注），次级提供「原始调用」切换以查看完整参数/输出预览；失败、待审批与「结果未确认」在收起态仍保持标题外显可见。Work 侧识别可选 `"r": "note"` 角色（及历史夹在动作间的短平备注）并合并连续非里程碑动作。实时查询类工具（如 `inspect_work`、`read_tool_output`、`memory_recall`、`save_explicit_memory`、`ask_user`、`set_work_permission`）不存档输出预览，展开时提示「实时查询结果不存档预览」；`inspect_work` 对运行中任务读取内存实时 `phase` 与 `usage`。通过 Work 历史接口按需向前或向后翻页，翻阅和选取原文时保持位置。重连时即使仅收到结束事件，也显示已确认的结果。停止或失败后，在当前分支临时保留已收到的正文和回执，缺少结果的调用标为「结果未确认」。开始下一轮或离开当前分支时清理，不把未完成的回答写进历史。执行详情折叠条展示本次查看期间最近八条工具结果。任务结束后，以服务保存的次数为准，不将实时回执重复计入总数。
+   - **耗时展示（已思考 / 已工作）**　Chat 回合开始后（观察到 `TurnStarted`），在该条助手消息**上方**按整秒实时显示 `思考中 x 秒`（等宽数字、按整秒边界精确唤醒刷新，不 60fps 空转；有公开思考折叠块时标题直接升级为 `思考中 x 秒` 且底部不重复显示「正在思考…」）。模型返回回复后无缝升级为 `已思考 xxx`（流式 `TurnComplete` 到持久化节点之间无缝衔接）。`chat_nodes.metadata.thinking_ms` 仅写入标量毫秒耗时，绝不落盘任何推理原文；后台 `work_report` 不写入。Work 任务完成后（`Completed`），在最终消息**上方**显示 `已工作 xxx`（单调时钟 `Instant` 跨暂停/恢复累加并写入 `works.result.worked_ms`，底部状态栏不再重复「用时 xxx」；`Failed` / `Cancelled` 仍保留底部用时）。
+   - **思考过程可见性（2026-12-28 更新）**　仅当 API 明确返回可展示的思考文本或摘要时，Chat 回合和所选 Work 的主执行者才显示默认收起的「思考」。有内容后可随时展开或收回。空片段、签名、密文、内部推理和仅有计数的响应均不生成入口。不从正文猜测或拼接隐藏内容。**允许公开思考链持久化与回放（临时聊天除外）**：非临时 Chat 在助手节点落库时保存单轮最多 256 KiB 的公开思考文本至 `chat_nodes.reasoning_text` 并在重启/切分支后回显；非临时 Work 在每步结束后写入一条 `agent_reasoning` 事件至 `event_log` 并通过 `work_history` 以 `reasoning` 类型回放；服务端 SSE 回放环为非临时会话/任务保留 `agent_reasoning_delta` 以避免迟开丢前缀，临时聊天仍严格保持仅直播且不落盘。禁止把专员片段、签名或密文写入公开思考链，思考线仍只从 `/v1/thinking-threads` 读取。桌面为最多 4 个活跃 Work 保留有界内存缓存槽（思考文本合计 ≤ 1 MiB），同时缓存 `plan`、`live_usage`、`context_stats` 与 `active_tools`。外部导入历史 `thoughts` / `reasoning_recap` 继续沿用 `ArtifactStore` 归档指针。
    - **思考来源与归属**　Responses 读取公开的 `summary_text`，同一段的增量和完成快照只展示一次。Chat Completions 可以读取公开的 `reasoning_details` 摘要或文本，以及字符串形式的 `reasoning_content` 或 `reasoning`，一次模型响应只采用一种表示。Chat、Standard 和 Boost 单人执行时实时显示，工具调用前后的内容分段。Boost 委派只显示最终综合模型随获准答复返回的公开思考，交付检查通过后才发送。丢弃被撤回、替换或驳回的草稿片段，规划、专员和核验过程不混入最终思考。
-   - **任务切换**　任务刚创建时先核对返回的任务、项目、父会话及执行者，再展示先到的片段。临时切到 Chat 再返回原任务可继续查看已收到的思考，换任务、删除所属会话或任务、更换服务时清除。正式的父会话汇报只在 Chat 中出现一次。
+   - **Work 面板、权限与终端（2026-12-28 更新）**　Work 输入栏采用与 Chat 一致的 34×34 圆角箭头发送按钮，左侧为环状上下文占用 `WorkContextStats`，权限控件紧随回形针附件图标右侧；没有输入框时不保留权限控件。工作面板顶栏提供左右互换符号（窄窗抽屉态隐藏），可将工作面板中置在侧栏与对话框之间并跨重启记忆偏好；顶部 `Chat / Work` 切换器始终居中于对话框（`stage`）本身。工作区、编辑、预览、画布移除多余说明文案与「新建网页」入口。终端页保留入口按键，移除「本机 / Agent 记录」切换、独立空态加载框与无关说明文字，进入终端自动启动本机 Shell（Windows 下为 PowerShell）；Agent 命令记录迁移至 Work 的「执行详情」折叠区。Work 对话流末尾实时展示活跃工具调用（Key 含 `(worker_id, call_id)`）、安全摘要与耗时，状态栏显示运行总耗时与当前进行中计划步骤，`plan_update` 历史投影保留精简步骤与说明，后台运行期间每 5 秒或阶段变化同步 `works` 主表。
+   - **自动修正中/英文句号（2026-12-29 新增）**　「设置」中新增「自动修正中/英文句号」开关（存入 `desktop-display.json`，默认开启），仅作用于 Chat 与 Work 补充指令输入框，发送前绝不篡改文本。在非 IME 组合态、单字符人工键入且光标不处于多行代码围栏或行内反引号内时，通过 `TextEdit::amend_text` 就地修正：（1）`[a-zA-Z0-9]。[a-zA-Z0-9]` 后继输入时将 `。` 转为 `.`；（2）行首有序列表 `^[ \t]*\d+。 ` 将 `。` 转为 `.`；（3）纯 ASCII 且含至少 2 个英文字母词的句子末尾输入 `。` 时当场转为 `.`（单个英文词保持 `。`）。粘贴与撤销/重做一律跳过，撤销一次自动转换后在同一位置豁免以防反复纠错。
+   - **Dream 调度保护（2026-12-28 更新）**　Dream 默认单次输出上限提高到 8192（容量上限 16384），并在截断报错时保留/估算消耗计入日预算。调度器增加失败指数退避（5m → 15m → 1h → 6h，连续失败 5 次暂停直至改配置、有新待整理回合或手动触发）、`budget_capped` 当日冷却、`nightly` 失败当日冷却以及活跃 Work 期间跳过自动 `idle` 触发；后台自动失败不再弹出错误 Toast。
+   - **任务切换**　任务刚创建时先核对返回的任务、项目、父会话及执行者，再展示先到的片段。最多 4 个活跃任务在内存槽位中保留思考前缀、`plan`、`live_usage`、`context_stats` 与 `active_tools`，迟开或临时切走再返回可延续显示；换任务或重启后可从 `work_history` 完整回放已持久化的 `agent_reasoning` 与计划步骤。正式的父会话汇报只在 Chat 中出现一次。
    - **断线恢复**　收到 `resync_required` 后保留实时订阅，在有界队列中暂存后续事件。快照全部验证通过后，一次提交视图、守护进程标识和游标，再处理队列。切换对象或进程时丢弃过期响应。会话树的 `streaming_turn_start_seq` 是已确认的回合开始序号。快照超前时等待对应开始事件，无法确认归属的思考片段不得拼入另一回合。Work 续跑可能复用回合 ID，发生缺口时不能仅凭相同 ID 合并两段思考。
    - **大视图降级**　桌面读取单个 JSON 响应上限为 10 MiB。恢复时仅会话树、大纲、消息窗口、Work 列表或详情、Diff 明确超限才允许局部降级。先缩小 Work 列表单页并告知用户，单条仍超限或详情超限时保留任务身份、草稿及原因，停用依赖缺失数据的操作。保留会话及原分支草稿，清除未核实的分支。超大 Diff 清除审阅及强制确认，停用续跑和回滚。审批及租约继续恢复。普通网络、解析和归属错误仍须整组重试。
-   - **思考的临时缓存**　桌面每回合最多保留 256 KiB，按 UTF-8 字符边界截断。当前 Chat 分支已结束回合最多缓存 32 条，合计文本分配不超过 1 MiB，先淘汰最早的回合。Work 仅保留最近选中的一个任务。片段缺失提示「仅收到部分思考内容」，显示截断时单独说明原因。缓存不限制模型运行轮数，不发起额外请求补拉。
+   - **思考的临时缓存**　桌面每回合最多保留 256 KiB，按 UTF-8 字符边界截断。当前 Chat 分支已结束回合最多缓存 32 条，合计文本分配不超过 1 MiB，先淘汰最早的回合。最多 4 个活跃 Work 保留内存缓存槽（思考文本合计 ≤ 1 MiB），已持久化内容可跨重启回放。显示截断时提示「思考过程不完整（已达到显示上限）」，连接中断时提示「连接中断，仅收到部分思考内容」，无可见内容且中途接入时提示「从当前步骤开始接收」。缓存不限制模型运行轮数。
    - **原生智能 UI 与精准图文混排**：实时高效渲染简单演示代码与交互函数；支持将图片（生图/搜图/用户发送/资料空间）精准嵌入正文段落或 Agent 编写编译的页面；
    - **Emoji 约定标记与表情回应**：Agent 可按系统提示词约定标记在文本内自然插入 Emoji；同时支持 Agent **直接对用户的某条消息贴 Emoji 回应（Reactions）**（无论大拇指 👍 还是大便 💩 皆可，由真实互动语境自然触发）；
    - **引用、批注与回复**　选中助手回复、编辑稿、本机终端或 Agent 命令记录中的文字，浮出「加入 Chat / 加入 Work」「批注」「回复」和复制操作。划选、取消和复制都不改动草稿。用户可以连续选择多处，逐条填写多行批注或回复，核对来源、定位原文、移除单条，最后按所选发送键或点击发送按钮一起发送。
@@ -284,12 +289,12 @@ OpenO1 底层参考 **DSH（Host / Client 双 Surface）** 与 **Cordis（Spatio
 
 ### 3.4 右侧工作面板（Right Panel）
 
-右栏有任务、更改、审批与工作区四个标签。工作区内可切换目录、搜索、编辑、预览和终端。完整目标还包括 IDE 与 Canvas 分屏对照。
+右栏有任务、更改、审批、工作区与画布（`Canvas`）五个标签（窄窗 `width < 444` 紧凑图标化）。工作区内可切换目录、搜索、编辑、预览和终端。`画布` 标签协同 `show_in_panel` 的 `busy()` 防抢焦点守卫，渲染受控 OpenUI Lang（`openo1-openui` 纯 Rust 原生内核，零 JS 执行），并支持基于 `(doc_revision, component_id, expected_slice_hash)` CAS 校验的视觉批注 → Edit Mode 原子合并。完整目标还包括完整 IDE 与更丰富的网页分屏标注。
 
-1. **后台 Work / Subagent 实时追踪面板**：
-   - 用户手动启动任务后留在 Work，右栏打开该任务。若用户已切换页面或修改草稿，迟到的回执不能抢回焦点。任务可在后台继续运行。
-   - 任务面板显示实际档位、阶段、指令、用量、执行者和公开证据，支持中断、纠偏与追加附件。可在当前普通会话及整个 Work 项目或全部任务间切换。追加文本由运行时按工件 ID 核验和读取，在下一轮交给执行者。
-   - 严格遵守 Host/Client 边界：只展示高层进展与可公开证据，不直接裸露内部 `ReasoningTree` 搜索垃圾。
+1. **后台 Work / Subagent 右栏面板**：
+   - 用户手动启动任务后留在 Work，中栏打开该任务对话。若用户已切换页面或修改草稿，迟到的回执不能抢回焦点。任务可在后台继续运行。
+   - 右栏 `任务` 标签在非中栏任务对话状态下不再显示 `< 任务详情` 页：当前范围只有 1 条任务时直接进入该任务对话内容；有多条任务线程时，按 **运行中**、**已完成** 与 **已暂停 / 未完成** 分组展开条目（仿左侧聊天列表交互，点击进入对应对话，对话顶栏仅在多条任务时显示返回列表按钮）。当 `Screen::Work` 中栏已打开任务对话时，右栏 `任务` 标签显示任务切换列表，避免左右重复渲染同一份对话。
+   - 补充指令状态与停止原因严格去重（`stop_reason` 单独展示，不再重复写入 `gaps`），补充指令区块以分隔线隔开。严格遵守 Host/Client 边界：只展示高层进展与可公开证据，不直接裸露内部 `ReasoningTree` 搜索垃圾。
 2. **修改对比（Diff）面板**：
    - 集中展示文件、代码、网页、文档变更前后差异。当前 API 支持按文件或整组回滚，逐 hunk 采纳、拒绝与按轮次回滚仍待对应协议。
    - **文件归属**　`apply_patch` 在写入线程持锁期间记录真实前后内容。合并隔离工作树时，在主工作区锁内记录涉及的文件。同一路径连续写入必须能用完整摘要首尾相接，恢复原貌时从净变更中移除。用户或其他 Work 后续编辑的内容不得替换已记录的写后摘要。空文件与文件不存在分别表示。
@@ -342,7 +347,7 @@ OpenO1 底层参考 **DSH（Host / Client 双 Surface）** 与 **Cordis（Spatio
    - **项目读取失败**　关联项目的 Chat 必须取得正确类型的项目设置。项目缺失或读取失败时中止本轮，保留已接收的用户消息并提示重试。
    - **Work 工具结果恢复**　Standard 与 Boost Solo 可按本任务的原始回执查找并分段读取已归档的文本。上下文压缩后可翻页找回回执，重启续跑先核对检查点和有效权限。执行权限收紧或旧检查点缺少权限依据时，保留已有历史和审计回执，不再开放此前回执背后的原文。缺失、损坏或不匹配的归档明确报错，不自动重跑工具。每次续读计入调用次数，不产生可递归续读的原文副本。项目记忆仍通过本项目的记忆工具查询。
    - **汇报工具权限**　主动汇报仅用只读 `inspect_work` 核对本批子任务。日常 Chat 可查看、纠偏、调整权限或取消原派发会话及项目归属仍匹配、来源节点仍在可见分支上的任务。后台汇报不触发新任务、项目写入、记忆保存或审批。用户输入期间保留未读通知，稍后重新核对。
-   - Chat 保留策略允许的联网、数学和会话工具。用户显式拖入的附件可供本轮参考，Chat 项目不授予本机目录、文件工具或主机命令权限。
+   - Chat 保留策略允许的联网、数学和会话工具。Chat 与 Work 享有等价的本机目录与文件读写权利（按设备权限档位执行，默认 `full_access`，仍受安全边界约束）；主机命令、浏览器与电脑操控仍由 Work 承担。用户显式拖入的附件可供本轮参考。
    - 需要在工作目录执行的任务从 Work 项目启动。普通 Chat 可通过 `spawn_work` 派发后台任务，派发本身不会把 Chat 项目转成 Work 授权。
    - **文档问答与派发**　概括、翻译和解答已上传文本优先由 Chat 直接完成。确需派发或补充任务时，只能转交本轮用户已明确附加、校验通过且被该任务选中的文本。同名文件、历史工件和本机路径不能替代本轮附件。Work 在独立临时目录中优先使用已提供的内容，缺少项目文件时请用户提供文件或选择 Work 项目。查找和读取优先使用当前有权调用的目录、检索和读文件工具。执行命令前依据实际终端及原有权限规则判断是否需要审批。
    - **任务进度查询**　Chat 查询已获授权的子任务时能区分「运行中」和「等待审批」，看到待审批数量。等待时引导用户检查审批，避免反复查询。工具不向模型提供审批编号、决策入口或待批命令。
@@ -420,10 +425,11 @@ flowchart LR
   - **逐节点 `dream_state` 精准消费**：在 `chat_nodes` 上维护 `dream_state ('pending' | 'digested' | 'skipped')`（取代容易漏掉平行分支的单一全局时间戳水位线），仅批量消费 `active` 活跃分支上的可见未撤回节点，在同事务内原子标记 `digested`；
   - **用户主权 100% 胜出（CAS 乐观锁 + 单飞互斥）**：Dream 进程全机单飞互斥；全部写入走 `WHERE id = ? AND version = ? AND user_locked = 0` 乐观锁，绝不覆盖用户手动锁定或刚编辑过的记忆与标题，并完整记录 `dream_runs` 变更日志供追溯与撤销。
 - **四大核心职责**：
-  1. **三层被动记忆提纯与双层索引构建**：压缩提炼短/中/长期记忆，产出极紧凑缩略提示词并绑定可由 `memory_recall` 并行回查的原文寻址标记；
+  1. **三层被动记忆提纯与双层索引构建**：压缩提炼短/中/长期记忆，产出极紧凑缩略提示词并绑定可由 `memory_recall` 并行回查的原文寻址标记；严格守住归因边界（助手建议/拆解/推断与未经用户转述的外部工具输出绝不视作用户事实）、确认层级校准（单次提及不升级成长期偏好、整体肯定不扩写成细节确认、临时任务不入长期记忆）及反迎合护栏（严禁归档要求盲目附和或停止质疑的偏好）；
   2. **织网与思考线更新**：将新对话接入关联聊天记忆网，并低成本增量续写各主题思想演化思考线；
   3. **Chat 标题动态演化**：每次有效对话后自动重拟或微调未锁定 Chat 的侧边栏标题，使其始终准确反映该会话真实落脚点；
   4. **全来源图片自动备注与去重**：统一扫描生图模型生成图、Agent 网页搜图、用户发送图与资料空间入库图，调用 DeepSeek 视觉能力自动生成精准语义备注，并基于内容哈希 + 感知相似度完成去重归并。
+- **实时主动记忆归因**：Chat `save_explicit_memory` 支持可选 `attribution`（`user_stated` / `user_confirmed_choice` / `explicit_remember`）与 `scope`（`long_term` / `current_task`，拒绝将 `current_task` 写入长期 L-A2），并在 Zone 1 快照头部注入静态使用纪律行，保持 Prefix-Cache 稳定。
 
 ### 4.4 原生智能 UI 与全来源精准插图
 
@@ -437,7 +443,7 @@ flowchart LR
 3. **互动求知工作流与深处沉淀**：
    - 当用户对某个知识产生兴趣 -> Chat 主动寻找合适素材与图片 -> 用智能 UI 编写并编译可交互演示页面生动讲解（是否结合苏格拉底式反问或交互小实验由模型自主判断）-> 产出的高价值交互网页自动**加标注并沉入资料空间深处**，由 Agent 自动命名打标，方便后续其他对话或 Agent 检索调用。
 
-**前端协议依赖**：本节定义的是能力方向。当前 [`API_V1.md`](./API_V1.md) 尚未定义受控 UI 描述、增量更新、用户事件回传与恢复协议。协议批准前，客户端不得自行发明 wire payload 或执行 Agent 输出的任意代码；该能力的前端接入依赖单独确认结构化协议。
+**前端协议现状（2026-12-28）**：OpenUI Lang 受控协议（`crates/openui` / `openo1-openui`、SQLite `v14` `openui_documents` 双轨表、`/v1/openui/*` 端点、`PanelContent::OpenUi`、`open_ui_updated`/`open_ui_state_changed` 事件与 Rune 原生渲染器）已落地并同步至 [`API_V1.md`](./API_V1.md) 与 [`FRONTEND_SPEC.md`](./FRONTEND_SPEC.md)。默认运行于 `read_only` 模式（禁 `Mutation`/`@Run`、字面量只读 `Query` 白名单、拒接 `]]>openui:scripts` 与 `openui-js`）；`ui_load_schema` 懒加载工具按需交付 `LibrarySpec`，保护常规对话 zero-system 与 Prefix Cache。真机端到端视觉交互与 `rune-kit/math`/`mermaid` 构建内存峰值仍待实测。
 
 ---
 
@@ -461,8 +467,9 @@ flowchart LR
     - **Chat 优先快速通道**：网络限流池与 SQLite 只读池均保留交互快速槽给 Chat，防止后台并行的 Work 挤占日常对话响应。
 3. **执行档位、思考强度与任务预算**
    - **思考强度**　调节单次推理深度，独立于执行档位和整项任务的预算。
-   - **执行档位**　Work 可选择 Standard 或 Boost。
+   - **执行档位**　Work 可选择 Standard、Boost 或 Dynamic Workflow（Pro 保持锁定）。
       - `Standard` 为单 Agent 常规执行，默认持续运行至完成或明确停止。收尾需检查已受理的补充要求。续跑沿用任务已保存的执行约束，并遵守项目当前权限。工具回执进入任务记录和父会话通知。首次没有档位偏好时使用 Standard。它不改变模型供应商，也不自动扩大权限。
+      - `Dynamic Workflow`（协议值 `workflow`，SQLite 迁移 `v13_workflow_execution_tier`）为独立的确定性多代理脚本编排模式，直接在 Work 启动菜单与「设置 → Work 执行模式」中可选（旧服务未声明 `work_dynamic_workflow` 时提示更新）。主代理跳过启发式分流、默认将多代理编排视为已授权，优先调用内置 `workflow` 工具运行纯 JavaScript 编排脚本（或内置 `deep-research`、`review-changes`），子代理并发上限受设置页 `work_max_concurrent_agents`（1–256）实时约束并支持 `journal.jsonl` 位置式断点续跑，权限上限与父 Work 严格一致。
       - **单 Agent 停止与恢复**　Standard 与 Boost Solo 在取消、模型异常或达到显式限制时，用中文记录停止原因和剩余问题。工具阶段的中间答复、被纠偏替代的答复不能作为最终摘要。检查点增量保存历史、回执和写入记录，定期保存完整基线。恢复前验证检查点链，沿用累计用量和已执行轮数。最终检查点失败时明确提示，不能承诺本次进度已保存。
       - `Boost` 默认按完整请求自动分流。简单解释和专长范围外的请求走 Solo，沿用 Standard 单 Agent 循环并保留 Boost 档位。其余任务由一名实施、调查或数学证明专员完整负责，跳过独立规划。桌面选中 Boost 后可再次展开档位菜单手选处理方式，API 和 CLI 也可指定。任务原文、派发背景、项目记忆、验收项与后续纠偏分别传递。
       - 只有普通 Boost 委派的专员使用[按任务与轮次调整的采样参数](./MODEL_REASONING.md#boost-专员如何按任务调节采样)。编码、核对、证明和返修偏向稳定，开放调研允许更多候选。角色温度留空时自动适配，手填数值（含 0）停用整组自动值。按接口、端点、模型及实际思考强度筛选温度、`top_k` 或 `top_p`。保留已选模型、思考强度、常驻工具和权限边界。
@@ -483,9 +490,16 @@ flowchart LR
     - **恢复写入**　续跑取已保存权限与当前权限的交集。回滚取得工作区锁后再次核对授权，当前禁止写入时返回 `409 work_workspace_write_disabled`。允许漂移与强制回滚均不能跳过授权。桌面清除失效的操作确认，保留历史和 Diff。正在运行的任务可独立调整权限，详见 §6.4。
     - 守护进程关闭时先停止接收新的 Chat 回合、Work 和 Dream 任务，发出取消信号并解除挂起审批。等待已接收的操作和结果回调完成收尾，再关闭 SQLite。
 
-### 5.2 显式工作流与独立核验
+### 5.2 显式工作流、Work 动态工作流与独立核验
 
-- **工作流定义**　`WorkflowRegistry` 和 `RoleRegistry` 保存版本化的工作流与角色。通过 `WorkflowInvocation` 显式调用时可组合调查、分析、设计、实施、验证和综合步骤，支持条件分支、循环与嵌套调用。
+- **显式工作流定义（JSON DAG）**　`WorkflowRegistry` 和 `RoleRegistry` 保存版本化的工作流与角色。通过 `WorkflowInvocation` 显式调用时可组合调查、分析、设计、实施、验证和综合步骤，支持条件分支、循环与嵌套调用。
+- **Work 内置动态工作流（`workflow` 工具）**　`Standard`、`Boost` Solo 与 `Boost` 专员内置纯 Rust 确定性动态工作流运行时（零外部 Node/Bun 依赖）；`Verifier`、`AdversarialCritic`、`Synthesizer` 与子代理不暴露 `workflow` 工具，避免递归炸弹或绕过独立核验。
+  - **脚本与沙箱**　脚本须以纯字面量 `export const meta = { name, description, whenToUse?, phases? }` 开头，拒绝控制/不可见隐藏字符、`with`、`import()`、`await using`、`super` 成员写（含下标与自增/自减）、正文中多余 `export`、超过 1,000 个参数、`Math.random()` / `Math['random']()`、`Date.now()` / `Date['now']()`、`new Date()` 及 `__wRg$` 保留前缀；内建 500,000 步上限与每 16 次循环检查一次的 30 秒非让出超时保护，并在退出/出错时立即取消所有未 await 的遗留子代理任务。`workflow` 工具每次仅接受 `script`、`name` 或 `scriptPath` 之一；失败或取消时工具结果标记 `success: false`。支持 `args`、`budget`（`total` / `spent()` / `remaining()`，计入父 Work 累计消耗；达上限抛出 `WorkflowBudgetExceededError` 并允许在途子代理完成）、`phase(title)`、`log(msg)`、`agent(prompt, opts?)`、`pipeline(items, s1, s2, ...)`（逐项流水线，无阶段 barrier）、`parallel(thunks)`（函数数组 barrier，单项失败返回 `null`；取消信号统一向上传播）与限一层嵌套的 `workflow(nameOrRef, args?)`。单次运行生命周期最多派生 1,000 个子代理，单次 `parallel()` / `pipeline()` 最多 256 项，日志上限 1,000 条，工具输出预览截断 8,000 字符（完整结果写入 `result.json`）。
+  - **内置工作流**　提供 `deep-research`（`Scope → pipeline(Search → URL 去重 → Fetch+Extract) → 3 票对抗核验 → Synthesize`，2 票反驳即剔除，综合失败时降级返回已核验 claims）与 `review-changes`（多维度并发评审 + 独立对抗核验）。
+  - **结构化输出与隔离**　`agent({ schema })` 校验根对象 JSON Schema（拒绝空 `enum` 与不可满足约束）并注册 `structured_output` 工具（已接受后拒绝重复/并发覆盖或误计失败）；未调用或校验失败提前结束时按真实原因追加一次纠正提示，校验失败最多重试 3 次。`opts.isolation: "worktree"` 复用 `WorkspaceLeaseManager` 在临时 Git 工作树内执行并异步回传 `git diff --stat` 与 untracked 新文件摘要后释放。禁读工作区或无目录任务时，`scriptPath` 不得读取工作区文件（仅允许本 Work 的 `workflows/` 目录且先验文件大小上限与硬链接/符号链接）。所有子代理严格继承父 Work 的实时 `SessionApprovals`、`CapabilityPolicy`（含 `ReadOnly` 禁 Shell 及项目 `work_project_policy` 约束）与 `SandboxPolicy` 交集，不得越权或访问全局个人记忆；子代理用量仅由 `run_turn_with_hooks` 上报一次（避免重复计数），`Boost` 编排循环在各阶段推进后同步父用量基线，并完整汇总入检查点与中止/完成结果。`workflow` 容器工具本身不二次弹审批，子代理调用具体工具仍走现有 `ApprovalBroker` 审批链。暂不支持云端 `isolation: "remote"`。
+  - **位置式续跑缓存（`journal.jsonl`）**　每次运行在 `<work_runtime_dir>/workflows/<run_id>/` 下持久化 `script.js`、`journal.jsonl` 与 `result.json`。通过层级确定性调用键（如 `0`、`1/par[0]/0`、`2/pipe[1]/s[0]/0`）按规范位置序而非完成到达序回放；建目录前逐级校验并拒绝符号链接、Windows Junction/重解析点、硬链接与重定向路径，`script.js` 写失败直接报错、`result.json` 写失败显式回报而不伪造路径，拒绝未闭合 `restoring` 的残损日志、自动修复损坏尾行并保留原始元数据。传入 `resumeFromRunId` 时按最长未变前缀回放已完成结果，首个失败、缺失（新增调用）或输入哈希变化的调用及其后重新执行。
+  - **脚本化工具编排原语（P3，已落地）**　在纯 Rust JS 沙箱内开放受控宿主工具直连 `tools.<name>(args)` 与排序元数据目录 `ALL_TOOLS`（排除 `workflow` 自身防递归；所有调用完整穿过 `ToolOrchestrator`、`ResourceCoordinator` 与审批门禁，绝不绕过沙箱）；支持首行编译指示 `// @exec: { "yield_time_ms": ..., "max_output_tokens": ... }`（超限按 UTF-8 边界截断并归档至 `ArtifactStore` / `output.txt`，超时提前让出并返回 `cell_id`）；支持 Work 作用域、拒绝敏感键名、原子落盘的 `store(key, value)` / `load(key)`（1 MiB 上限）；支持增量等待原语 `wait(cell_id, timeout_ms?)` 拉取新增日志与终态结果。
+  - **同时运行的 Agent 上限（`work_max_concurrent_agents`）**　设置页「Work 默认配置」支持直接输入 `1–256` 纯数字整数设定上限（占位符提示 `自动（1–256）`，空闲态不在选项下方显示静态说明文字；留空/恢复自动则按 CPU 核数推导，默认钳制在 `1–16`）。设置写入本机 `desktop-display.json` 并通过单通道 FIFO 队列调用 `PUT /v1/settings` 同步至守护进程（服务端严格校验 `1–256` 或 `null`，其余返回 `400 invalid_argument`；离线编辑保留 `work_max_concurrent_agents_pending_sync` 标记并等待异步落盘完成后回报本地状态，重连或进入设置页时优先推送本地待同步变更，无待同步变更且在线时才从 `GET /v1/settings` 刷新外部变更，状态文案按发生时刻的同步/本机保存结果固定），实时热更新 `WorkManager` 共享的可调整 `ConcurrencyGate`；调低上限不杀死在途子代理，新派发会等待至在途数低于新上限，调高上限立即唤醒等待任务。显式 JSON 工作流与 `Pro` 分支（含续跑）并发宽度同步受该上限约束。
 - **整组接纳**　先核对同组所有输出、证据和角色权限，再合并并提交共享状态。任一项无效时，同组其他结果不能单独推进阶段。已写入磁盘的变更保留真实回执，必要时转人工审阅。
 - **验证依据**　工具执行回执由运行时签发。独立核验者依据本轮证据和工作区指纹判断结果，不能批准自己生成的结论。数学任务分别标明形式证明、符号恒等式与数值样本。数值样本可用于构造反例，不能代替证明。
 
@@ -495,10 +509,24 @@ flowchart LR
 
 ### 6.1 资料空间（Knowledge & Asset Space）
 
-- **全通道零摩擦喂养**：
+- **全通道零摩擦喂养与方案 A 存储策略（临时聊天除外）**：
+  - 默认策略为 **智能（方案 A）**：`≤ 1 MiB` 的附件、未保存草稿、截图及临时编辑缓冲进入不可变 SHA-256 托管副本（`managed_blob`）；`> 1 MiB` 且磁盘未修改的本地文件默认登记为仅引用（`external_ref`），避免双份磁盘占用并跳过 64 MiB 编辑器预读。设置页提供三档切换：`智能` / `始终托管副本` / `始终仅引用`（`PUT /v1/library/storage-policy`）。
+  - 底层引入 **SQLite v12** 解耦表：`artifacts` 保持纯不可变 SHA-256 CAS，不写入单值来源字段；`external_file_refs` 按 `(volume_guid_path, file_id_128, byte_len, mtime_ns)` 去重并维护 Windows `FileId` 优先的四层定位状态机（云端占位符 `FILE_FLAG_NO_RECALL` 防护 → L0 `canonical_path` 先比 `file_id_128` → L1 `OpenFileById` on `\\?\Volume{GUID}\` 并过滤 `$Recycle.Bin` → L2 有界优先级尺寸优先扫描（项目根目录 / Desktop / Documents / Downloads）→ L3 缺失/回收站/离线卷回退 `fallback_artifact_id` 或手动重定位）。Chat 通过轻量 `PatchObserver` 将 `apply_patch` 修改的外部引用标记为 `modified_by_agent`，与用户外部修改区分。不使用 NTFS 硬链接作为 CAS 存储。
+  - **临时聊天不入库**：临时聊天附件维持仅本轮内联、不上传、不入资料库、不写入 `composer_drafts` / `chat_turns` / `external_file_refs` / `library_entries`。
   - 支持将本地 PDF、代码仓库、文档、图片、网页链接**直接批量拖拽入窗口**；
   - 支持在右侧**纯正 IDE** 中直接编写个人笔记/资料并归档入库；
   - 支持通过**内置浏览器剪藏**与**全局快速截图**一键送入资料空间。
+- **崩溃恢复与作用域附件分页（SQLite v12）**：
+  - **附件即落盘草稿**：普通会话拖拽/添加附件时立即持久化 `composer_drafts`（关联未保存编辑稿 `editor_draft_key`），发送成功后清理；临时聊天严格排除。
+  - **Chat 回合恢复**：发送消息在同一事务内写入 `user_node` 与 `chat_turns`（绝不持久化思考文本）；启动时 `chat_engine.recover_on_startup()` 将 `pending`/`streaming` 标记为 `interrupted`，桌面展示「继续生成」并从原 `user_node` 续跑（不重复创建用户气泡）。
+  - **Work 附件与三态补充指令**：`work_attachments` 与 `create_running_work` 同事务写入；`boost/engine.rs` 的初始 `persist_step(0)` 失败时不再静默吞掉；`work_injections` 采用 `queued → in_context → delivered` 三态并在 `Standard` 单 Agent 与 `Boost`/`Pro`/`Workflow` 编排模式下统一通过检查点 `consumed_injection_ids`（旧检查点以 `#[serde(default)]` 兼容）与 `injection_observer` 实现崩溃恢复去重。
+  - **有界内联与 `read_attachment` 分页**：`attachment_text` 支持广义文本 MIME（`text/*`、`application/json`、`xml`、`javascript`、`image/svg+xml` 等），单文件 ≤ 64 KiB、单轮 ≤ 128 KiB 内联，超限仅输出紧凑句柄与 4 KiB UTF-8 安全预览；Chat（限可见祖先链）与 Work（限当前任务绑定附件/注入）共用作用域 `read_attachment(ref_id, byte_offset, limit)` 工具（`archive_output() = false`）。
+  - **上传与 MIME 修正**：原始上传通过 `X-Artifact-Encoding: raw` / `?encoding=raw` 与 Base64 JSON 封包解耦（修复 `.json` 上传冲突），并将嗅探头扩展至 512 字节且容忍 UTF-8 多字节尾截断；缺失元数据时不再硬编码为 `image/png`。
+- **资料库浏览、管理与空间回收（v2 / SQLite v15 基线）**：
+  - `library_entries` 实行**「仅保留最新」**：不可变 SHA-256 `artifacts` CAS 与历史 `chat_nodes` 引用保持完整不断链，仅去重/覆写逻辑同一文件的旧资料库条目（强键 `(source_volume_guid, source_file_id_128)` → 规范化本机路径 `source_path_norm`（直接存本机 SQLite，兼容原子保存更换 `FileId`），弱回退键 `(project_id, base_mime, lower(trim(display_name)))` 仅用于无路径/历史条目，避免不同目录同名文件误撞）；重复上传旧字节或已归档条目时**取消归档并刷新 `updated_at_ms` 顶到最新**。
+  - SQLite v15 一次性回填历史 `source_chat_id` / `source_node_id`（排除临时聊天），并在发送、编辑、分叉与创建 Work 的同一写事务内 `COALESCE` 回填；上传接口同时支持记录 `project_id`、`source_chat_id`、`source_node_id`、`source_work_id`、`source_path`（仅本机探测 `FileId` 不读取云盘正文）。`mark_external_refs_modified_by_agent` 仅更新匹配该文件的最新一条活跃引用，不再批量改写历史快照字节数。
+  - 左侧栏「资料库」按 `updated_at_ms DESC, id DESC` 排序并展示「托管副本」与「本地引用（仅本机）」徽章及状态（已迁移 / 已修改 / Agent 已修改 / 文件缺失 / 在回收站 / 离线卷 / 云端占位符），提供「打开」「另存为」「重命名」「固定为独立副本」（`fallback_artifact_id`）、「检查」定位、「重新定位」、归档/恢复、永久删除（纯本地引用明确提示本机原文件未受影响，托管副本按实际删盘结果如实提示释放字节或历史仍引用/保护期保留）、存储占用概览（拆分「资料库托管」「本地引用」「固定副本」「内部/历史缓存」「可清理」，「本地引用」严格统计 `library_entries`、「可清理」与 GC 严格对齐 5 分钟宽限期）及基于 `artifact_refs` 的引用计数标记清除 GC（严格保护 `work_file_changes` 回滚链、`imported_reasoning_archive`、`chat_nodes` 的附件与 `tool_calls_json`（如 `raw_artifact_ref`）、`openui_documents` 全字段 `source_text`/`state_json`/`saved_queries_json`（修复 v14 漏扫）、`work_attachments`、`work_injections`、`fallback_artifact_id`、`works.checkpoint_artifact_id` 与 `composer_drafts`；默认跳过最近 5 分钟内创建或访问的 Blob 以防活跃回合误删，逐行 `SAVEPOINT` 跳过外键受保护行并在文件删除失败时保留元数据待重试，仅在实际删盘成功时累计 `reclaimed_bytes`）。设置页 `library_storage_policy` 对齐 `work_max_concurrent_agents` 同步状态机（`pending_sync` + 失败显式告警 + 启动/连接时从 daemon `GET /v1/library/storage-policy` 同步，daemon 启动仅在 SQLite 未设置时回退读取 `desktop-display.json`）。若连接旧服务未声明 `library_v2`，自动回退至 `/v1/artifacts`。
+  - 点击资料库条目或历史聊天消息气泡中的图片/文件附件，可直接在右侧「工作区」打开（同 `artifact_id` 复用标签；超过 32 MiB 或非 UTF-8 二进制显示元信息并提供「另存为」；编辑副本仅支持另存为，不覆写资料库原件）。
 - **深处归档与资产复用**：
   - Chat / Work 产出的可交互网页、深度报告等高价值成果，经加标注后沉入资料空间深处；
 - 由 Agent 自动规范命名与打标，供 Chat 和 Work 后续检索、引用和修改；
@@ -539,8 +567,8 @@ flowchart LR
 
 ### 6.5 模型池、方言适配与主力基线（DeepSeek-First）
 
-- **思考强度**　Chat、Work 与角色设置按接口、地址和供应商开关给出原始值，模型名仅用于采样与输出参数。OpenAI 兼容接口提供 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。Google 兼容接口不含 `max`，Anthropic 兼容接口隐藏强度。DeepSeek 的兼容值按原样提交。厂商决定具体解释和是否接受。默认无值时省略，选择 `none` 才显式关闭。Responses 使用 `reasoning.effort`，Chat Completions 和 DeepSeek 使用 `reasoning_effort`。详见[接口依据与适用范围](./MODEL_REASONING.md)。
-- **设置分工**　桌面本地保存外观、回复字号、左右栏宽度、减少动态、减少透明度、发送键、用量口径及 Work 执行模式与权限偏好。模型页管理供应商、默认模型、角色绑定、思考强度、温度及最大输出。设置页展示本机服务版本、连接和工具就绪状态，可手动刷新或重连。健康连接时主界面不设常驻连接横幅。
+- **思考强度**　Chat、Work 与角色设置按接口、地址和供应商开关给出原始值，模型名仅用于采样与输出参数。OpenAI 兼容接口提供 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。Google 兼容接口不含 `max`，Anthropic 兼容接口隐藏强度。DeepSeek 的兼容值按原样提交。厂商决定具体解释和是否接受。默认无值时省略，选择 `none` 才显式关闭。**思考强度记忆（已定案）**：桌面端按 `provider_id::model_id` 在独立的 `desktop-effort-memory.json` 中持久化用户上次选用的思考强度（同时保留 `desktop-display.json` 全局回退值），严格遵循 `单次请求 > 当前会话 > 已记忆（此模型 > 全局）> 角色绑定默认 > None`；当切换至不支持已记忆档位的接口/模型时，后端与桌面 UI 均安全回退到模型默认值（不触发硬拒绝）并在选择器中明确展示实际生效强度与来源。Responses 使用 `reasoning.effort`，Chat Completions 和 DeepSeek 使用 `reasoning_effort`。详见[接口依据与适用范围](./MODEL_REASONING.md)。
+- **设置分工**　桌面本地保存外观、回复字号、左右栏宽度、减少动态、减少透明度、发送键、用量口径、Chat 思考强度记忆及 Work 执行模式与权限偏好。模型页管理供应商、默认模型、角色绑定、思考强度、温度及最大输出。设置页保持简洁：不显示各选项下方的静态说明/备注文字（保留「回复字号」实时预览句以及真实保存中/保存失败提示），也不展示「本机服务」区块及其下方的工具就绪列表、刷新与重连操作。健康连接时主界面不设常驻连接横幅。
 - **启动与恢复**　普通入口 `OpenO1.cmd` 负责启动或复用同一数据目录下的 `openo1d`。连接提示区分服务未启动、数据库读取或升级失败、版本不兼容、授权失效与临时中断，重连保留草稿，不自动提交。SQLite v6 扩充强度取值，v7 保存任务模型选择，v8 记录 Work 工作区来源，v9 拆分项目并记录临时聊天与记忆偏好，v10 新增 Chat 项目 Dream 与独立进度，v11 保存任务权限、授权上限和变更版本，旧任务不因升级自动提权。已审核的历史迁移仅兼容各自 LF 与 CRLF 两份校验值，其他差异仍拒绝启动。
 - **旧任务兼容**　v8 将仍有关联项目的旧任务标记为 `legacy_project`，其余旧记录保留未知来源。仅当原目录与当前项目默认目录或独立任务专属临时目录相符时，才允许继续核对恢复条件。升级前已丢失的项目归属无法还原，未知外部目录不能自动认定为用户显式授权。
 
@@ -588,10 +616,10 @@ OpenO1 全端动效以 [参考视频丝滑动效物理学与苹果动效 Skill �
 
 ### 8.1 当前工程基线（诚实状态）
 
-- **Rust 后端**：9 个 crate 已落地，包含 `openo1-protocol`、`openo1-apply-patch`、`openo1-tools`、`openo1-core`、`openo1-heraclitus`、`openo1-storage`、`openo1-runtime`、`openo1-daemon`、`openo1-cli`。此前已通过 `cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 与 `cargo test --offline --workspace`；接口文档见 [`docs/API_V1.md`](./API_V1.md)。
-- **已实现的后端能力**：UTF-8 SSE 解码、DeepSeek 方言与 `ImageArtifact`、O(N) 区间合并和 80%→40% 滞回压缩、SQLite WAL 单写线程与并发只读池、中英代码混合 FTS5、分片 SHA-256 ArtifactStore、Windows DPAPI、`ResourceCoordinator` 与能力包、SSRF 防护、纯 Rust CDP 浏览器、Windows Computer-Use 与急停、中文任务分流、多 Git Worktree、Work 级 CAS 回滚、`Standard`/`Boost`/`Workflow` 断点续跑、按任务计量和预算控制、Chat 4-Zone Prefix-Cache、双轨五层记忆与 Dream、子 Work 汇报和 `openo1d` 安全守护进程。已用本机历史库副本演练至 SQLite v11，核对历史数据、权限继承和工作区绑定。
-- **桌面端重写（2026-12-25）**　新桌面端沿用 `apps/desktop/` 独立 Rust + Rune workspace 和 `/v1/*` HTTP/SSE 边界。主壳、Chat、Work、右栏和设置入口已接入并通过构建。使用隔离真实服务完成首轮无窗口布局与导航核对，覆盖默认入口、切换、草稿恢复和未配置模型的引导。详细结果见[桌面前端审查记录](./FRONTEND_REVIEW.md)。真实模型、任务全流程和设备验收仍未完成。旧客户端的回归结果仅作历史参考。
-- **完整目标中的待实现/待补契约能力**：IDE AI-Tab 端点、受控 Generative UI 协议、大型附件按需分段读取、资产库列表/搜索/归档 API、完整 IDE、Canvas 与源码备注映射、连接器、移动端安全接入，以及真实外网/设备验证。它们属于同一产品交付范围，不因当前接口缺口而被移出范围。
+- **Rust 后端**：10 个 crate 已落地，包含 `openo1-protocol`、`openo1-openui`、`openo1-apply-patch`、`openo1-tools`、`openo1-core`、`openo1-heraclitus`、`openo1-storage`、`openo1-runtime`、`openo1-daemon`、`openo1-cli`。此前已通过 `cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 与 `cargo test --offline --workspace`；2026-12-28 新增 `openo1-openui`（21 项语义、安全与上游夹具回归测试通过；对照 `thesysdev/openui` `b9ed7d22` `spec/fixtures/1.0/` 实跑 52/58 program 通过，其余 6 项为自定义 `@Upper`/`@CopyToClipboard` 函数/动作、裸动作列表与 `a=b;b=a` 循环检测差异，详记于前端/验收记录）、SQLite v14 `openui_documents` + `artifact_refs` 原子重建（含上传与删会话归零端到端断言）及 `/v1/openui/*` 接口，接口文档见 [`docs/API_V1.md`](./API_V1.md)。
+- **已实现的后端能力**：UTF-8 SSE 解码、DeepSeek 方言与 `ImageArtifact`、O(N) 区间合并和 80%→40% 滞回压缩（含确定性零推理 `HandoffLedger` 交接账本，4,096 字节上限，兼容检查点丢弃 `summary_item` 安全不变量）、SQLite WAL 单写线程与并发只读池、中英代码混合 FTS5、分片 SHA-256 ArtifactStore、Windows DPAPI、`ResourceCoordinator` 与能力包（含 `runtime_meta`：`emit_milestone`、`list_skills`、`read_skill`）、`SkillRegistry` 指纹热重载与符号链接/越界防护（MCP 连接器仍属独立待建能力包，未注入虚构工具）、结构化 `BlockerSource`（`ToolError::Blocked` + `ToolResult::err_with_blocker` + `[blocker_source=...]` 前缀与回执透传）、`emit_milestone` 真实回执校验与 Work `ReportOnMilestone` 主 Chat 汇报（已配齐 `archive_output=false`、`live_result`、`/plan` 与 `Goal::observe` 四道守卫；普通非 `/goal` 任务用 `emit_milestone(status="blocked")` 记录阻塞，不混用 `update_plan` 中止语义）、共享静态提示词层 `openo1_protocol::prompts`（核心规则含实战案例扩充版与过程可追踪纪律，取消旧版多轮检索静默规定；闲聊与个人记忆归因仅注入对应 Chat 会话）、SSRF 防护、纯 Rust CDP 浏览器、Windows Computer-Use 与急停、中文任务分流、多 Git Worktree、Work 级 CAS 回滚、`Standard`/`Boost`/`Workflow` 断点续跑（含 P3 `tools.*`/`ALL_TOOLS`/`// @exec:`/`store`/`load`/`wait`）、按任务计量和预算控制、Chat 4-Zone Prefix-Cache、双轨五层记忆与 Dream（含归因、确认层级与反迎合护栏）、子 Work 汇报、`openo1-openui` 只读受控 UI 内核/持久化/查询 RPC、Chat 工具调用与正文交错时间线零重复存储（`metadata.timeline` 字节区间 + 可选 `"r": "note" | "milestone"` + `tool_calls` 耗时/脱敏参数预览/精简 `display_meta`；桌面 Chat 与 Work 同源渲染持久可展开阶段里程碑条并取消对 `before_tools` 详尽正文的无条件折叠，回放/FTS/Dream 仍过滤 `"r": "note"` 并保留 `"milestone"`），可选基于 OpenO1 `SsrfGuard` 的 `KeenableSearchProvider`（默认保留 `DuckDuckGoHtmlProvider` 不变，Keenable 公共接口无 ZDR 保证需显式启用，默认 `realtime` + `disable_cards: true`），跨查询 URL 去重与追踪参数剥离，以及 `openo1d` 安全守护进程。已用本机历史库副本演练至 SQLite v11，并验证迁移链至 v15（含资料库「仅保留最新」去重、本机规范化路径身份、`source_chat_id` 回填与 `openui_documents` GC 保护）。2026-12-29 P0→P3 改造已通过 `cargo check -p openo1-daemon -p openo1-cli` 与桌面端编译校验（未执行多余测试套件；运行中的进程需用户关闭后重建 release 二进制并重启生效）。
+- **桌面端重写（2026-12-25）**　新桌面端沿用 `apps/desktop/` 独立 Rust + Rune workspace 和 `/v1/*` HTTP/SSE 边界。主壳、Chat、Work、右栏（含第 5 标签「画布」与 Inline OpenUI 原生渲染）和设置入口已接入并通过构建。使用隔离真实服务完成首轮无窗口布局与导航核对，覆盖默认入口、切换、草稿恢复和未配置模型的引导。详细结果见[桌面前端审查记录](./FRONTEND_REVIEW.md)。真实模型、任务全流程、OpenUI 真机交互和设备验收仍未完成。旧客户端的回归结果仅作历史参考。
+- **完整目标中的待实现/待补契约能力**：IDE AI-Tab 端点、大型附件按需分段读取、资产库列表/搜索/归档 API 完善、完整 IDE、网页多点源码映射完善、`rune-kit/math`/`mermaid` 实测集成、连接器、移动端安全接入，以及真实外网/设备验证。它们属于同一产品交付范围，不因当前接口缺口而被移出范围。
 - **真实验证边界**：真实外部 DeepSeek/LLM API 联调、外网搜索、Edge/Chrome CDP 自动化、Windows 多屏混合 DPI Computer-Use，以及 Linux/macOS 等平台端到端实测尚未完成，需在相应工作块和集成验收中验证。
 - **旧前端原型与正式选型**：历史 Electron + React + Vite 原型仅用于视觉参考，不是生产依赖。桌面生产 UI 使用 Rust + Rune，代码位于 `apps/desktop/`；实现规格见 [`FRONTEND_SPEC.md`](./FRONTEND_SPEC.md)。
 
@@ -603,7 +631,7 @@ OpenO1 只有一个完整产品交付目标，不拆成多个产品版本。下�
 | --- | --- | --- |
 | **A. Rust 核心、存储与守护进程** | Rust Workspace、SQLite WAL/读池/FTS、ArtifactStore、本地主权数据、Chat/Memory/Dream、Work/Workflow、Standard 与 Boost、权限审批、恢复/回滚、EventBus、`openo1d` 与 CLI。 | 升级真实历史数据库副本并验证读取、续跑、事件、关联记录和回滚；协议、权限、安全与迁移行为可复现。 |
 | **B. Rune 桌面主工作台** | 三主区布局、项目/Chat/会话树、流式消息与思考显示、模型池、记忆中心、Work 追踪、Diff/回滚、审批/急停、附件/截图、完整资料空间、连接器入口和本地设置。 | 接真实 Daemon 走通端到端主路径；断线恢复、权限状态、空/错误状态和真实数据呈现完整，不依赖伪造后端状态。 |
-| **C. IDE、Canvas 与原生智能 UI** | IDE、AI-Tab FIM/Next Edit、受控 Canvas、网页多点备注与源码精确映射、受控 Generative UI。 | 补齐接口、事件、权限与恢复契约，核验 IDE 取消和延迟、Canvas 往返与界面安全隔离。 |
+| **C. IDE、Canvas 与原生智能 UI** | IDE、AI-Tab FIM/Next Edit、受控 Canvas、网页多点备注与源码精确映射、受控 Generative UI（OpenUI Lang 内核/v14/RPC/Rune 五标签已初版落地，待 AI-Tab 与真机验收）。 | 补齐 AI-Tab 接口与权限验收，核验 IDE 取消和延迟、Canvas 往返与界面安全隔离。 |
 | **D. 资料空间与外部能力** | Work 初始附件、资产库列表/搜索/筛选/归档/引用、Dream 图片备注与去重、MCP、Telegram/飞书、Notion/Canva、生图与搜索提供方、自然语言定时任务及 DSH 热插拔能力。 | 公开契约和权限适配与各功能一起完成；逐个连接真实服务或确定的契约测试，不展示不可操作的占位入口。 |
 | **E. 移动端与跨设备协作** | 移动 Web/PWA/独立 App、与本机核心的安全局域网或私有中继连接、跨端 Chat/记忆查看、Work 追踪、手机审批/指挥、语音转文字/拍照输入及 1:1 触控手势。 | 验证认证、加密、跨网连通、断线续接、审批原子抢答、图片喂入和移动手势；遵守本地数据主权。 |
 | **F. 全端性能、安全与交付验收** | Rune 兼容适配与升级基线、60/120Hz 动效、窗口/布局压力、后端性能候选基准、Windows DPI/UIPI、安全审查、Provider 联调、各端构建打包与恢复演练。 | 用可重复场景报告 p50/p95、超预算帧、资源占用与恢复结果；安全边界和用户可见行为通过集成验收。 |
@@ -616,7 +644,7 @@ OpenO1 只有一个完整产品交付目标，不拆成多个产品版本。下�
 
 1. **历史数据库升级演练**：用真实旧数据库副本覆盖 `chats`、`chat_nodes`、`works`、通知和事件数据，验证旧任务迁移后外键、索引、读取、续跑、事件和回滚兼容。
 2. **Rune 适配与性能基线**：完成 Windows 桌面构建、启动、无窗口画面检查和真实帧采样；将易变 Rune API 集中在适配层，记录升级前后代表场景 trace 与帧数据。组件边角等普通视觉细节由原型核对。
-3. **受控 Generative UI 协议**：定义并实现 UI schema、增量更新、事件回传、权限校验、会话恢复与持久化边界，并同步到 `API_V1.md`；在协议和沙箱验收完成前，客户端不得执行任意生成代码。
+3. **受控 Generative UI 协议与验收**：OpenUI Lang 共享内核（`openo1-openui`）、`v14` 双轨存储、`/v1/openui/*` RPC 与桌面 `Canvas`/Inline 原生渲染已落地并同步到 `API_V1.md`（默认 `read_only`、零 JS 执行）；已对照 `thesysdev/openui`（`b9ed7d22`）`spec/fixtures/1.0/` 实跑核验（52/58 program、7/12 interaction、18/19 validation 子用例，流式与批处理零差异；剩余差异为自定义 `@Upper`/`@CopyToClipboard`、裸动作列表、`evaluation/003` 严格循环检测、表单 `formName`/`formState` 与拒绝 `"12abc"` 数值加固）；仍需完成 `rune-kit/math`/`mermaid` 串行构建峰值实测与真机端到端交互/焦点验收。
 4. **DeepSeek 与搜索服务实测**：验证 `reasoning_content`、`parallel_tool_calls`、视觉输入混用、真实 `prompt_cache_hit_tokens` 和搜索 Provider 稳定性。
 5. **Windows Computer-Use 实机测试**：标定多屏混合 DPI（100%/150%/200%）坐标映射，验证 UIPI/管理员窗口下的安全拒绝与可恢复降级。
 6. **连接器与跨设备安全**：验证 MCP/Telegram/飞书/Notion/Canva 等权限边界、移动端加密组网或私有中继、远程审批与断线恢复。

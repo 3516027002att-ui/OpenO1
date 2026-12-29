@@ -13,6 +13,7 @@ base64 = { workspace = true }
 futures = { workspace = true }
 openo1-core = { workspace = true }
 openo1-heraclitus = { workspace = true }
+openo1-openui = { workspace = true }
 openo1-protocol = { workspace = true }
 openo1-storage = { workspace = true }
 openo1-tools = { workspace = true }

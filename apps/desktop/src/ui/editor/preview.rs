@@ -249,11 +249,6 @@ pub(super) fn view(root: &Root, width: f32) -> El {
         .grow(1.0)
         .min_h(0.0);
     let Some(doc) = file else {
-        let hint = if cfg!(windows) {
-            "打开单个 HTML 或 JavaScript 文件，点击运行。"
-        } else {
-            "网页预览暂时需要 Windows WebView2。"
-        };
         let mut empty = col()
             .grow(1.0)
             .w_full()
@@ -263,13 +258,14 @@ pub(super) fn view(root: &Root, width: f32) -> El {
             .gap(10.0)
             .px(20.0)
             .child(icons::icon("browser", 24.0, t.text_secondary))
-            .child(text("网页预览").font(tokens::section()).color(t.text))
-            .child(widgets::caption(hint).wrap());
+            .child(text("网页预览").font(tokens::section()).color(t.text));
         if cfg!(windows) {
             empty = empty.child(
                 widgets::button_tx("打开文件", Tone::Secondary, workspace::pick_files)
                     .key("preview-open"),
             );
+        } else {
+            empty = empty.child(widgets::caption("网页预览暂时需要 Windows WebView2。").wrap());
         }
         return pane.child(empty);
     };
@@ -327,11 +323,6 @@ pub(super) fn view(root: &Root, width: f32) -> El {
     pane = pane.child(bar).child(widgets::divider());
     #[cfg(windows)]
     if let Some(run) = &ed.preview.session {
-        let status = if run.ready {
-            "隔离预览 · 仅当前文件"
-        } else {
-            "正在启动预览…"
-        };
         let slot = el()
             .key("preview-surface")
             .label("交互网页")
@@ -349,20 +340,19 @@ pub(super) fn view(root: &Root, width: f32) -> El {
                 }
                 tx.live_only();
             });
-        return pane
-            .child(slot)
-            .child(widgets::divider())
-            .child(motion::status_text(
-                widgets::caption(status)
-                    .role("status")
-                    .key(if run.ready {
-                        "preview-ready"
-                    } else {
-                        "preview-starting"
-                    })
-                    .px(10.0)
-                    .py(6.0),
-            ));
+        return if run.ready {
+            pane.child(slot)
+        } else {
+            pane.child(slot)
+                .child(widgets::divider())
+                .child(motion::status_text(
+                    widgets::caption("正在启动预览…")
+                        .role("status")
+                        .key("preview-starting")
+                        .px(10.0)
+                        .py(6.0),
+                ))
+        };
     }
     let mut body = col()
         .w_full()
@@ -374,5 +364,5 @@ pub(super) fn view(root: &Root, width: f32) -> El {
     if let Some(error) = &ed.preview.error {
         body = body.child(widgets::banner(error, Tone::Danger).key("preview-error"));
     }
-    pane.child(body.child(widgets::caption("运行当前编辑稿，包含未保存的修改。支持内联样式、脚本和内嵌图片。外部链接与本地文件引用不会加载。").wrap()))
+    pane.child(body)
 }

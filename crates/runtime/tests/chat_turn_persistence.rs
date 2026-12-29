@@ -144,7 +144,7 @@ async fn exercise(case: Case) -> RuntimeResult<()> {
             assert_eq!(leaf.role, ChatRole::Assistant);
             assert_eq!(leaf.content_text, "answer");
             assert_eq!(leaf.metadata["turn_id"], sent.turn_id);
-            assert!(leaf.reasoning_text.is_none());
+            assert_eq!(leaf.reasoning_text.as_deref(), Some(PRIVATE_DELTA));
         }
         Case::Cancel => assert_eq!(order, ["start", "abort"]),
         _ => assert_eq!(order, ["start", "delta", "error", "abort"]),
@@ -164,14 +164,23 @@ async fn exercise(case: Case) -> RuntimeResult<()> {
             )?)
         })
         .await?;
-    let expected = i64::from(case == Case::Success);
-    assert_eq!(counts, (0, 0, expected, expected));
+    let expected_assistant = i64::from(case == Case::Success);
+    let expected_reasoning_events = i64::from(case != Case::Cancel);
+    assert_eq!(
+        counts,
+        (
+            expected_assistant,
+            expected_reasoning_events,
+            expected_assistant,
+            expected_assistant
+        )
+    );
     runtime.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn chat_completion_follows_commit_and_reasoning_is_live_only() -> RuntimeResult<()> {
+async fn chat_completion_follows_commit_and_persists_reasoning() -> RuntimeResult<()> {
     timeout(LIMIT, exercise(Case::Success))
         .await
         .expect("Chat did not finish")

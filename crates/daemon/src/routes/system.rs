@@ -38,6 +38,11 @@ pub async fn get_health(State(state): State<DaemonState>) -> ApiResult<Json<Valu
         "chat_interrupt_turn_id": true,
         "chat_branch_notifications": true,
         "temporary_chat_in_memory": true,
+        "chat_compact": true,
+        "work_dynamic_workflow": true,
+        "artifact_library": true,
+        "library_v2": true,
+        "openui_v1": true,
         "pid": std::process::id(),
         "uptime_ms": state.uptime_ms(),
         "latest_event_seq": rt.latest_event_seq,
@@ -199,4 +204,85 @@ pub async fn delete_model_binding(
     }
     state.runtime.model_pool().reload().await?;
     Ok(Json(json!({ "deleted": true, "role": role })))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request, StatusCode, header};
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn settings_route_roundtrips_and_validates_work_max_concurrent_agents()
+    -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let runtime = openo1_runtime::OpenO1Runtime::open_in_dir(home.path()).await?;
+        let security = crate::security::SecurityConfig::new("test-token", 0, vec![]);
+        let state = crate::DaemonState::new(runtime.clone(), security, 0, CancellationToken::new());
+        let app = crate::build_router(state);
+
+        let send = |method: Method, body: Option<Value>| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri("/v1/settings")
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::AUTHORIZATION, "Bearer test-token");
+            let payload = match body {
+                Some(val) => {
+                    builder = builder.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(val.to_string())
+                }
+                None => Body::empty(),
+            };
+            app.clone().oneshot(builder.body(payload).unwrap())
+        };
+
+        // Wrapped PUT sets valid value and updates live ConcurrencyGate.
+        let put_ok = send(
+            Method::PUT,
+            Some(json!({ "settings": { "work_max_concurrent_agents": 12 } })),
+        )
+        .await?;
+        assert_eq!(put_ok.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&to_bytes(put_ok.into_body(), 8192).await?)?;
+        assert_eq!(body["settings"]["work_max_concurrent_agents"], json!(12));
+        assert_eq!(runtime.work_manager().concurrency_gate().limit(), 12);
+
+        // GET reflects persisted value.
+        let get_ok = send(Method::GET, None).await?;
+        assert_eq!(get_ok.status(), StatusCode::OK);
+        let got: Value = serde_json::from_slice(&to_bytes(get_ok.into_body(), 8192).await?)?;
+        assert_eq!(got["settings"]["work_max_concurrent_agents"], json!(12));
+
+        // Invalid values rejected with 400 and leave gate intact.
+        for bad in [json!(0), json!(257), json!("8"), json!(4.5)] {
+            let res = send(
+                Method::PUT,
+                Some(json!({ "work_max_concurrent_agents": bad })),
+            )
+            .await?;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(runtime.work_manager().concurrency_gate().limit(), 12);
+
+        // Flat PUT with null resets to CPU-derived default.
+        let reset = send(
+            Method::PUT,
+            Some(json!({ "work_max_concurrent_agents": null })),
+        )
+        .await?;
+        assert_eq!(reset.status(), StatusCode::OK);
+        let cleared: Value = serde_json::from_slice(&to_bytes(reset.into_body(), 8192).await?)?;
+        assert_eq!(cleared["settings"]["work_max_concurrent_agents"], Value::Null);
+        assert_eq!(
+            runtime.work_manager().concurrency_gate().limit(),
+            openo1_heraclitus::dynamic_workflow::default_max_concurrent_agents()
+        );
+
+        runtime.shutdown().await?;
+        Ok(())
+    }
 }
