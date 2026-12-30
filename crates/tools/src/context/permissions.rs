@@ -208,6 +208,7 @@ impl ToolContext {
                     | "inspect_work"
                     | "read_tool_output"
                     | "emit_milestone"
+                    | "loop"
                     | "list_skills"
                     | "read_skill"
                     | "browser_dom_snapshot"

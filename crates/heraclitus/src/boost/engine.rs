@@ -318,6 +318,7 @@ struct StandardHookState {
     step_baseline_hashes: Option<BTreeMap<String, String>>,
     consumed_injection_ids: Vec<String>,
     pending_delivery_ids: Vec<String>,
+    last_context_overhead: (u64, u64),
 }
 
 type InjectionSeal = Arc<dyn Fn(&mut mpsc::UnboundedReceiver<WorkInjection>) + Send + Sync>;
@@ -483,11 +484,12 @@ impl CheckpointTurnHook {
                 step_baseline_hashes: None,
                 consumed_injection_ids: initial_consumed_injection_ids,
                 pending_delivery_ids: Vec::new(),
+                last_context_overhead: (0, 0),
             })),
         }
     }
 
-    fn emit_context_stats_locked(&self, ctx: &ContextManager) {
+    fn emit_context_stats_locked(&self, ctx: &ContextManager, system_prompt_tokens: u64, tool_schema_tokens: u64) {
         let Some(tx) = &self.steering_tx else {
             return;
         };
@@ -509,14 +511,16 @@ impl CheckpointTurnHook {
             None => (0, 0, 0),
         };
         let active_items = total_items.saturating_sub(compacted_items);
-        let percent = (((used_tokens as f64) / (MAX_WORK_HISTORY_TOKENS as f64)) * 100.0)
+        let overhead_tokens = system_prompt_tokens.saturating_add(tool_schema_tokens);
+        let total_used = used_tokens.saturating_add(overhead_tokens);
+        let percent = (((total_used as f64) / (MAX_WORK_HISTORY_TOKENS as f64)) * 100.0)
             .round()
             .clamp(0.0, 100.0) as u8;
         let _ = tx.send(Event {
             id: self.run_id.clone(),
             msg: EventMsg::WorkContextStats(openo1_protocol::WorkContextStats {
-                used_tokens,
-                full_tokens,
+                used_tokens: total_used,
+                full_tokens: full_tokens.saturating_add(overhead_tokens),
                 max_tokens: MAX_WORK_HISTORY_TOKENS,
                 auto_compact_at_tokens,
                 total_items,
@@ -524,6 +528,14 @@ impl CheckpointTurnHook {
                 compacted_items,
                 compacted_tokens,
                 summary_tokens,
+                system_prompt_tokens,
+                tool_schema_tokens,
+                skill_index_tokens: 0,
+                zone1_tokens: 0,
+                project_tokens: 0,
+                attached_tokens: 0,
+                overhead_tokens,
+                is_estimated: true,
                 percent,
             }),
         });
@@ -794,7 +806,21 @@ impl TurnHook for CheckpointTurnHook {
                 req.input.push(item.clone());
                 h.record_item(item);
             }
-            self.emit_context_stats_locked(&h);
+            let sys_tokens = openo1_protocol::approx_token_count(&req.instructions) as u64;
+            let tool_tokens: u64 = req
+                .tools
+                .iter()
+                .map(|s| {
+                    openo1_protocol::approx_token_count(
+                        &serde_json::to_string(s).unwrap_or_default(),
+                    ) as u64
+                })
+                .sum();
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .last_context_overhead = (sys_tokens, tool_tokens);
+            self.emit_context_stats_locked(&h, sys_tokens, tool_tokens);
         }
 
         // 2. Enforce 3-mode BudgetMode remaining output token cap (never sending Some(0)).
@@ -853,7 +879,7 @@ impl TurnHook for CheckpointTurnHook {
         } else {
             None
         };
-        {
+        let (sys_tokens, tool_tokens) = {
             let mut st = self
                 .state
                 .lock()
@@ -863,9 +889,10 @@ impl TurnHook for CheckpointTurnHook {
             st.current_step = st.step_offset.saturating_add(step).saturating_add(1);
             st.usage += resp.usage;
             st.step_baseline_hashes = baseline;
-        }
+            st.last_context_overhead
+        };
         let h = self.history.lock().await;
-        self.emit_context_stats_locked(&h);
+        self.emit_context_stats_locked(&h, sys_tokens, tool_tokens);
     }
 
     async fn on_tool_result(
@@ -961,7 +988,33 @@ impl TurnHook for CheckpointTurnHook {
             .is_exceeded(self.cumulative_usage())
     }
 
+    async fn take_pending_after_answer(&self, _step: usize) -> Vec<String> {
+        self.drain_final_steering().await
+    }
+
     async fn continue_after_answer(&self, step: usize) -> bool {
+        let messages = self.drain_final_steering().await;
+        if messages.is_empty() {
+            return false;
+        }
+        {
+            let mut history = self.history.lock().await;
+            for message in messages {
+                history.record_item(ResponseItem::message(Role::User, message));
+            }
+        }
+        self.persist_step(step.saturating_add(1)).await;
+        true
+    }
+
+    async fn should_stop_after_step(&self, step: usize) -> bool {
+        self.persist_step(step.saturating_add(1)).await;
+        false
+    }
+}
+
+impl CheckpointTurnHook {
+    async fn drain_final_steering(&self) -> Vec<String> {
         let consumed_snapshot = self
             .state
             .lock()
@@ -970,7 +1023,9 @@ impl TurnHook for CheckpointTurnHook {
             .clone();
         let raw_updates = {
             let mut rx = self.inject_rx.lock().await;
-            let Some(rx) = rx.as_mut() else { return false };
+            let Some(rx) = rx.as_mut() else {
+                return Vec::new();
+            };
             specialist::final_updates(
                 rx,
                 self.steering_target(),
@@ -1000,29 +1055,16 @@ impl TurnHook for CheckpointTurnHook {
                 messages.push(format_injection_text(&inj));
             }
         }
-        if messages.is_empty() {
-            return false;
-        }
-        if let Some(ref observer) = self.injection_observer {
-            for iid in &in_context_ids {
-                observer(iid, "in_context", None);
+        if !messages.is_empty() {
+            if let Some(ref observer) = self.injection_observer {
+                for iid in &in_context_ids {
+                    observer(iid, "in_context", None);
+                }
             }
+            self.pending_steering
+                .fetch_add(messages.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        self.pending_steering
-            .fetch_add(messages.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        {
-            let mut history = self.history.lock().await;
-            for message in messages {
-                history.record_item(ResponseItem::message(Role::User, message));
-            }
-        }
-        self.persist_step(step.saturating_add(1)).await;
-        true
-    }
-
-    async fn should_stop_after_step(&self, step: usize) -> bool {
-        self.persist_step(step.saturating_add(1)).await;
-        false
+        messages
     }
 }
 
@@ -1808,6 +1850,10 @@ impl HeraclitusEngine {
             None,
         );
         registry.merge(&self.interactive_tools);
+        registry.register(Arc::new(openo1_tools::handlers::LoopHandler));
+        let has_loop_tool = registry
+            .get(openo1_tools::handlers::LOOP_TOOL_NAME)
+            .is_some();
         if registry.get("apply_patch").is_some() {
             registry.register(Arc::new(ApplyPatchHandler::new(apply_patch_mode)));
         }
@@ -1825,6 +1871,10 @@ impl HeraclitusEngine {
             openo1_protocol::SKILLS_PROTOCOL_PROMPT,
             openo1_protocol::MILESTONE_AND_BLOCKER_PROMPT,
         );
+        if has_loop_tool {
+            instructions.push_str("\n\n");
+            instructions.push_str(openo1_protocol::LOOP_TOOL_PROMPT);
+        }
         if !skill_index.is_empty() {
             instructions.push_str("\n\n");
             instructions.push_str(&skill_index);

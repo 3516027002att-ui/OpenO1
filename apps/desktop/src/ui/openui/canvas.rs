@@ -21,7 +21,7 @@ pub fn panel(root: &Root, width: f32) -> El {
     } else {
         doc.title.clone()
     };
-    let rev = doc.revision;
+    let rev = doc.effective_source_revision();
     let cached = root.ui.openui.docs.get(&doc_id);
     let annotate_on = cached.is_some_and(|c| c.annotate_mode);
     let busy = root.ui.openui.patch_in_flight.contains(&doc_id);

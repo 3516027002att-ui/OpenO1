@@ -65,6 +65,10 @@ impl ToolHandler for MathEvalHandler {
         false
     }
 
+    fn replay_class(&self, _inv: &ToolInvocation) -> crate::registry::ReplayClass {
+        crate::registry::ReplayClass::PureDeterministic
+    }
+
     fn mutation_domain(&self, _inv: &ToolInvocation) -> MutationDomain {
         MutationDomain::InternalStateOnly
     }

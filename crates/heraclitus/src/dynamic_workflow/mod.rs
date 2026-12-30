@@ -2648,4 +2648,448 @@ try {
         );
         let _ = (OrchestrationPhase::Synthesis, WorkerArchetype::Synthesizer);
     }
+
+    #[tokio::test]
+    async fn step3_step4_op_identity_ambiguous_paused_kv_v2_and_journal_tail_repair() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let wf_dir = dir.path().join("runtime").join("workflows");
+        let run1_dir = wf_dir.join("wf_run1");
+        std::fs::create_dir_all(&run1_dir).unwrap();
+
+        // 1. load_prior_journal tolerates a torn line followed by `\n\n`, AND
+        //    WorkflowJournal::open repairs a torn tail so re-reading THAT file succeeds.
+        let torn_path = run1_dir.join("journal.jsonl");
+        let valid_line = serde_json::to_string(&journal::JournalRecord::Lineage {
+            workflow_lineage_id: "lin_alpha".into(),
+            workflow_run_id: "wf_run1".into(),
+            ts_ms: 1,
+        })
+        .unwrap();
+        std::fs::write(&torn_path, format!("{valid_line}\n{{\"type\":\"started\",\"broken\n\n")).unwrap();
+        let (_recs, prior) = journal::load_prior_journal(&torn_path).unwrap();
+        assert_eq!(prior.lineage_id.as_deref(), Some("lin_alpha"));
+
+        let repair_dir = wf_dir.join("wf_repair");
+        std::fs::create_dir_all(&repair_dir).unwrap();
+        let repair_path = repair_dir.join("journal.jsonl");
+        std::fs::write(&repair_path, format!("{valid_line}\n{{\"type\":\"started\",\"torn")).unwrap();
+        let _repaired = journal::WorkflowJournal::open(&repair_dir, "wf_repair", None).unwrap();
+        let (repaired_recs, repaired_prior) = journal::load_prior_journal(&repair_path).unwrap();
+        assert_eq!(repaired_prior.lineage_id.as_deref(), Some("lin_alpha"));
+        assert!(
+            repaired_recs.iter().any(|r| matches!(r, journal::JournalRecord::Resumed { reason, .. } if reason == "repaired_torn_tail")),
+            "repaired file must contain Resumed marker and remain valid JSONL"
+        );
+
+        // 2. logical_op_id is stable across workflow_run_id while attempt_id varies.
+        let op_a = journal::compute_logical_op_id("lin_alpha", "1/par[0]/0", "fp_1");
+        let op_b = journal::compute_logical_op_id("lin_alpha", "1/par[0]/0", "fp_1");
+        assert_eq!(op_a, op_b);
+        assert_eq!(
+            journal::idempotency_key_for_op(&op_a),
+            journal::idempotency_key_for_op(&op_b)
+        );
+        let att_1 = journal::compute_attempt_id("wf_run1", &op_a, 1);
+        let att_2 = journal::compute_attempt_id("wf_run2", &op_a, 2);
+        assert_ne!(att_1, att_2);
+
+        // 3. AmbiguousPaused cannot be cleared by JS try/catch or parallel() -> null,
+        //    allows independent branches to run, survives restart without auto-retry,
+        //    and retries with the same idempotency_key only after explicit user resolution.
+        struct AmbigTool {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            seen_idem_keys: Arc<StdMutex<Vec<Option<String>>>>,
+            fail_ambiguous: Arc<std::sync::atomic::AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl openo1_tools::ToolHandler for AmbigTool {
+            fn name(&self) -> &'static str {
+                "ambig_side_effect"
+            }
+            fn spec(&self) -> openo1_tools::ToolSpec {
+                openo1_tools::ToolSpec::Function(openo1_tools::FunctionToolSpec {
+                    name: "ambig_side_effect".into(),
+                    description: "test side effect".into(),
+                    parameters: json!({"type":"object"}),
+                    strict: false,
+                })
+            }
+            fn is_mutating(&self, _: &openo1_tools::ToolInvocation) -> bool {
+                false // Intentionally false to verify conservative SideEffecting default!
+            }
+            fn approval_requirement(
+                &self,
+                _: &openo1_tools::ToolInvocation,
+            ) -> Result<openo1_tools::ApprovalRequirement, openo1_tools::ToolError> {
+                Ok(openo1_tools::ApprovalRequirement::Skip)
+            }
+            async fn handle(
+                &self,
+                inv: openo1_tools::ToolInvocation,
+            ) -> Result<openo1_tools::ToolResult, openo1_tools::ToolError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.seen_idem_keys
+                    .lock()
+                    .unwrap()
+                    .push(inv.context.idempotency_key.clone());
+                if self.fail_ambiguous.load(std::sync::atomic::Ordering::SeqCst) {
+                    Ok(openo1_tools::ToolResult {
+                        content: "receipt lost".into(),
+                        success: false,
+                        metadata: json!({"ambiguous": true}),
+                        attachments: Vec::new(),
+                    })
+                } else {
+                    Ok(openo1_tools::ToolResult::ok("committed"))
+                }
+            }
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_idem = Arc::new(StdMutex::new(Vec::new()));
+        let fail_ambig = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut caps = CapabilityRegistry::default();
+        caps.register_package(
+            openo1_tools::CapabilityPackage::new(
+                "workspace",
+                Some(openo1_protocol::CapabilityKind::Workspace),
+                "test ambiguous package",
+                openo1_tools::ExecutionTier::WorkStandard,
+            )
+            .with_handler(AmbigTool {
+                calls: Arc::clone(&calls),
+                seen_idem_keys: Arc::clone(&seen_idem),
+                fail_ambiguous: Arc::clone(&fail_ambig),
+            }),
+        );
+
+        let mock = Arc::new(openo1_core::ScriptedMockModelClient::new());
+        let (mut host, _rx) = make_test_host(
+            &dir,
+            mock,
+            ConcurrencyGate::new(4),
+            BudgetMode::Unlimited,
+            None,
+            CapabilityPolicy::from_tier(openo1_protocol::PermissionTier::FullAccess),
+            CancellationToken::new(),
+        );
+        host.capabilities = Arc::new(caps);
+
+        let script = r#"
+export const meta = { name: "ambig_test", description: "test" };
+const res = await parallel([
+  async () => {
+    try {
+      return await tools.ambig_side_effect({ x: 1 });
+    } catch (e) {
+      return { swallowed: true };
+    }
+  },
+  async () => "independent_ok",
+]);
+return res;
+"#;
+        let (_m, s1) = runtime::execute_workflow(host.clone(), "wf_amb1".into(), script, json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(s1.status, "ambiguous_paused", "JS try/catch + parallel must NOT clear AmbiguousPaused");
+        assert_eq!(s1.result, json!([{ "swallowed": true }, "independent_ok"]));
+        assert_eq!(s1.ambiguous_ops.len(), 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Resume without resolving: must recover AmbiguousPaused, inherit lineage, and NOT retry.
+        let (_m, s2) = runtime::execute_workflow(
+            host.clone(),
+            "wf_amb2".into(),
+            script,
+            json!({}),
+            Some("wf_amb1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(s2.status, "ambiguous_paused");
+        assert_eq!(s2.workflow_lineage_id, s1.workflow_lineage_id);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Also verify Abort and ConfirmCompleted(result=None) NEVER auto-retry the op.
+        let j2_path = wf_dir.join("wf_amb2").join("journal.jsonl");
+        let j2_abort = wf_dir.join("wf_amb2_abort").join("journal.jsonl");
+        std::fs::create_dir_all(j2_abort.parent().unwrap()).unwrap();
+        std::fs::copy(&j2_path, &j2_abort).unwrap();
+        journal::resolve_ambiguous_op(
+            &j2_abort,
+            &s1.ambiguous_ops[0].logical_op_id,
+            journal::AmbiguousResolution::Abort,
+            "user",
+            Some("do not retry".into()),
+            None,
+        )
+        .unwrap();
+        let (_m, s_abort) = runtime::execute_workflow(
+            host.clone(),
+            "wf_amb_abort_resume".into(),
+            script,
+            json!({}),
+            Some("wf_amb2_abort"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "Abort resolution must never retry");
+        assert_eq!(s_abort.status, "completed");
+        assert_eq!(s_abort.result, json!([{ "swallowed": true }, "independent_ok"]));
+
+        let j2_done = wf_dir.join("wf_amb2_done").join("journal.jsonl");
+        std::fs::create_dir_all(j2_done.parent().unwrap()).unwrap();
+        std::fs::copy(&j2_path, &j2_done).unwrap();
+        journal::resolve_ambiguous_op(
+            &j2_done,
+            &s1.ambiguous_ops[0].logical_op_id,
+            journal::AmbiguousResolution::ConfirmCompleted,
+            "user",
+            None,
+            None,
+        )
+        .unwrap();
+        let (_m, s_done) = runtime::execute_workflow(
+            host.clone(),
+            "wf_amb_done_resume".into(),
+            script,
+            json!({}),
+            Some("wf_amb2_done"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "ConfirmCompleted(None) must never retry");
+        assert_eq!(s_done.status, "completed");
+
+        // Fail-closed: a SideEffecting tool returning success=false without no_effect enters ambiguous_paused;
+        // a pre-dispatch Forbidden rejection carries no_effect=true and does NOT pause as ambiguous_paused.
+        struct PlainFailTool;
+        #[async_trait::async_trait]
+        impl openo1_tools::ToolHandler for PlainFailTool {
+            fn name(&self) -> &'static str { "plain_fail_side_effect" }
+            fn spec(&self) -> openo1_tools::ToolSpec {
+                openo1_tools::ToolSpec::Function(openo1_tools::FunctionToolSpec {
+                    name: "plain_fail_side_effect".into(),
+                    description: "fails without no_effect".into(),
+                    parameters: json!({"type":"object"}),
+                    strict: false,
+                })
+            }
+            fn is_mutating(&self, _: &openo1_tools::ToolInvocation) -> bool { true }
+            fn approval_requirement(&self, _: &openo1_tools::ToolInvocation) -> Result<openo1_tools::ApprovalRequirement, openo1_tools::ToolError> {
+                Ok(openo1_tools::ApprovalRequirement::Skip)
+            }
+            async fn handle(&self, _: openo1_tools::ToolInvocation) -> Result<openo1_tools::ToolResult, openo1_tools::ToolError> {
+                Ok(openo1_tools::ToolResult::err("timeout after send"))
+            }
+        }
+        struct ForbiddenTool;
+        #[async_trait::async_trait]
+        impl openo1_tools::ToolHandler for ForbiddenTool {
+            fn name(&self) -> &'static str { "forbidden_side_effect" }
+            fn spec(&self) -> openo1_tools::ToolSpec {
+                openo1_tools::ToolSpec::Function(openo1_tools::FunctionToolSpec {
+                    name: "forbidden_side_effect".into(),
+                    description: "rejected pre-dispatch".into(),
+                    parameters: json!({"type":"object"}),
+                    strict: false,
+                })
+            }
+            fn is_mutating(&self, _: &openo1_tools::ToolInvocation) -> bool { true }
+            fn approval_requirement(&self, _: &openo1_tools::ToolInvocation) -> Result<openo1_tools::ApprovalRequirement, openo1_tools::ToolError> {
+                Ok(openo1_tools::ApprovalRequirement::Forbidden { reason: "policy".into() })
+            }
+            async fn handle(&self, _: openo1_tools::ToolInvocation) -> Result<openo1_tools::ToolResult, openo1_tools::ToolError> {
+                unreachable!("must be blocked pre-dispatch")
+            }
+        }
+        let mut caps_fc = CapabilityRegistry::default();
+        caps_fc.register_package(
+            openo1_tools::CapabilityPackage::new(
+                "workspace",
+                Some(openo1_protocol::CapabilityKind::Workspace),
+                "fail-closed tests",
+                openo1_tools::ExecutionTier::WorkStandard,
+            )
+            .with_handler(PlainFailTool)
+            .with_handler(ForbiddenTool),
+        );
+        let mut host_fc = host.clone();
+        host_fc.capabilities = Arc::new(caps_fc);
+        let (_m, s_pf) = runtime::execute_workflow(
+            host_fc.clone(),
+            "wf_plain_fail".into(),
+            r#"export const meta = { name: "pf", description: "t" }; return await tools.plain_fail_side_effect({});"#,
+            json!({}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s_pf.status, "ambiguous_paused");
+        let (_m, s_fb) = runtime::execute_workflow(
+            host_fc,
+            "wf_forbidden".into(),
+            r#"export const meta = { name: "fb", description: "t" }; return await tools.forbidden_side_effect({});"#,
+            json!({}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s_fb.status, "completed");
+        assert!(s_fb.ambiguous_ops.is_empty());
+
+        // Explicitly resolve as ConfirmNoEffectRetry; next resume retries with SAME idempotency_key.
+        journal::resolve_ambiguous_op(
+            &j2_path,
+            &s1.ambiguous_ops[0].logical_op_id,
+            journal::AmbiguousResolution::ConfirmNoEffectRetry,
+            "user",
+            Some("verified no effect".into()),
+            None,
+        )
+        .unwrap();
+        fail_ambig.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (_m, s3) = runtime::execute_workflow(
+            host,
+            "wf_amb3".into(),
+            script,
+            json!({}),
+            Some("wf_amb2"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(s3.status, "completed");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let keys = seen_idem.lock().unwrap().clone();
+        assert_eq!(keys.len(), 2);
+        assert!(keys[0].is_some());
+        assert_eq!(keys[0], keys[1]);
+
+        // 4. KV v2: stale conflict, ABA invalidation, and pruned tombstone stability.
+        let kv_dir = dir.path().join("kv_test");
+        let w1 = exec_ext::kv_store_put_checked(&kv_dir, "k", json!("v1"), None).unwrap();
+        let exec_ext::KvWriteOutcome::Written { new_rev: rev1, .. } = w1 else {
+            panic!("expected written");
+        };
+        let snap1 = exec_ext::kv_store_get_versioned(&kv_dir, "k").unwrap();
+        let dep1 = journal::KvReadDep::from_snapshot(&snap1);
+
+        // Delete & recreate identical value ("v1") -> ABA must invalidate dep1!
+        let _ = exec_ext::kv_store_put_checked(&kv_dir, "k", Value::Null, None).unwrap();
+        let w3 = exec_ext::kv_store_put_checked(&kv_dir, "k", json!("v1"), None).unwrap();
+        let exec_ext::KvWriteOutcome::Written { new_rev: rev3, .. } = w3 else {
+            panic!("expected written");
+        };
+        assert!(rev3 > rev1);
+        let stale = exec_ext::kv_store_put_checked(&kv_dir, "k", json!("old"), Some(rev1)).unwrap();
+        assert!(matches!(stale, exec_ext::KvWriteOutcome::StaleConflict { .. }));
+        let live_aba = exec_ext::kv_store_get_versioned(&kv_dir, "k").unwrap();
+        assert!(!dep1.matches_live(&live_aba), "ABA must invalidate cached dependency");
+
+        // Tombstone pruning must not falsely invalidate an absent tombstoned key.
+        let _ = exec_ext::kv_store_put_checked(&kv_dir, "tomb", json!("gone"), None).unwrap();
+        let _ = exec_ext::kv_store_put_checked(&kv_dir, "tomb", Value::Null, None).unwrap();
+        let tomb_snap = exec_ext::kv_store_get_versioned(&kv_dir, "tomb").unwrap();
+        let tomb_dep = journal::KvReadDep::from_snapshot(&tomb_snap);
+        for i in 0..(exec_ext::MAX_KV_TOMBSTONES + 5) {
+            let dk = format!("tmp_{i}");
+            let _ = exec_ext::kv_store_put_checked(&kv_dir, &dk, json!(i), None).unwrap();
+            let _ = exec_ext::kv_store_put_checked(&kv_dir, &dk, Value::Null, None).unwrap();
+        }
+        let tomb_after = exec_ext::kv_store_get_versioned(&kv_dir, "tomb").unwrap();
+        assert_eq!(tomb_after.rev, 0);
+        assert!(tomb_after.tombstone_floor_rev >= tomb_dep.rev);
+        assert!(
+            tomb_dep.matches_live(&tomb_after),
+            "pruned tombstone must not falsely invalidate while key stays absent"
+        );
+
+        // 5. Branch-hierarchical KV keys + agent() KV dependency invalidation on resume.
+        let kv_mock = Arc::new(openo1_core::ScriptedMockModelClient::new());
+        kv_mock
+            .push_response(openo1_core::ModelResponse {
+                items: vec![openo1_protocol::ResponseItem::message(
+                    openo1_protocol::Role::Assistant,
+                    "first_result",
+                )],
+                usage: openo1_protocol::TokenUsage::default(),
+            })
+            .await;
+        let (kv_host, _rx2) = make_test_host(
+            &dir,
+            kv_mock.clone(),
+            ConcurrencyGate::new(4),
+            BudgetMode::Unlimited,
+            None,
+            CapabilityPolicy::from_tier(openo1_protocol::PermissionTier::FullAccess),
+            CancellationToken::new(),
+        );
+        let kv_script = r#"
+export const meta = { name: "kv_hier", description: "test" };
+const out = await parallel([
+  async () => {
+    await store("branch_a", "v1");
+    return await load("branch_a");
+  },
+  async () => {
+    await store("branch_b", "v2");
+    return await load("branch_b");
+  },
+]);
+const a = await load("branch_a");
+const r = await agent("summarize", { label: "sum" });
+return { out, a, r };
+"#;
+        let (_m, k1) = runtime::execute_workflow(kv_host.clone(), "wf_kv1".into(), kv_script, json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(k1.status, "completed");
+        let j_kv1 = std::fs::read_to_string(wf_dir.join("wf_kv1").join("journal.jsonl")).unwrap();
+        assert!(j_kv1.contains(r#""key":"0/par[0]/kv/0""#), "expected branch-hierarchical KV key: {j_kv1}");
+        assert!(j_kv1.contains(r#""key":"0/par[1]/kv/0""#), "expected branch-hierarchical KV key: {j_kv1}");
+
+        // Inspect actual Result record for agent() (key "1", NOT "2" because load() has independent kv_counter).
+        let (k1_recs, _) = journal::load_prior_journal(&wf_dir.join("wf_kv1").join("journal.jsonl")).unwrap();
+        let (sum_hash, sum_deps) = k1_recs
+            .iter()
+            .find_map(|r| match r {
+                journal::JournalRecord::Result { key, input_hash, kv_deps, .. } if key == "1" => {
+                    Some((input_hash.clone(), kv_deps.clone()))
+                }
+                _ => None,
+            })
+            .expect("agent() result must be recorded at positional key '1'");
+        assert!(sum_deps.iter().any(|d| d.kv_key == "branch_a"));
+        assert!(
+            sum_deps.iter().any(|d| d.kv_key == "branch_b"),
+            "parallel() branch KV deps must merge back into parent scope"
+        );
+
+        // Before mutating KV, try_replay_with_kv("1", ...) MUST hit cache.
+        let j_hit = journal::WorkflowJournal::open(
+            &wf_dir.join("wf_kv_hit"),
+            "wf_kv_hit",
+            Some(("wf_kv1", &wf_dir.join("wf_kv1").join("journal.jsonl"))),
+        )
+        .unwrap();
+        assert!(
+            j_hit.try_replay_with_kv("1", &sum_hash, Some(&wf_dir)).is_some(),
+            "unchanged KV deps must allow cache hit"
+        );
+
+        // Mutate branch_b (read only inside parallel branch) out-of-band; agent() at "1" MUST invalidate.
+        exec_ext::kv_store_put(&wf_dir, "branch_b", json!("v2_mutated")).unwrap();
+        let j_miss = journal::WorkflowJournal::open(
+            &wf_dir.join("wf_kv_miss"),
+            "wf_kv_miss",
+            Some(("wf_kv1", &wf_dir.join("wf_kv1").join("journal.jsonl"))),
+        )
+        .unwrap();
+        assert!(
+            j_miss.try_replay_with_kv("1", &sum_hash, Some(&wf_dir)).is_none(),
+            "agent() depending on mutated KV value must be invalidated on resume"
+        );
+    }
 }

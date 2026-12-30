@@ -43,6 +43,9 @@ pub struct InputBinding {
 
 pub struct CachedDoc {
     pub revision: u64,
+    pub source_revision: u64,
+    pub state_revision: u64,
+    pub local_state_version: u64,
     pub source_hash: String,
     pub state_json: String,
     pub raw_inline: String,
@@ -64,6 +67,9 @@ impl CachedDoc {
             .with_blocked_loopback_port(blocked_loopback_port);
         Self {
             revision: 0,
+            source_revision: 0,
+            state_revision: 0,
+            local_state_version: 0,
             source_hash: String::new(),
             state_json: "{}".into(),
             raw_inline: String::new(),
@@ -81,12 +87,18 @@ impl CachedDoc {
     }
 
     pub(crate) fn sync_from_dto(&mut self, dto: &OpenUiDocument) {
+        self.sync_from_dto_opts(dto, false);
+    }
+
+    pub(crate) fn sync_from_dto_opts(&mut self, dto: &OpenUiDocument, skip_state: bool) {
         let next_hash = slice_hash(&dto.source_text);
         if self.source_hash != next_hash {
             self.source_hash = next_hash;
             self.runtime.set_source(&dto.source_text);
         }
-        if self.state_json != dto.state_json && dto.revision >= self.revision {
+        let dto_source_rev = dto.effective_source_revision();
+        let dto_state_rev = dto.effective_state_revision();
+        if !skip_state && self.state_json != dto.state_json && dto_state_rev >= self.state_revision {
             self.state_json = dto.state_json.clone();
             let changed = self.runtime.state.load_json_str(&dto.state_json);
             for var in changed {
@@ -100,6 +112,8 @@ impl CachedDoc {
             );
         }
         self.revision = self.revision.max(dto.revision);
+        self.source_revision = self.source_revision.max(dto_source_rev);
+        self.state_revision = self.state_revision.max(dto_state_rev);
         self.seed_inputs_from_tree();
     }
 
@@ -492,6 +506,7 @@ pub fn poll(root: &mut Root, _tx: &mut Tx) -> bool {
     let mut edited_doc_ids = Vec::new();
     for (doc_id, cached) in &mut root.ui.openui.docs {
         if cached.drain_edited_inputs() {
+            cached.local_state_version = cached.local_state_version.saturating_add(1);
             edited_doc_ids.push(doc_id.clone());
         }
     }
@@ -503,16 +518,50 @@ pub fn poll(root: &mut Root, _tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    // 2. Drain `OpenUiUpdated` pending REST fetches.
-    let pending_fetches: Vec<(String, Option<String>)> = root
+    // 1c. Propagate remote `OpenUiStateChanged` snapshots directly into mounted `docs[doc_id]`.
+    let state_updates: Vec<(String, OpenUiDocument)> = root
+        .ui
+        .openui
+        .docs
+        .iter()
+        .filter_map(|(doc_id, cached)| {
+            if root.ui.openui.state_sync_in_flight.contains(doc_id) {
+                return None;
+            }
+            let dto = root.app.openui.documents.get(doc_id)?;
+            (dto.effective_state_revision() > cached.state_revision
+                || (dto.effective_state_revision() == cached.state_revision
+                    && dto.state_json != cached.state_json
+                    && !root.ui.openui.pending_state_sync.contains(doc_id)))
+            .then(|| (doc_id.clone(), dto.clone()))
+        })
+        .collect();
+    for (doc_id, dto) in state_updates {
+        if let Some(cached) = root.ui.openui.docs.get_mut(&doc_id) {
+            cached.sync_from_dto(&dto);
+            changed = true;
+        }
+    }
+
+    // 2. Drain `OpenUiUpdated` pending REST fetches (keyed by doc_id + target revision).
+    let now = std::time::Instant::now();
+    let pending_fetches: Vec<(String, u64, Option<String>)> = root
         .app
         .openui
         .pending_fetches
         .iter()
-        .filter(|(id, _)| !root.app.openui.in_flight.contains(id))
-        .cloned()
+        .filter(|(id, _)| {
+            !root.app.openui.in_flight.contains(*id)
+                && root
+                    .app
+                    .openui
+                    .fetch_failures
+                    .get(*id)
+                    .is_none_or(|(_, retry_at)| now >= *retry_at)
+        })
+        .map(|(id, (target_rev, hint))| (id.clone(), *target_rev, hint.clone()))
         .collect();
-    for (doc_id, chat_id_hint) in pending_fetches {
+    for (doc_id, target_rev, chat_id_hint) in pending_fetches {
         root.app.openui.in_flight.insert(doc_id.clone());
         let handle_c = handle.clone();
         let client_c = client.clone();
@@ -521,15 +570,95 @@ pub fn poll(root: &mut Root, _tx: &mut Tx) -> bool {
             let res = api::get_document(&client_c, &id_c, chat_id_hint.as_deref());
             handle_c.update(move |root, tx| {
                 root.app.openui.in_flight.remove(&id_c);
-                root.app.openui.pending_fetches.retain(|(id, _)| id != &id_c);
-                if let Ok(doc) = res {
-                    root.app.openui.upsert(doc);
-                    if let Some(saved) = root.app.openui.documents.get(&id_c).cloned() {
-                        let port = daemon_port(root);
-                        root.ui.openui.ensure_doc(&id_c, &saved, port);
+                match res {
+                    Ok(doc) => {
+                        let fetched_rev = doc.revision;
+                        let skip_state = root.ui.openui.state_sync_in_flight.contains(&id_c)
+                            || root.ui.openui.pending_state_sync.contains(&id_c);
+                        let _ = root.app.openui.upsert(doc);
+                        // Clear pending_fetches ONLY if no newer revision remains queued.
+                        // Never compare against `target_rev` here: an older response (rev 5)
+                        // must not clear a queued rev 6 fetch.
+                        let effective_rev = root
+                            .app
+                            .openui
+                            .documents
+                            .get(&id_c)
+                            .map_or(fetched_rev, |d| d.revision.max(fetched_rev));
+                        let queued_rev = root
+                            .app
+                            .openui
+                            .pending_fetches
+                            .get(&id_c)
+                            .map(|(queued, _)| *queued);
+                        match queued_rev {
+                            Some(queued) if queued > effective_rev => {
+                                // Only back off when the server returned older than the target we
+                                // asked for (avoids spinning on a stale replica). If a newer SSE
+                                // arrived mid-flight (`queued > target_rev`), re-fetch immediately.
+                                if fetched_rev < target_rev && queued <= target_rev {
+                                    let entry = root
+                                        .app
+                                        .openui
+                                        .fetch_failures
+                                        .entry(id_c.clone())
+                                        .or_insert((0, std::time::Instant::now()));
+                                    entry.0 = entry.0.saturating_add(1);
+                                    if entry.0 >= 3 {
+                                        root.app.openui.pending_fetches.remove(&id_c);
+                                        root.app.openui.fetch_failures.remove(&id_c);
+                                    } else {
+                                        let delay_ms = 500u64 << (entry.0 - 1);
+                                        entry.1 = std::time::Instant::now()
+                                            + std::time::Duration::from_millis(delay_ms);
+                                    }
+                                }
+                            }
+                            _ => {
+                                root.app.openui.pending_fetches.remove(&id_c);
+                                root.app.openui.fetch_failures.remove(&id_c);
+                            }
+                        }
+                        if let Some(saved) = root.app.openui.documents.get(&id_c).cloned() {
+                            let port = daemon_port(root);
+                            let cached = root
+                                .ui
+                                .openui
+                                .docs
+                                .entry(id_c.clone())
+                                .or_insert_with(|| CachedDoc::new(ParseMode::OpenUiOnly, port));
+                            cached.sync_from_dto_opts(&saved, skip_state);
+                        }
                     }
-                    tx.request_poll();
+                    Err(err) => {
+                        let permanent = matches!(
+                            err.status(),
+                            Some(403 | 404)
+                        );
+                        if permanent {
+                            root.app.openui.pending_fetches.remove(&id_c);
+                            root.app.openui.fetch_failures.remove(&id_c);
+                        } else {
+                            let entry = root
+                                .app
+                                .openui
+                                .fetch_failures
+                                .entry(id_c.clone())
+                                .or_insert((0, std::time::Instant::now()));
+                            entry.0 = entry.0.saturating_add(1);
+                            if entry.0 >= 3 {
+                                root.app.openui.pending_fetches.remove(&id_c);
+                                root.app.openui.fetch_failures.remove(&id_c);
+                                root.app.toast(ToastKind::Error, err.user_message());
+                            } else {
+                                let delay_ms = 500u64 << (entry.0 - 1);
+                                entry.1 = std::time::Instant::now()
+                                    + std::time::Duration::from_millis(delay_ms);
+                            }
+                        }
+                    }
                 }
+                tx.request_poll();
             });
         });
         changed = true;
@@ -707,6 +836,8 @@ fn schedule_state_sync(root: &mut Root, doc_id: &str) {
         return;
     };
     let state_json = cached.runtime.state.to_json_string();
+    let sent_version = cached.local_state_version;
+    let expected_state_rev = dto.effective_state_revision();
     let expected_rev = dto.revision;
     let chat_id = dto.chat_id.clone();
     let doc_id_c = doc_id.to_owned();
@@ -714,6 +845,7 @@ fn schedule_state_sync(root: &mut Root, doc_id: &str) {
     let req = OpenUiPatchStateRequest {
         chat_id,
         expected_revision: expected_rev,
+        expected_state_revision: Some(expected_state_rev),
         state_json: state_json.clone(),
     };
     let _ = rune::task::spawn("openui-patch-state", move || {
@@ -721,32 +853,44 @@ fn schedule_state_sync(root: &mut Root, doc_id: &str) {
         handle.update(move |root, tx| {
             root.ui.openui.state_sync_in_flight.remove(&doc_id_c);
             let follow_up = root.ui.openui.pending_state_sync.remove(&doc_id_c);
-            if let Ok(doc) = res {
-                let port = daemon_port(root);
-                if follow_up {
-                    // Only advance revision; keep newer local in-memory state for the next sync.
-                    let rev = doc.revision;
-                    root.app.openui.upsert(doc);
-                    if let Some(c) = root.ui.openui.docs.get_mut(&doc_id_c) {
-                        c.revision = c.revision.max(rev);
+            match res {
+                Ok(doc) => {
+                    let current_version = root
+                        .ui
+                        .openui
+                        .docs
+                        .get(&doc_id_c)
+                        .map_or(sent_version, |c| c.local_state_version);
+                    let has_newer_local = follow_up || current_version > sent_version;
+                    let _ = root.app.openui.upsert(doc.clone());
+                    let port = daemon_port(root);
+                    if has_newer_local {
+                        if let Some(c) = root.ui.openui.docs.get_mut(&doc_id_c) {
+                            c.revision = c.revision.max(doc.revision);
+                            c.source_revision = c.source_revision.max(doc.effective_source_revision());
+                            c.state_revision = c.state_revision.max(doc.effective_state_revision());
+                        }
+                        schedule_state_sync(root, &doc_id_c);
+                    } else {
+                        root.ui.openui.ensure_doc(&doc.doc_id, &doc, port);
                     }
-                    schedule_state_sync(root, &doc_id_c);
-                } else {
-                    root.app.openui.upsert(doc.clone());
-                    root.ui.openui.ensure_doc(&doc.doc_id, &doc, port);
                 }
-                tx.request_poll();
-            } else if follow_up {
-                // Re-fetch latest revision before retrying stale CAS.
-                let hint = root
-                    .app
-                    .openui
-                    .documents
-                    .get(&doc_id_c)
-                    .and_then(|d| d.chat_id.clone());
-                root.app.openui.pending_fetches.insert((doc_id_c.clone(), hint));
-                tx.request_poll();
+                Err(err) => {
+                    root.app.toast(ToastKind::Error, err.user_message());
+                    if follow_up || err.status() == Some(409) {
+                        let (hint, min_rev) = root
+                            .app
+                            .openui
+                            .documents
+                            .get(&doc_id_c)
+                            .map_or((None, expected_rev), |d| {
+                                (d.chat_id.clone(), d.revision)
+                            });
+                        root.app.openui.request_refetch(doc_id_c.clone(), min_rev, hint);
+                    }
+                }
             }
+            tx.request_poll();
         });
     });
 }
@@ -807,6 +951,9 @@ pub fn trigger_action(root: &mut Root, doc_id: &str, action: openo1_openui::Acti
     }
 
     if state_dirty && is_persisted {
+        if let Some(c) = root.ui.openui.docs.get_mut(doc_id) {
+            c.local_state_version = c.local_state_version.saturating_add(1);
+        }
         schedule_state_sync(root, doc_id);
     }
     tx.request_poll();
@@ -821,6 +968,7 @@ pub fn set_state_and_sync(root: &mut Root, doc_id: &str, var: &str, value: Val, 
     };
     if let Some(cached) = root.ui.openui.docs.get_mut(doc_id) {
         cached.runtime.set_state_value(&var_key, value);
+        cached.local_state_version = cached.local_state_version.saturating_add(1);
         cached.seed_inputs_from_tree();
         if root.app.openui.documents.contains_key(doc_id) {
             schedule_state_sync(root, doc_id);
@@ -1005,9 +1153,13 @@ pub fn submit_canvas_patch(root: &mut Root, doc_id: &str) {
         .annotation
         .clone()
         .filter(|n| n.doc_id == doc_id);
+    let expected_source_rev = note
+        .as_ref()
+        .map_or(dto.effective_source_revision(), |n| n.doc_revision);
     let body = OpenUiPatchSourceRequest {
         chat_id: dto.chat_id,
-        expected_revision: note.as_ref().map_or(dto.revision, |n| n.doc_revision),
+        expected_revision: expected_source_rev,
+        expected_source_revision: Some(expected_source_rev),
         patch_source,
         title: None,
         component_id: note.as_ref().map(|n| n.component_id.clone()),
@@ -1067,13 +1219,32 @@ pub fn submit_canvas_patch(root: &mut Root, doc_id: &str) {
                     if is_current {
                         root.app.openui.patch_retries.remove(&doc_id_c);
                     }
-                    root.app.openui.upsert(doc.clone());
+                    let applied = root.app.openui.upsert(doc.clone());
                     let port = daemon_port(root);
-                    let cached = root.ui.openui.ensure_doc(&doc.doc_id, &doc, port);
-                    cached.edit_draft = TextEdit::new("");
-                    root.app.openui.annotation = None;
-                    root.app
-                        .toast(ToastKind::Success, format!("已合并到 rev {}", doc.revision));
+                    if applied {
+                        let cached = root.ui.openui.ensure_doc(&doc.doc_id, &doc, port);
+                        cached.edit_draft = TextEdit::new("");
+                        root.app.openui.annotation = None;
+                        root.app.toast(
+                            ToastKind::Success,
+                            format!("已合并到 source rev {}", doc.effective_source_revision()),
+                        );
+                    } else {
+                        // Response was older than cached state: keep draft/annotation and refetch latest.
+                        let min_rev = root
+                            .app
+                            .openui
+                            .documents
+                            .get(&doc_id_c)
+                            .map_or(doc.revision, |d| d.revision);
+                        root.app
+                            .openui
+                            .request_refetch(doc_id_c.clone(), min_rev, doc.chat_id.clone());
+                        root.app.toast(
+                            ToastKind::Warning,
+                            "合并响应已过期，正在刷新最新文档，草稿与批注已保留。",
+                        );
+                    }
                 }
                 Err(err) => {
                     if is_current {

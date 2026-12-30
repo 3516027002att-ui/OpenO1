@@ -470,26 +470,25 @@ impl ChatCompletionsClient {
     }
 
     pub(crate) fn parse_usage(val: &Value) -> TokenUsage {
+        let input_tokens = val
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let cached_input_tokens = val
             .get("prompt_cache_hit_tokens")
             .and_then(Value::as_u64)
             .or_else(|| {
                 val.pointer("/prompt_tokens_details/cached_tokens")
                     .and_then(Value::as_u64)
-            })
-            .unwrap_or(0);
-        TokenUsage {
-            input_tokens: val
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            output_tokens: val
-                .get("completion_tokens")
+            });
+        TokenUsage::with_cache_metrics(
+            input_tokens,
+            val.get("completion_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
             cached_input_tokens,
-            total_tokens: val.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
-        }
+            val.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+        )
     }
 }
 
@@ -1192,7 +1191,25 @@ mod tests {
             "prompt_cache_hit_tokens": 800,
             "total_tokens": 1200
         }));
-        assert_eq!(usage.cached_input_tokens, 800);
+        assert_eq!(usage.cached_input_tokens, Some(800));
+        assert_eq!(usage.cache_reported_input_tokens, 1000);
+
+        let missing = ChatCompletionsClient::parse_usage(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "total_tokens": 1200
+        }));
+        assert_eq!(missing.cached_input_tokens, None);
+        assert_eq!(missing.cache_reported_input_tokens, 0);
+
+        let explicit_zero = ChatCompletionsClient::parse_usage(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "prompt_tokens_details": { "cached_tokens": 0 },
+            "total_tokens": 1200
+        }));
+        assert_eq!(explicit_zero.cached_input_tokens, Some(0));
+        assert_eq!(explicit_zero.cache_reported_input_tokens, 1000);
     }
 
     #[test]

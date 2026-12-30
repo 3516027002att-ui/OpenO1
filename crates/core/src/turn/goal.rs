@@ -62,6 +62,11 @@ impl Goal {
             if call.name == "update_plan" && result.success {
                 continue;
             }
+            if call.name == openo1_tools::handlers::LOOP_TOOL_NAME {
+                // `loop` is pure reasoning control: skip it completely so alternating
+                // between a repeated read and `loop` cannot bypass GoalStalled.
+                continue;
+            }
             // Ignore volatile call IDs, host receipt footers and timings.
             // An identical successful write can still have real effects.
             if result.success

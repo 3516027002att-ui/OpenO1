@@ -112,18 +112,63 @@ pub struct ChatContextStats {
     pub compacted_items: usize,
     pub compacted_tokens: u64,
     pub summary_tokens: u64,
+    #[serde(default)]
+    pub system_prompt_tokens: u64,
+    #[serde(default)]
+    pub tool_schema_tokens: u64,
+    #[serde(default)]
+    pub skill_index_tokens: u64,
+    #[serde(default)]
+    pub zone1_tokens: u64,
+    #[serde(default)]
+    pub project_tokens: u64,
+    #[serde(default)]
+    pub attached_tokens: u64,
+    #[serde(default)]
+    pub overhead_tokens: u64,
+    #[serde(default)]
+    pub is_estimated: bool,
     pub percent: u8,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ContextOverheadTokens {
+    system_prompt_tokens: u64,
+    tool_schema_tokens: u64,
+    skill_index_tokens: u64,
+    zone1_tokens: u64,
+    project_tokens: u64,
+    attached_tokens: u64,
+}
+
+impl ContextOverheadTokens {
+    const fn total(&self) -> u64 {
+        self.system_prompt_tokens
+            .saturating_add(self.tool_schema_tokens)
+            .saturating_add(self.skill_index_tokens)
+            .saturating_add(self.zone1_tokens)
+            .saturating_add(self.project_tokens)
+            .saturating_add(self.attached_tokens)
+    }
 }
 
 impl ChatContextStats {
     pub(crate) fn from_context(ctx: &ContextManager) -> Self {
+        Self::from_context_with_overhead(ctx, ContextOverheadTokens::default())
+    }
+
+    pub(crate) fn from_context_with_overhead(
+        ctx: &ContextManager,
+        overhead: ContextOverheadTokens,
+    ) -> Self {
         let max_tokens = MAX_CHAT_HISTORY_TOKENS as u64;
         let auto_compact_at_tokens = (max_tokens
             * u64::from(openo1_core::DEFAULT_COMPACTION_HIGH_WATER_BPS)
             / 10_000)
             .min(max_tokens);
-        let used_tokens = ctx.estimated_tokens() as u64;
-        let full_tokens = ctx.full_estimated_tokens() as u64;
+        let overhead_tokens = overhead.total();
+        let used_tokens = (ctx.estimated_tokens() as u64).saturating_add(overhead_tokens);
+        let full_tokens = (ctx.full_estimated_tokens() as u64).saturating_add(overhead_tokens);
         let total_items = ctx.items().len();
         let (compacted_items, compacted_tokens, summary_tokens) = match ctx.compaction_view() {
             Some(view) => (
@@ -152,6 +197,14 @@ impl ChatContextStats {
             compacted_items,
             compacted_tokens,
             summary_tokens,
+            system_prompt_tokens: overhead.system_prompt_tokens,
+            tool_schema_tokens: overhead.tool_schema_tokens,
+            skill_index_tokens: overhead.skill_index_tokens,
+            zone1_tokens: overhead.zone1_tokens,
+            project_tokens: overhead.project_tokens,
+            attached_tokens: overhead.attached_tokens,
+            overhead_tokens,
+            is_estimated: true,
             percent,
         }
     }
@@ -2067,6 +2120,10 @@ impl ChatEngine {
             ExecutionTier::ChatLight,
             Some(allowed_kinds),
         );
+        tool_registry.register(Arc::new(openo1_tools::handlers::LoopHandler));
+        let has_loop_tool = tool_registry
+            .get(openo1_tools::handlers::LOOP_TOOL_NAME)
+            .is_some();
         let receipts = Arc::new(TurnReceipts::new(tool_scope));
         let attached_text = Arc::new(attached_text);
         register_turn_tools(
@@ -2096,16 +2153,61 @@ impl ChatEngine {
         let capabilities = self.capabilities.render_prompt_appendix(
             &capability_policy, ExecutionTier::ChatLight, Some(allowed_kinds),
         );
-        let skill_registry = openo1_tools::SkillRegistry::for_workspace(Some(&workspace_root));
-        let skill_index = skill_registry.render_index();
+        let skill_registry = openo1_tools::SkillRegistry::shared_for_workspace(Some(&workspace_root));
+        let skill_index = skill_registry.refresh_and_render_index();
+        let can_recall_memory = chat.reference_memory;
+        let can_save_memory = !chat.temporary;
+        let active_project_ctx = if chat.temporary { "" } else { &project_context };
         let instructions = assemble_single_system_prompt(
             &capabilities,
             &skill_index,
             &zone1,
-            if chat.temporary { "" } else { &project_context },
+            active_project_ctx,
             chat.temporary,
-            !chat.temporary && chat.reference_memory,
+            can_recall_memory,
+            can_save_memory,
+            has_loop_tool,
         );
+        let frozen_time_line = format_time_line((user_node.created_at_ms / 1000) as i64);
+        let tool_schema_tokens: u64 = tool_runtime
+            .router()
+            .specs()
+            .iter()
+            .map(|s| openo1_protocol::approx_token_count(&serde_json::to_string(s).unwrap_or_default()) as u64)
+            .sum();
+        let skill_index_tokens = openo1_protocol::approx_token_count(&skill_index) as u64;
+        let zone1_tokens = openo1_protocol::approx_token_count(&zone1.rendered_text) as u64;
+        let project_tokens = openo1_protocol::approx_token_count(active_project_ctx) as u64;
+        let attached_tokens = openo1_protocol::approx_token_count(attached_text.text.as_ref()) as u64;
+        let system_prompt_tokens = (openo1_protocol::approx_token_count(&instructions) as u64)
+            .saturating_sub(skill_index_tokens)
+            .saturating_sub(zone1_tokens)
+            .saturating_sub(project_tokens);
+        let turn_overhead = ContextOverheadTokens {
+            system_prompt_tokens,
+            tool_schema_tokens,
+            skill_index_tokens,
+            zone1_tokens,
+            project_tokens,
+            attached_tokens,
+        };
+        tracing::info!(
+            target: "openo1.cache_telemetry",
+            chat_id = %chat_id,
+            turn_id = %turn_id,
+            zone1_version = zone1.version,
+            project_id = ?chat.project_id,
+            time_line_changed = false,
+            system_prompt_tokens,
+            tool_schema_tokens,
+            skill_index_tokens,
+            zone1_tokens,
+            project_tokens,
+            attached_tokens,
+            overhead_tokens = turn_overhead.total(),
+            "chat turn prompt overhead telemetry"
+        );
+        branch_slot.set_overhead(turn_overhead);
 
         // Chat owns lifecycle ordering. The core loop still streams content,
         // approvals and tool events through the bridge. Only a settled node
@@ -2141,6 +2243,7 @@ impl ChatEngine {
             (!chat.temporary).then(|| Arc::clone(&self.binary_artifact_writer)),
             (!chat.temporary).then(|| self.storage.library().clone()),
             skill_registry,
+            frozen_time_line,
         ));
 
         let turn_started = std::time::Instant::now();
@@ -2226,133 +2329,156 @@ impl ChatEngine {
 
         let mut abort_reason = outcome.abort_reason;
         let mut stored = None;
-        if cancel.is_cancelled() {
+        let delivered_on_abort = if cancel.is_cancelled() {
             abort_reason = Some(TurnAbortReason::Interrupted);
+            hook.receipts.has_explicit_answer()
         } else if (!outcome.completed || abort_reason.is_some())
             && !matches!(abort_reason, Some(TurnAbortReason::GoalBlocked | TurnAbortReason::GoalStalled))
         {
             // The core may return the last tool-step message on abort.
-            // It is not a final assistant answer and must never become one.
+            // It is not a final assistant answer and must never become one,
+            // unless `loop(action="continue", answer=...)` explicitly delivered one.
             abort_reason.get_or_insert(TurnAbortReason::Error);
-        } else if let Some(reply) = outcome
-            .last_agent_message
-            .as_deref()
-            .filter(|v| !v.trim().is_empty())
-        {
+            hook.receipts.has_explicit_answer()
+        } else {
+            false
+        };
+        let should_persist_reply = delivered_on_abort
+            || (abort_reason.is_none()
+                && outcome
+                    .last_agent_message
+                    .as_deref()
+                    .is_some_and(|v| !v.trim().is_empty()))
+            || (matches!(
+                abort_reason,
+                Some(TurnAbortReason::GoalBlocked | TurnAbortReason::GoalStalled)
+            ) && outcome
+                .last_agent_message
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty()));
+        if should_persist_reply {
+            let reply = outcome.last_agent_message.as_deref().unwrap_or("");
             let (tool_calls, raw_timeline) = hook.receipts.take_with_timeline();
-            let (prose_text, openui_blocks, timeline_meta) =
-                build_persisted_reply(reply, &tool_calls, raw_timeline);
-            let openui_block_count = openui_blocks.len();
-            let has_openui_blocks = openui_block_count > 0;
-            let mut metadata = json!({
-                "turn_id": turn_id,
-                "completed": outcome.completed,
-                "abort_reason": outcome.abort_reason,
-                "thinking_ms": thinking_ms,
-                "openui_blocks": openui_block_count,
-            });
-            if let Some(timeline) = timeline_meta
-                && let Some(obj) = metadata.as_object_mut()
-            {
-                obj.insert("timeline".to_owned(), Value::Array(timeline));
-            }
-            let dream_state = if openo1_protocol::has_non_note_content(&prose_text, &metadata) {
-                DreamState::Pending
+            let (prose_text, openui_blocks, timeline_meta) = if delivered_on_abort {
+                build_persisted_delivered_only(&tool_calls, raw_timeline)
             } else {
-                DreamState::Skipped
+                build_persisted_reply(reply, &tool_calls, raw_timeline)
             };
-            let result = self
-                .storage
-                .chats()
-                .append_at_head(
-                    AppendChatNode {
-                        id: Some(hook.receipts.node_id.clone()),
-                        chat_id: chat_id.clone(),
-                        parent_id: Some(user_node.id.clone()),
-                        branch_id: Some(branch_id.clone()),
-                        role: ChatRole::Assistant,
-                        content_text: prose_text,
-                        reasoning_text: (!chat.temporary).then_some(outcome.reasoning_text).flatten(),
-                        attachments: Vec::new(),
-                        annotations: Vec::new(),
-                        tool_calls,
-                        usage: Some(outcome.usage),
-                        metadata,
-                        dream_state,
-                    },
-                    None,
-                )
-                .await;
-            match result {
-                Ok(node) => {
-                    if has_openui_blocks {
-                        let lib = openo1_openui::builtin_library();
-                        for (idx, block) in openui_blocks.into_iter().enumerate() {
-                            let doc_id = if idx == 0 {
-                                format!("ouid_{}", node.id)
-                            } else {
-                                format!("ouid_{}_{idx}", node.id)
-                            };
-                            if let Ok(doc) = self
-                                .storage
-                                .openui()
-                                .upsert_document(openo1_storage::UpsertOpenUiDocument {
-                                    doc_id: Some(doc_id),
-                                    owner_kind: openo1_storage::OpenUiOwnerKind::ChatNode,
-                                    chat_id: Some(chat_id.clone()),
-                                    branch_id: Some(node.branch_id.clone()),
-                                    node_id: Some(node.id.clone()),
-                                    work_id: None,
-                                    title: String::new(),
-                                    surface: openo1_storage::OpenUiSurface::Inline,
-                                    library_id: lib.id.clone(),
-                                    library_version: lib.version.clone(),
-                                    source_text: block,
-                                    state_json: None,
-                                    saved_queries_json: None,
-                                })
-                                .await
-                            {
-                                self.event_bus
-                                    .publish(
-                                        event_scope.clone(),
-                                        EventMsg::OpenUiUpdated {
-                                            doc_id: doc.doc_id,
-                                            owner_kind: doc.owner_kind.as_str().to_owned(),
-                                            node_id: doc.node_id,
-                                            title: doc.title,
-                                            surface: doc.surface.as_str().to_owned(),
-                                            library_id: doc.library_id,
-                                            revision: doc.revision,
-                                        },
-                                    )
-                                    .await;
+            if !prose_text.trim().is_empty() || !openui_blocks.is_empty() {
+                let openui_block_count = openui_blocks.len();
+                let has_openui_blocks = openui_block_count > 0;
+                let mut metadata = json!({
+                    "turn_id": turn_id,
+                    "completed": outcome.completed && abort_reason.is_none(),
+                    "abort_reason": abort_reason,
+                    "thinking_ms": thinking_ms,
+                    "openui_blocks": openui_block_count,
+                });
+                if let Some(timeline) = timeline_meta
+                    && let Some(obj) = metadata.as_object_mut()
+                {
+                    obj.insert("timeline".to_owned(), Value::Array(timeline));
+                }
+                let dream_state = if openo1_protocol::has_non_note_content(&prose_text, &metadata) {
+                    DreamState::Pending
+                } else {
+                    DreamState::Skipped
+                };
+                let result = self
+                    .storage
+                    .chats()
+                    .append_at_head(
+                        AppendChatNode {
+                            id: Some(hook.receipts.node_id.clone()),
+                            chat_id: chat_id.clone(),
+                            parent_id: Some(user_node.id.clone()),
+                            branch_id: Some(branch_id.clone()),
+                            role: ChatRole::Assistant,
+                            content_text: prose_text,
+                            reasoning_text: (!chat.temporary).then_some(outcome.reasoning_text).flatten(),
+                            attachments: Vec::new(),
+                            annotations: Vec::new(),
+                            tool_calls,
+                            usage: Some(outcome.usage),
+                            metadata,
+                            dream_state,
+                        },
+                        None,
+                    )
+                    .await;
+                match result {
+                    Ok(node) => {
+                        if has_openui_blocks {
+                            let lib = openo1_openui::builtin_library();
+                            for (idx, block) in openui_blocks.into_iter().enumerate() {
+                                let doc_id = if idx == 0 {
+                                    format!("ouid_{}", node.id)
+                                } else {
+                                    format!("ouid_{}_{idx}", node.id)
+                                };
+                                if let Ok(doc) = self
+                                    .storage
+                                    .openui()
+                                    .upsert_document(openo1_storage::UpsertOpenUiDocument {
+                                        doc_id: Some(doc_id),
+                                        owner_kind: openo1_storage::OpenUiOwnerKind::ChatNode,
+                                        chat_id: Some(chat_id.clone()),
+                                        branch_id: Some(node.branch_id.clone()),
+                                        node_id: Some(node.id.clone()),
+                                        work_id: None,
+                                        title: String::new(),
+                                        surface: openo1_storage::OpenUiSurface::Inline,
+                                        library_id: lib.id.clone(),
+                                        library_version: lib.version.clone(),
+                                        source_text: block,
+                                        state_json: None,
+                                        saved_queries_json: None,
+                                    })
+                                    .await
+                                {
+                                    self.event_bus
+                                        .publish(
+                                            event_scope.clone(),
+                                            EventMsg::OpenUiUpdated {
+                                                doc_id: doc.doc_id,
+                                                owner_kind: doc.owner_kind.as_str().to_owned(),
+                                                node_id: doc.node_id,
+                                                title: doc.title,
+                                                surface: doc.surface.as_str().to_owned(),
+                                                library_id: doc.library_id,
+                                                revision: doc.revision,
+                                                source_revision: doc.source_revision,
+                                                state_revision: doc.state_revision,
+                                            },
+                                        )
+                                        .await;
+                                }
                             }
                         }
+                        // The model and bridge have stopped using this history.
+                        // Move a long context into the warm cache when uniquely owned.
+                        if outcome.completed && abort_reason.is_none() && let Ok(history) = history_arc
+                            && let Some(history) = Arc::into_inner(history)
+                        {
+                            branch_slot.store(node.id.clone(), history.into_inner());
+                        }
+                        stored = Some((node.id, node.branch_id));
                     }
-                    // The model and bridge have stopped using this history.
-                    // Move a long context into the warm cache when uniquely owned.
-                    if outcome.completed && let Ok(history) = history_arc
-                        && let Some(history) = Arc::into_inner(history)
-                    {
-                        branch_slot.store(node.id.clone(), history.into_inner());
+                    Err(err) => {
+                        tracing::warn!(%chat_id, %turn_id, %err, "failed to persist assistant reply");
+                        abort_reason = Some(TurnAbortReason::Error);
+                        self.event_bus
+                            .publish(
+                                event_scope.clone(),
+                                EventMsg::Error {
+                                    message: "助手回复未能保存，请检查会话分支和存储状态".to_owned(),
+                                },
+                            )
+                            .await;
                     }
-                    stored = Some((node.id, node.branch_id));
-                }
-                Err(err) => {
-                    tracing::warn!(%chat_id, %turn_id, %err, "failed to persist assistant reply");
-                    abort_reason = Some(TurnAbortReason::Error);
-                    self.event_bus
-                        .publish(
-                            event_scope.clone(),
-                            EventMsg::Error {
-                                message: "助手回复未能保存，请检查会话分支和存储状态".to_owned(),
-                            },
-                        )
-                        .await;
                 }
             }
-        } else {
+        } else if abort_reason.is_none() {
             abort_reason = Some(TurnAbortReason::Error);
             self.event_bus
                 .publish(
@@ -3098,6 +3224,7 @@ struct ChatTurnHook {
     receipts: Arc<TurnReceipts>,
     valid_receipt_ids: Arc<StdRwLock<std::collections::HashSet<String>>>,
     skill_registry: openo1_tools::SkillRegistry,
+    frozen_time_line: String,
 }
 
 impl ChatTurnHook {
@@ -3112,6 +3239,7 @@ impl ChatTurnHook {
         binary_artifact_writer: Option<Arc<dyn BinaryArtifactWriter>>,
         library_repo: Option<openo1_storage::LibraryRepo>,
         skill_registry: openo1_tools::SkillRegistry,
+        frozen_time_line: String,
     ) -> Self {
         Self {
             intent,
@@ -3124,6 +3252,7 @@ impl ChatTurnHook {
             receipts,
             valid_receipt_ids: Arc::new(StdRwLock::new(std::collections::HashSet::new())),
             skill_registry,
+            frozen_time_line,
         }
     }
 }
@@ -3139,11 +3268,6 @@ impl TurnHook for ChatTurnHook {
     }
 
     async fn before_model_step(&self, _step: usize, req: &mut openo1_core::ModelRequest) {
-        if self.attached_text.is_empty() {
-            return;
-        }
-        // `TurnFiles::text` is strictly bounded (<= 128 KiB inline; oversized files
-        // emit compact handles + `read_attachment` paging hint). Guard against double push.
         if let Some(content) = req.input.iter_mut().rev().find_map(|item| match item {
             ResponseItem::Message {
                 role: Role::User,
@@ -3151,12 +3275,23 @@ impl TurnHook for ChatTurnHook {
             } => Some(content),
             _ => None,
         }) {
-            let needle = self.attached_text.text.as_ref();
-            if !content
-                .iter()
-                .any(|c| matches!(c, ContentItem::Text { text } if text == needle))
+            // Inject the turn-frozen timestamp into Role::User context once per turn
+            // so the system prompt prefix stays byte-identical across turns and minute boundaries.
+            if !self.frozen_time_line.is_empty()
+                && !content
+                    .iter()
+                    .any(|c| matches!(c, ContentItem::Text { text } if text.starts_with("当前时间：")))
             {
-                content.push(ContentItem::text(needle.to_owned()));
+                content.push(ContentItem::text(self.frozen_time_line.clone()));
+            }
+            if !self.attached_text.is_empty() {
+                let needle = self.attached_text.text.as_ref();
+                if !content
+                    .iter()
+                    .any(|c| matches!(c, ContentItem::Text { text } if text == needle))
+                {
+                    content.push(ContentItem::text(needle.to_owned()));
+                }
             }
         }
     }
@@ -3180,6 +3315,12 @@ impl TurnHook for ChatTurnHook {
     async fn on_accepted_step_text(&self, _step: usize, text: &str) {
         if !text.trim().is_empty() {
             self.receipts.push_text(text.to_owned());
+        }
+    }
+
+    async fn on_delivered_answer(&self, _step: usize, text: &str) {
+        if !text.trim().is_empty() {
+            self.receipts.push_answer(text.to_owned());
         }
     }
 
@@ -3257,6 +3398,9 @@ impl TurnHook for ChatTurnHook {
 fn compact_arguments_preview(tool_name: &str, payload: &openo1_tools::ToolPayload) -> String {
     if tool_name == "apply_patch" {
         return "apply_patch".to_owned();
+    }
+    if tool_name == openo1_tools::handlers::LOOP_TOOL_NAME {
+        return String::new();
     }
     let raw = payload.preview();
     let trimmed = raw.trim();
@@ -3511,6 +3655,18 @@ fn project_display_meta(tool_name: &str, meta: &Value) -> Option<Value> {
 // Prompt Formatting Helpers
 // ---------------------------------------------------------------------------
 
+fn build_persisted_delivered_only(
+    tool_calls: &[Value],
+    raw_timeline: Vec<crate::chat_tools::TimelineEntry>,
+) -> (String, Vec<String>, Option<Vec<Value>>) {
+    use crate::chat_tools::TimelineEntry;
+    let filtered: Vec<TimelineEntry> = raw_timeline
+        .into_iter()
+        .filter(|entry| matches!(entry, TimelineEntry::Answer(_) | TimelineEntry::Tools { .. }))
+        .collect();
+    build_persisted_reply("", tool_calls, filtered)
+}
+
 fn build_persisted_reply(
     last_agent_message: &str,
     tool_calls: &[Value],
@@ -3519,7 +3675,9 @@ fn build_persisted_reply(
     use crate::chat_tools::TimelineEntry;
 
     let has_text_step = raw_timeline.iter().any(|entry| match entry {
-        TimelineEntry::Text(t) | TimelineEntry::Milestone(t) => !t.trim().is_empty(),
+        TimelineEntry::Text(t) | TimelineEntry::Answer(t) | TimelineEntry::Milestone(t) => {
+            !t.trim().is_empty()
+        }
         TimelineEntry::Tools { .. } => false,
     });
     if tool_calls.is_empty() || !has_text_step {
@@ -3553,6 +3711,32 @@ fn build_persisted_reply(
                     prose.push_str(&raw);
                     let end = prose.len();
                     timeline.push(json!({ "k": "text", "r": "milestone", "s": start, "e": end }));
+                }
+            }
+            TimelineEntry::Answer(raw) => {
+                let split = openo1_openui::extract_readable_text(&raw);
+                let has_markers = raw.contains("```openui") || raw.contains("]]>openui:");
+                let has_blocks = !split.blocks.is_empty();
+                let block_start = blocks.len();
+                blocks.extend(split.blocks);
+                let block_end = blocks.len();
+                let seg_prose = if has_markers || has_blocks {
+                    split.prose
+                } else {
+                    raw
+                };
+                if !seg_prose.trim().is_empty() {
+                    if !prose.is_empty() {
+                        prose.push_str("\n\n");
+                    }
+                    let start = prose.len();
+                    prose.push_str(&seg_prose);
+                    let end = prose.len();
+                    // Explicitly delivered answers never collapse into interim notes, even if short.
+                    timeline.push(json!({ "k": "text", "r": "answer", "s": start, "e": end }));
+                }
+                for idx in block_start..block_end {
+                    timeline.push(json!({ "k": "openui", "i": idx }));
                 }
             }
             TimelineEntry::Text(raw) => {
@@ -3615,11 +3799,18 @@ fn assemble_single_system_prompt(
     zone1: &Zone1Snapshot,
     project: &str,
     temporary: bool,
-    include_memory_attribution: bool,
+    can_recall_memory: bool,
+    can_save_memory: bool,
+    has_loop_tool: bool,
 ) -> String {
-    let time_line = current_time_line();
+    let include_memory_attribution = can_recall_memory || can_save_memory;
     let mem_addendum = if include_memory_attribution {
         openo1_protocol::CHAT_MEMORY_ATTRIBUTION_ADDENDUM
+    } else {
+        ""
+    };
+    let loop_prompt = if has_loop_tool {
+        openo1_protocol::LOOP_TOOL_PROMPT
     } else {
         ""
     };
@@ -3631,6 +3822,7 @@ fn assemble_single_system_prompt(
     let mut out = String::with_capacity(
         openo1_protocol::OPENO1_AGENT_CORE_PROMPT.len()
             + openo1_protocol::CHAT_DIALOGUE_ADDENDUM.len()
+            + loop_prompt.len()
             + mem_addendum.len()
             + openo1_protocol::CHAT_TOOLS_CORE_PROMPT.len()
             + work_tools.len()
@@ -3640,12 +3832,15 @@ fn assemble_single_system_prompt(
             + cap_appendix.len()
             + zone1.rendered_text.len()
             + project.len()
-            + time_line.len()
             + 256,
     );
     out.push_str(openo1_protocol::OPENO1_AGENT_CORE_PROMPT);
     out.push_str("\n\n");
     out.push_str(openo1_protocol::CHAT_DIALOGUE_ADDENDUM);
+    if !loop_prompt.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(loop_prompt);
+    }
     if !mem_addendum.is_empty() {
         out.push_str("\n\n");
         out.push_str(mem_addendum);
@@ -3653,11 +3848,11 @@ fn assemble_single_system_prompt(
     out.push_str("\n\n");
     out.push_str(openo1_protocol::CHAT_TOOLS_CORE_PROMPT);
     out.push_str("\n\n## 记忆与轻互动工具\n");
-    if include_memory_attribution {
+    if can_recall_memory {
         out.push_str(openo1_protocol::CHAT_TOOLS_MEMORY_RECALL_LINE);
         out.push('\n');
     }
-    if !temporary {
+    if can_save_memory {
         out.push_str(openo1_protocol::CHAT_TOOLS_SAVE_MEMORY_LINE);
         out.push('\n');
     }
@@ -3668,15 +3863,17 @@ fn assemble_single_system_prompt(
     }
     out.push_str("\n\n");
     out.push_str(openo1_protocol::SKILLS_PROTOCOL_PROMPT);
-    if !skill_index.is_empty() {
-        out.push_str("\n\n");
-        out.push_str(skill_index);
-    }
     out.push_str("\n\n");
     out.push_str(openo1_protocol::MILESTONE_AND_BLOCKER_PROMPT);
     if !cap_appendix.is_empty() {
         out.push_str("\n\n");
         out.push_str(cap_appendix);
+    }
+    // Keep mutable blocks (`skill_index`, Zone 1, project context) strictly after immutable
+    // Zone 0 guidance so skill edits never invalidate the fixed prefix cache.
+    if !skill_index.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(skill_index);
     }
     if !zone1.rendered_text.is_empty() {
         out.push_str("\n\n");
@@ -3686,17 +3883,12 @@ fn assemble_single_system_prompt(
         out.push_str("\n\n");
         out.push_str(project);
     }
-    // Appended at the very tail so Zone 0 / capabilities / Zone 1 stay prefix-cache stable.
-    out.push_str("\n\n");
-    out.push_str(&time_line);
     out
 }
 
-/// Formats the current local date, time, weekday, and UTC offset with zero external crates.
-fn current_time_line() -> String {
-    let unix_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs()) as i64;
+/// Formats a frozen turn timestamp with zero external crates.
+/// On non-Windows targets without libc timezone lookup, falls back to explicit UTC (`UTC+00:00`).
+fn format_time_line(unix_secs: i64) -> String {
     #[cfg(windows)]
     let offset_min: i32 = {
         use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
@@ -3756,15 +3948,26 @@ fn current_time_line() -> String {
 fn chat_node_to_response_item(node: &ChatNode) -> Option<ResponseItem> {
     let without_notes = openo1_protocol::strip_timeline_notes(&node.content_text, &node.metadata);
     let cleaned = openo1_openui::strip_protocol_markers(&without_notes).into_owned();
-    response_item_from_parts(
+    let mut item = response_item_from_parts(
         node.role,
         cleaned.into(),
         node.attachments.iter().cloned(),
         &node.annotations,
-    )
+    )?;
+    if node.role == ChatRole::User
+        && node.created_at_ms > 0
+        && let ResponseItem::Message { content, .. } = &mut item
+    {
+        content.push(ContentItem::text(format_time_line(
+            (node.created_at_ms / 1000) as i64,
+        )));
+    }
+    Some(item)
 }
 
 fn chat_node_into_response_item(node: ChatNode, tool_scope: &str) -> Option<ResponseItem> {
+    let created_at_ms = node.created_at_ms;
+    let role = node.role;
     let without_notes = openo1_protocol::strip_timeline_notes(&node.content_text, &node.metadata);
     let mut text = openo1_openui::strip_protocol_markers(&without_notes).into_owned();
     if node.role == ChatRole::Assistant && !node.tool_calls.is_empty() {
@@ -3814,7 +4017,16 @@ fn chat_node_into_response_item(node: ChatNode, tool_scope: &str) -> Option<Resp
             );
         }
     }
-    response_item_from_parts(node.role, text.into(), node.attachments, &node.annotations)
+    let mut item = response_item_from_parts(role, text.into(), node.attachments, &node.annotations)?;
+    if role == ChatRole::User
+        && created_at_ms > 0
+        && let ResponseItem::Message { content, .. } = &mut item
+    {
+        content.push(ContentItem::text(format_time_line(
+            (created_at_ms / 1000) as i64,
+        )));
+    }
+    Some(item)
 }
 
 fn response_item_from_parts(
@@ -3968,5 +4180,62 @@ mod timeline_tests {
         assert_eq!(plain, "纯文本回复");
         assert!(plain_blocks.is_empty());
         assert!(plain_meta.is_none());
+    }
+
+    #[test]
+    fn system_prompt_prefix_order_and_memory_gating_align() {
+        let z1 = Zone1Snapshot {
+            version: 1,
+            locked_at_ms: 0,
+            rendered_text: "## Zone 1 Test".into(),
+            ..Default::default()
+        };
+        let prompt_temp_recall = assemble_single_system_prompt(
+            "",
+            "## Available Skills\n- `demo`",
+            &z1,
+            "",
+            true,
+            true,
+            false,
+            true,
+        );
+        assert!(prompt_temp_recall.contains(openo1_protocol::LOOP_TOOL_PROMPT));
+        assert!(
+            !prompt_temp_recall.contains("当前时间："),
+            "timestamp must live in per-turn Role::User, not system prompt"
+        );
+        let milestone_pos = prompt_temp_recall
+            .find(openo1_protocol::MILESTONE_AND_BLOCKER_PROMPT)
+            .unwrap();
+        let skills_pos = prompt_temp_recall.find("## Available Skills").unwrap();
+        assert!(
+            skills_pos > milestone_pos,
+            "mutable skill_index must follow immutable Zone 0 guidance"
+        );
+        assert!(prompt_temp_recall.contains(openo1_protocol::CHAT_MEMORY_ATTRIBUTION_ADDENDUM));
+        assert!(prompt_temp_recall.contains(openo1_protocol::CHAT_TOOLS_MEMORY_RECALL_LINE));
+        assert!(!prompt_temp_recall.contains(openo1_protocol::CHAT_TOOLS_SAVE_MEMORY_LINE));
+
+        let prompt_save_no_recall = assemble_single_system_prompt(
+            "",
+            "",
+            &z1,
+            "",
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(!prompt_save_no_recall.contains(openo1_protocol::LOOP_TOOL_PROMPT));
+        assert!(prompt_save_no_recall.contains(openo1_protocol::CHAT_MEMORY_ATTRIBUTION_ADDENDUM));
+        assert!(!prompt_save_no_recall.contains(openo1_protocol::CHAT_TOOLS_MEMORY_RECALL_LINE));
+        assert!(prompt_save_no_recall.contains(openo1_protocol::CHAT_TOOLS_SAVE_MEMORY_LINE));
+
+        // Frozen timestamp helper is deterministic for a given epoch second.
+        let t1 = format_time_line(1_700_000_000);
+        let t2 = format_time_line(1_700_000_000);
+        assert_eq!(t1, t2);
+        assert!(t1.starts_with("当前时间："));
     }
 }

@@ -337,7 +337,7 @@ pub(super) fn prepare_dispatch(
         let mut history = std::mem::take(&mut session.history).into_manager();
         history.compact_if_needed(available, 12);
         if history.estimated_tokens() <= available {
-            session.history.items = history.into_prompt_without_reasoning();
+            session.history = crate::ContextSnapshot::from_manager(&history);
             return;
         }
     }

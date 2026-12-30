@@ -316,6 +316,10 @@ impl ToolHandler for BrowserDomSnapshotHandler {
         false
     }
 
+    fn replay_class(&self, _inv: &ToolInvocation) -> crate::registry::ReplayClass {
+        crate::registry::ReplayClass::StatefulExternalRead
+    }
+
     fn concurrency_domain(&self, inv: &ToolInvocation) -> ConcurrencyDomain {
         let tid = parse_fn_args::<DomSnapshotArgs>(self.name(), &inv.payload)
             .map(|a| a.tab_id)
@@ -427,6 +431,10 @@ impl ToolHandler for BrowserScreenshotHandler {
 
     fn is_mutating(&self, _inv: &ToolInvocation) -> bool {
         false
+    }
+
+    fn replay_class(&self, _inv: &ToolInvocation) -> crate::registry::ReplayClass {
+        crate::registry::ReplayClass::StatefulExternalRead
     }
 
     fn concurrency_domain(&self, inv: &ToolInvocation) -> ConcurrencyDomain {

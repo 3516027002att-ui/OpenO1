@@ -346,6 +346,9 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
     let last_activity_idx = events.iter().rposition(|e| {
         !matches!(e.kind, Kind::AgentMessage { .. } | Kind::Reasoning { .. })
     });
+    let mut seen_answer_role = false;
+    let mut answer_only_parts: Vec<&str> = Vec::new();
+    let mut delivered_parts: Vec<&str> = Vec::new();
     for (i, entry) in events.iter().enumerate() {
         if merged.get(next).is_some_and(|s| s.at() <= entry.ts_ms) {
             column = activity::append(column, root, &events[group..i]);
@@ -362,12 +365,14 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
                 column = column.child(activity::persisted_reasoning(root, entry.seq, text));
             }
             Kind::AgentMessage { message, role } => {
+                let is_answer = role.as_deref() == Some("answer");
                 let is_milestone = role.as_deref() == Some("milestone");
                 let is_final = !is_milestone
                     && Some(i) == last_message
                     && final_text == Some(message.trim());
                 let is_note = !is_final
                     && !is_milestone
+                    && !is_answer
                     && match role.as_deref() {
                         Some("note") => true,
                         _ => {
@@ -377,6 +382,13 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
                     };
                 if is_note {
                     continue;
+                }
+                if is_answer {
+                    seen_answer_role = true;
+                    answer_only_parts.push(message.trim());
+                    delivered_parts.push(message.trim());
+                } else if seen_answer_role && !is_milestone {
+                    delivered_parts.push(message.trim());
                 }
                 column = activity::append(column, root, &events[group..i]);
                 group = i + 1;
@@ -408,6 +420,13 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
         }
     }
     column = activity::append(column, root, &events[group..]);
+    if !final_shown
+        && seen_answer_role
+        && let Some(body) = final_text
+        && (answer_only_parts.join("\n\n") == body || delivered_parts.join("\n\n") == body)
+    {
+        final_shown = true;
+    }
     if !latest {
         return column;
     }

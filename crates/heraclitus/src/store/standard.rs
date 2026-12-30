@@ -150,7 +150,7 @@ pub(super) fn restore(
         .map(|v| v.compacted_through_idx)
         != boundary
     {
-        full.context = ContextSnapshot::from_visible(full.context.items, boundary);
+        full.context = ContextSnapshot::from_visible(full.context.items, boundary, None);
     }
     Ok(full)
 }

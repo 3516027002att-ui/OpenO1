@@ -55,12 +55,7 @@ async fn multi_step_coding_loop_end_to_end() {
                 arguments: json!({"file_path": "lib.txt"}).to_string(),
             },
         ],
-        usage: TokenUsage {
-            input_tokens: 100,
-            output_tokens: 20,
-            cached_input_tokens: 0,
-            total_tokens: 120,
-        },
+        usage: TokenUsage::with_cache_metrics(100, 20, Some(0), 120),
     })
     .await;
 
@@ -86,12 +81,7 @@ async fn multi_step_coding_loop_end_to_end() {
                 input: "*** Begin Patch\n*** Update File: lib.txt\n@@\n-version = 1\n+version = 2\n*** End Patch".into(),
             },
         ],
-        usage: TokenUsage {
-            input_tokens: 150,
-            output_tokens: 40,
-            cached_input_tokens: 50,
-            total_tokens: 190,
-        },
+        usage: TokenUsage::with_cache_metrics(150, 40, Some(50), 190),
     })
     .await;
 
@@ -102,12 +92,7 @@ async fn multi_step_coding_loop_end_to_end() {
             name: "exec_command".into(),
             arguments: json!({"cmd": "dir"}).to_string(),
         }],
-        usage: TokenUsage {
-            input_tokens: 180,
-            output_tokens: 15,
-            cached_input_tokens: 100,
-            total_tokens: 195,
-        },
+        usage: TokenUsage::with_cache_metrics(180, 15, Some(100), 195),
     })
     .await;
 
@@ -117,12 +102,7 @@ async fn multi_step_coding_loop_end_to_end() {
             Role::Assistant,
             "Updated lib.txt to version = 2 and verified workspace.",
         )],
-        usage: TokenUsage {
-            input_tokens: 200,
-            output_tokens: 25,
-            cached_input_tokens: 150,
-            total_tokens: 225,
-        },
+        usage: TokenUsage::with_cache_metrics(200, 25, Some(150), 225),
     })
     .await;
 
@@ -613,7 +593,8 @@ async fn http_wire_adapters_responses_and_chat_completions_sse() {
 
     assert_eq!(*reasoning_deltas.lock().await, "深度思考");
     assert_eq!(chat_out.usage.total_tokens, 15);
-    assert_eq!(chat_out.usage.cached_input_tokens, 8);
+    assert_eq!(chat_out.usage.cached_input_tokens, Some(8));
+    assert_eq!(chat_out.usage.cache_reported_input_tokens, 10);
     assert_eq!(chat_out.items[0].reasoning_text(), Some("深度思考"));
     assert_eq!(
         chat_out.items[1].message_text().as_deref(),

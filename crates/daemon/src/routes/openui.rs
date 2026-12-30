@@ -406,20 +406,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "patch body: {patched}");
         assert_eq!(patched["document"]["revision"], 2);
 
-        // 7. PATCH /state CAS conflict vs success.
-        let (st, _) = read_json(
-            router
-                .clone()
-                .oneshot(req(
-                    "PATCH",
-                    "/v1/openui/documents/ouid_test_1/state",
-                    None,
-                    Some(json!({ "expected_revision": 1, "state_json": "{\"$x\":1}" })),
-                ))
-                .await?,
-        )
-        .await;
-        assert_eq!(st, StatusCode::CONFLICT);
+        // 7. PATCH /state uses independent `state_revision` (unaffected by source patch above).
         let (st, st_ok) = read_json(
             router
                 .clone()
@@ -427,12 +414,28 @@ mod tests {
                     "PATCH",
                     "/v1/openui/documents/ouid_test_1/state",
                     None,
-                    Some(json!({ "expected_revision": 2, "state_json": "{\"$x\":1}" })),
+                    Some(json!({ "expected_state_revision": 1, "state_json": "{\"$x\":1}" })),
                 ))
                 .await?,
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(st_ok["document"]["state_revision"], 2);
+        assert_eq!(st_ok["document"]["source_revision"], 2);
+        // Stale state_revision must still conflict with 409.
+        let (st, _) = read_json(
+            router
+                .clone()
+                .oneshot(req(
+                    "PATCH",
+                    "/v1/openui/documents/ouid_test_1/state",
+                    None,
+                    Some(json!({ "expected_state_revision": 1, "state_json": "{\"$x\":2}" })),
+                ))
+                .await?,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
         assert_eq!(st_ok["document"]["revision"], 3);
 
         // 8. Query RPC allowlist + forbidden tool rejection + Work/Chat isolation.

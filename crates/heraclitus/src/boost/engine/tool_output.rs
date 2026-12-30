@@ -84,6 +84,7 @@ pub(super) fn register(
             .filter(|name| {
                 // Project memory has its own live, revocation-aware reader.
                 name != "project_memory_recall"
+                    && name != openo1_tools::handlers::LOOP_TOOL_NAME
                     && name != TOOL_NAME
                     && is_tool_permitted_by_policy(name, &hook.constraints.capabilities)
             })

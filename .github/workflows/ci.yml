@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  backend:
+    name: Backend Workspace (Cargo.toml)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Check backend workspace
+        run: cargo check --workspace --all-targets
+      - name: Test backend workspace
+        run: cargo test --workspace
+      - name: Clippy backend workspace
+        run: cargo clippy --workspace --all-targets
+
+  desktop:
+    name: Desktop Workspace (apps/desktop/Cargo.toml)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Check desktop workspace
+        run: cargo check --manifest-path apps/desktop/Cargo.toml --all-targets
+      - name: Test desktop workspace
+        run: cargo test --manifest-path apps/desktop/Cargo.toml
+      - name: Clippy desktop workspace
+        run: cargo clippy --manifest-path apps/desktop/Cargo.toml --all-targets

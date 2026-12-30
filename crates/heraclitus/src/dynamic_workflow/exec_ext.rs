@@ -5,17 +5,18 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
+use openo1_tools::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::journal::check_not_symlink;
+use super::journal::{check_not_symlink, check_single_link, ensure_safe_dir};
 use super::runtime::WorkflowRunSummary;
 
 pub const MIN_YIELD_TIME_MS: u64 = 100;
@@ -24,6 +25,9 @@ pub const MIN_EXEC_OUTPUT_TOKENS: usize = 64;
 pub const MAX_EXEC_OUTPUT_TOKENS: usize = 32_768;
 pub const MAX_KV_KEY_BYTES: usize = 128;
 pub const MAX_KV_STORE_BYTES: usize = 1_048_576;
+pub const KV_SCHEMA_VERSION: u32 = 2;
+pub const MAX_KV_TOMBSTONES: usize = 256;
+const KV_RENAME_RETRIES: usize = 5;
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 15_000;
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_TRACKED_CELLS: usize = 32;
@@ -75,6 +79,108 @@ pub fn parse_exec_pragma(script: &str) -> Result<ExecPragma, String> {
 // ---------------------------------------------------------------------------
 
 static KV_WRITE_LOCK: StdMutex<()> = StdMutex::new(());
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvEntryV2 {
+    pub rev: u64,
+    #[serde(default)]
+    pub deleted: bool,
+    pub value_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvStoreV2 {
+    pub schema_version: u32,
+    pub next_rev: u64,
+    #[serde(default)]
+    pub tombstone_floor_rev: u64,
+    #[serde(default)]
+    pub entries: BTreeMap<String, KvEntryV2>,
+}
+
+impl Default for KvStoreV2 {
+    fn default() -> Self {
+        Self {
+            schema_version: KV_SCHEMA_VERSION,
+            next_rev: 1,
+            tombstone_floor_rev: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvReadSnapshot {
+    pub kv_key: String,
+    pub existed: bool,
+    pub rev: u64,
+    pub value_hash: String,
+    pub tombstone_floor_rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KvWriteOutcome {
+    Written {
+        new_rev: u64,
+        deleted: bool,
+        value_hash: String,
+        tombstone_floor_rev: u64,
+    },
+    StaleConflict {
+        current_rev: u64,
+        value_hash: String,
+    },
+}
+
+fn kv_value_hash(value: &Value) -> String {
+    let encoded = serde_json::to_vec(value).unwrap_or_default();
+    sha256_hex(&encoded)
+}
+
+fn absent_value_hash() -> String {
+    sha256_hex(b"<absent>")
+}
+
+fn open_kv_process_lock(workflow_dir: &Path) -> Result<std::fs::File, String> {
+    ensure_safe_dir(workflow_dir)?;
+    let lock_path = workflow_dir.join(".kv_store.lock");
+    check_not_symlink(&lock_path)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("failed opening workflow kv lock {}: {e}", lock_path.display()))?;
+    check_single_link(&file, &lock_path)?;
+    file.lock()
+        .map_err(|e| format!("failed locking workflow kv lock {}: {e}", lock_path.display()))?;
+    Ok(file)
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..KV_RENAME_RETRIES {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt + 1 < KV_RENAME_RETRIES
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                    ) =>
+            {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
 
 fn is_forbidden_kv_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
@@ -155,35 +261,129 @@ fn validate_kv_key(key: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-fn read_kv_map(workflow_dir: &Path) -> Result<BTreeMap<String, Value>, String> {
+fn read_kv_store(workflow_dir: &Path) -> Result<KvStoreV2, String> {
     let path = workflow_dir.join("kv_store.json");
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
     check_not_symlink(&path)?;
-    let bytes = fs::read(&path)
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(KvStoreV2::default()),
+        Err(e) => return Err(format!("failed inspecting workflow kv_store: {e}")),
+    }
+    let mut file = std::fs::File::open(&path)
+        .map_err(|e| format!("failed opening workflow kv_store: {e}"))?;
+    check_single_link(&file, &path)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed inspecting workflow kv_store: {e}"))?;
+    if meta.len() > MAX_KV_STORE_BYTES as u64 {
+        return Err("workflow kv_store exceeds size cap".to_owned());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes)
         .map_err(|e| format!("failed reading workflow kv_store: {e}"))?;
     if bytes.len() > MAX_KV_STORE_BYTES {
         return Err("workflow kv_store exceeds size cap".to_owned());
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|e| format!("failed parsing workflow kv_store: {e}"))
+    let raw: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("failed parsing workflow kv_store: {e}"))?;
+    if raw.get("schema_version").and_then(Value::as_u64) == Some(u64::from(KV_SCHEMA_VERSION)) {
+        serde_json::from_value(raw)
+            .map_err(|e| format!("failed parsing workflow kv_store v2: {e}"))
+    } else {
+        // Backward-compatible upgrade from legacy flat `{ key: value }` JSON.
+        let legacy: BTreeMap<String, Value> = serde_json::from_value(raw)
+            .map_err(|e| format!("failed parsing legacy workflow kv_store: {e}"))?;
+        let mut store = KvStoreV2::default();
+        for (k, v) in legacy {
+            let rev = store.next_rev;
+            store.next_rev = store.next_rev.saturating_add(1);
+            let value_hash = kv_value_hash(&v);
+            store.entries.insert(
+                k,
+                KvEntryV2 {
+                    rev,
+                    deleted: false,
+                    value_hash,
+                    value: Some(v),
+                },
+            );
+        }
+        Ok(store)
+    }
+}
+
+fn prune_tombstones(store: &mut KvStoreV2) {
+    let mut tombstones: Vec<(u64, String)> = store
+        .entries
+        .iter()
+        .filter(|(_, e)| e.deleted)
+        .map(|(k, e)| (e.rev, k.clone()))
+        .collect();
+    if tombstones.len() <= MAX_KV_TOMBSTONES {
+        return;
+    }
+    tombstones.sort_by_key(|(rev, _)| *rev);
+    let excess = tombstones.len() - MAX_KV_TOMBSTONES;
+    for (rev, key) in tombstones.into_iter().take(excess) {
+        store.entries.remove(&key);
+        if rev > store.tombstone_floor_rev {
+            store.tombstone_floor_rev = rev;
+        }
+    }
 }
 
 pub fn kv_store_put(workflow_dir: &Path, key: &str, value: Value) -> Result<(), String> {
+    match kv_store_put_checked(workflow_dir, key, value, None)? {
+        KvWriteOutcome::Written { .. } => Ok(()),
+        KvWriteOutcome::StaleConflict { current_rev, .. } => {
+            Err(format!("kv write conflict on '{key}' at rev {current_rev}"))
+        }
+    }
+}
+
+pub fn kv_store_put_checked(
+    workflow_dir: &Path,
+    key: &str,
+    value: Value,
+    expected_rev: Option<u64>,
+) -> Result<KvWriteOutcome, String> {
     let clean_key = validate_kv_key(key)?;
     let _guard = KV_WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    fs::create_dir_all(workflow_dir)
-        .map_err(|e| format!("failed creating workflow dir: {e}"))?;
+    let _proc_lock = open_kv_process_lock(workflow_dir)?;
     let path = workflow_dir.join("kv_store.json");
     check_not_symlink(&path)?;
-    let mut map = read_kv_map(workflow_dir)?;
-    if value.is_null() {
-        map.remove(&clean_key);
-    } else {
-        map.insert(clean_key, value);
+    let mut store = read_kv_store(workflow_dir)?;
+    let current_rev = store.entries.get(&clean_key).map_or(0, |e| e.rev);
+    if let Some(exp) = expected_rev
+        && current_rev > exp
+    {
+        let value_hash = store
+            .entries
+            .get(&clean_key)
+            .map_or_else(absent_value_hash, |e| e.value_hash.clone());
+        return Ok(KvWriteOutcome::StaleConflict {
+            current_rev,
+            value_hash,
+        });
     }
-    let bytes = serde_json::to_vec(&map)
+    let new_rev = store.next_rev.max(1);
+    store.next_rev = new_rev.saturating_add(1);
+    let (deleted, value_hash, stored_value) = if value.is_null() {
+        (true, kv_value_hash(&Value::Null), None)
+    } else {
+        (false, kv_value_hash(&value), Some(value))
+    };
+    store.entries.insert(
+        clean_key,
+        KvEntryV2 {
+            rev: new_rev,
+            deleted,
+            value_hash: value_hash.clone(),
+            value: stored_value,
+        },
+    );
+    prune_tombstones(&mut store);
+    let bytes = serde_json::to_vec(&store)
         .map_err(|e| format!("failed serializing workflow kv_store: {e}"))?;
     if bytes.len() > MAX_KV_STORE_BYTES {
         return Err(format!(
@@ -203,18 +403,53 @@ pub fn kv_store_put(workflow_dir: &Path, key: &str, value: Value) -> Result<(), 
         let _ = fs::remove_file(&temp);
         return Err(format!("failed writing temp kv_store: {e}"));
     }
-    if let Err(e) = fs::rename(&temp, &path) {
+    if let Err(e) = rename_with_retry(&temp, &path) {
         let _ = fs::remove_file(&temp);
         return Err(format!("failed replacing workflow kv_store: {e}"));
     }
-    Ok(())
+    Ok(KvWriteOutcome::Written {
+        new_rev,
+        deleted,
+        value_hash,
+        tombstone_floor_rev: store.tombstone_floor_rev,
+    })
 }
 
 pub fn kv_store_get(workflow_dir: &Path, key: &str) -> Result<Option<Value>, String> {
+    Ok(kv_store_get_versioned(workflow_dir, key)?.value)
+}
+
+pub fn kv_store_get_versioned(workflow_dir: &Path, key: &str) -> Result<KvReadSnapshot, String> {
     let clean_key = validate_kv_key(key)?;
     let _guard = KV_WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let map = read_kv_map(workflow_dir)?;
-    Ok(map.get(&clean_key).cloned())
+    let _proc_lock = open_kv_process_lock(workflow_dir)?;
+    let store = read_kv_store(workflow_dir)?;
+    Ok(match store.entries.get(&clean_key) {
+        Some(entry) if !entry.deleted => KvReadSnapshot {
+            kv_key: clean_key,
+            existed: true,
+            rev: entry.rev,
+            value_hash: entry.value_hash.clone(),
+            tombstone_floor_rev: store.tombstone_floor_rev,
+            value: entry.value.clone(),
+        },
+        Some(entry) => KvReadSnapshot {
+            kv_key: clean_key,
+            existed: false,
+            rev: entry.rev,
+            value_hash: entry.value_hash.clone(),
+            tombstone_floor_rev: store.tombstone_floor_rev,
+            value: None,
+        },
+        None => KvReadSnapshot {
+            kv_key: clean_key,
+            existed: false,
+            rev: 0,
+            value_hash: absent_value_hash(),
+            tombstone_floor_rev: store.tombstone_floor_rev,
+            value: None,
+        },
+    })
 }
 
 // ---------------------------------------------------------------------------

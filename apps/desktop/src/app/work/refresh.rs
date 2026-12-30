@@ -130,11 +130,8 @@ impl WorkView {
     // REST nor replay provides a watermark permitting addition to a snapshot.
     pub fn observe_usage(&mut self, delta: TokenUsage) {
         let observed = self.live_usage.get_or_insert_with(TokenUsage::default);
-        observed.input_tokens = observed.input_tokens.saturating_add(delta.input_tokens);
-        observed.output_tokens = observed.output_tokens.saturating_add(delta.output_tokens);
-        observed.cached_input_tokens = observed
-            .cached_input_tokens
-            .saturating_add(delta.cached_input_tokens);
-        observed.total_tokens = observed.total_tokens.saturating_add(delta.total_tokens);
+        let base_total = observed.display_total();
+        *observed += delta;
+        observed.total_tokens = base_total.saturating_add(delta.display_total());
     }
 }

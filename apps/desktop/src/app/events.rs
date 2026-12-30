@@ -95,21 +95,29 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
             revision,
             ..
         } => {
+            let for_active_work = scope.work_id.is_some()
+                && for_work_project
+                && state
+                    .openui
+                    .active_owner
+                    .as_deref()
+                    .is_some_and(|o| o.strip_prefix("work:") == scope.work_id.as_deref());
             state
                 .openui
                 .note_remote_update(doc_id.clone(), revision, scope.chat_id.clone());
-            if surface == "canvas" && (for_active_chat || scope.work_id.is_some()) {
+            if surface == "canvas" && (for_active_chat || for_active_work) {
                 state.openui.active_canvas_doc = Some(doc_id);
             }
         }
         EventMsg::OpenUiStateChanged {
             doc_id,
             revision,
+            state_revision,
             state_json,
         } => {
             state
                 .openui
-                .apply_state_snapshot(&doc_id, revision, state_json);
+                .apply_state_snapshot(&doc_id, revision, state_revision, state_json);
         }
         EventMsg::ShutdownComplete => {
             state.conn.phase = ConnPhase::Offline;
@@ -220,15 +228,9 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
                             match &other {
                                 EventMsg::TokenCount(usage) => {
                                     let cur = slot.live_usage.get_or_insert_default();
-                                    cur.input_tokens =
-                                        cur.input_tokens.saturating_add(usage.input_tokens);
-                                    cur.output_tokens =
-                                        cur.output_tokens.saturating_add(usage.output_tokens);
-                                    cur.cached_input_tokens = cur
-                                        .cached_input_tokens
-                                        .saturating_add(usage.cached_input_tokens);
-                                    cur.total_tokens =
-                                        cur.total_tokens.saturating_add(usage.display_total());
+                                    let cur_total = cur.display_total();
+                                    *cur += *usage;
+                                    cur.total_tokens = cur_total.saturating_add(usage.display_total());
                                 }
                                 EventMsg::WorkContextStats(stats) if scope.worker_id.is_none() => {
                                     slot.context_stats = Some(stats.clone());
@@ -327,6 +329,100 @@ fn push_live_text_delta(live: &mut LiveTurn, delta: &str) {
             role: openo1_protocol::TimelineTextRole::Body,
         });
     }
+}
+
+fn retract_unfinalized_loop_draft(live: &mut LiveTurn) {
+    // On a pure `loop` step, core suppresses `AgentMessage` so any still-unfinalized
+    // trailing Body delta belongs to that suppressed draft. Mixed batches emit
+    // `AgentMessage` and non-loop `ToolCallBegin` before `loop`.
+    if matches!(
+        live.segments.last(),
+        Some(LiveSegment::Text {
+            finalized: false,
+            role: openo1_protocol::TimelineTextRole::Body,
+            ..
+        })
+    ) {
+        live.segments.pop();
+        let keep_len = live
+            .segments
+            .iter()
+            .filter_map(|seg| match *seg {
+                LiveSegment::Text { end, .. } => Some(end),
+                LiveSegment::Tools { .. } => None,
+            })
+            .max()
+            .unwrap_or(0);
+        live.message.truncate(keep_len);
+    }
+}
+
+fn live_already_has_message(live: &LiveTurn, message: &str) -> bool {
+    let target = message.trim();
+    if target.is_empty() {
+        return true;
+    }
+    let last_tools_idx = live
+        .segments
+        .iter()
+        .rposition(|seg| matches!(seg, LiveSegment::Tools { start, end } if *start < *end));
+    let mut seen_answer = false;
+    let mut answer_only = Vec::new();
+    let mut combined = Vec::new();
+    let mut non_note = Vec::new();
+    let mut trailing_body: Option<&str> = None;
+    for (idx, seg) in live.segments.iter().enumerate() {
+        if let LiveSegment::Text {
+            start,
+            end,
+            finalized: true,
+            role,
+        } = *seg
+        {
+            if role == openo1_protocol::TimelineTextRole::Answer {
+                seen_answer = true;
+            }
+            if !seen_answer {
+                continue;
+            }
+            let Some(slice) = live.message.get(start..end) else {
+                continue;
+            };
+            if slice.trim().is_empty() {
+                continue;
+            }
+            if role == openo1_protocol::TimelineTextRole::Answer {
+                answer_only.push(slice);
+                combined.push(slice);
+                non_note.push(slice);
+                trailing_body = None;
+            } else if role == openo1_protocol::TimelineTextRole::Body {
+                combined.push(slice);
+                let before_tools = last_tools_idx.is_some_and(|ti| idx < ti);
+                let is_note = before_tools
+                    && !crate::ui::openui::text_has_openui(slice)
+                    && openo1_protocol::is_interim_note_text(slice);
+                if !is_note {
+                    non_note.push(slice);
+                }
+                trailing_body = (!before_tools).then_some(slice);
+            }
+        }
+    }
+    if !seen_answer {
+        return false;
+    }
+    let answer_joined = answer_only.join("\n\n");
+    if answer_joined.trim() == target
+        || non_note.join("\n\n").trim() == target
+        || combined.join("\n\n").trim() == target
+    {
+        return true;
+    }
+    if let Some(tail) = trailing_body {
+        return format!("{answer_joined}\n\n{tail}").trim() == target;
+    }
+    false
 }
 
 fn finalize_live_text(live: &mut LiveTurn, message: &str, role: openo1_protocol::TimelineTextRole) {
@@ -445,6 +541,9 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
             arguments_preview,
         } => {
             let live = ensure_live(state);
+            if tool_name == "loop" {
+                retract_unfinalized_loop_draft(live);
+            }
             if !live.tool_calls.iter().any(|t| t.call_id == call_id) {
                 push_live_tool_call(
                     live,
@@ -525,7 +624,9 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
             }
             if let Some(live) = state.chat.live.as_mut() {
                 live.final_reply = last_agent_message.as_deref().is_some_and(|m| !m.trim().is_empty());
-                if let Some(message) = last_agent_message {
+                if let Some(message) = last_agent_message
+                    && !live_already_has_message(live, &message)
+                {
                     finalize_live_text(live, &message, openo1_protocol::TimelineTextRole::Body);
                 }
                 live.usage = usage;
@@ -1290,5 +1391,141 @@ mod tests {
         assert!(matches!(live.segments[2], LiveSegment::Text { start, end, finalized: true, .. } if &live.message[start..end] == "再查子目录。"));
         assert_eq!(live.segments[3], LiveSegment::Tools { start: 1, end: 2 });
         assert!(matches!(live.segments[4], LiveSegment::Text { start, end, finalized: true, .. } if &live.message[start..end] == "已完成汇总。"));
+    }
+
+    #[test]
+    fn turn_complete_does_not_duplicate_loop_delivered_answers() {
+        let mut state = AppState::default();
+        state.chat.select(Some("c1".into()), Some("main".into()));
+        apply_chat_event(&mut state, EventMsg::TurnStarted { turn_id: "t1".into() });
+        apply_chat_event(&mut state, EventMsg::AgentMessage {
+            message: "先查一下".into(),
+            role: None,
+        });
+        apply_chat_event(&mut state, EventMsg::ToolCallBegin {
+            call_id: "r1".into(),
+            tool_name: "read_file".into(),
+            arguments_preview: "a.rs".into(),
+        });
+        apply_chat_event(&mut state, EventMsg::AgentMessage {
+            message: "两边都在进步，差距却在拉大。".into(),
+            role: Some(openo1_protocol::TimelineTextRole::Answer),
+        });
+        apply_chat_event(&mut state, EventMsg::ToolCallBegin {
+            call_id: "l1".into(),
+            tool_name: "loop".into(),
+            arguments_preview: String::new(),
+        });
+        apply_chat_event(&mut state, EventMsg::ToolCallEnd {
+            call_id: "l1".into(),
+            tool_name: "loop".into(),
+            success: true,
+            duration_ms: 0,
+            output_preview: "Answer delivered. Continuing.".into(),
+        });
+        apply_chat_event(&mut state, EventMsg::TurnComplete {
+            turn_id: "t1".into(),
+            last_agent_message: Some("两边都在进步，差距却在拉大。".into()),
+            usage: Default::default(),
+            tool_calls_count: 2,
+        });
+
+        let live = state.chat.live.as_ref().unwrap();
+        assert_eq!(
+            live.segments
+                .iter()
+                .filter(|s| matches!(
+                    s,
+                    LiveSegment::Text { start, end, .. }
+                        if live.message.get(*start..*end) == Some("两边都在进步，差距却在拉大。")
+                ))
+                .count(),
+            1,
+            "TurnComplete must not duplicate delivered answer after loop finish"
+        );
+    }
+
+    #[test]
+    fn pure_loop_retracts_streamed_draft_and_supplement_avoids_duplication() {
+        // 1. Streamed draft before pure `loop` is retracted and cannot leak into StoppedReply.
+        let mut state = AppState::default();
+        state.chat.select(Some("c1".into()), Some("main".into()));
+        apply_chat_event(&mut state, EventMsg::TurnStarted { turn_id: "t1".into() });
+        apply_chat_event(&mut state, EventMsg::AgentMessageDelta { delta: "内部草稿".into() });
+        apply_chat_event(&mut state, EventMsg::ToolCallBegin {
+            call_id: "l1".into(),
+            tool_name: "loop".into(),
+            arguments_preview: String::new(),
+        });
+        apply_chat_event(&mut state, EventMsg::ToolCallEnd {
+            call_id: "l1".into(),
+            tool_name: "loop".into(),
+            success: true,
+            duration_ms: 0,
+            output_preview: "Continuing.".into(),
+        });
+        apply_chat_event(&mut state, EventMsg::TurnAborted {
+            turn_id: "t1".into(),
+            reason: crate::api::dto::TurnAbortReason::Interrupted,
+        });
+        let stopped = state.chat.stopped.as_ref().expect("stopped reply");
+        assert!(
+            !stopped.message.contains("内部草稿"),
+            "suppressed loop draft must not remain in live or StoppedReply: {:?}",
+            stopped.message
+        );
+
+        // 2. Answer + interim tool note + tool + final supplement must not duplicate on TurnComplete.
+        let mut state = AppState::default();
+        state.chat.select(Some("c1".into()), Some("main".into()));
+        apply_chat_event(&mut state, EventMsg::TurnStarted { turn_id: "t2".into() });
+        apply_chat_event(&mut state, EventMsg::ToolCallBegin {
+            call_id: "l1".into(),
+            tool_name: "loop".into(),
+            arguments_preview: String::new(),
+        });
+        apply_chat_event(&mut state, EventMsg::ToolCallEnd {
+            call_id: "l1".into(),
+            tool_name: "loop".into(),
+            success: true,
+            duration_ms: 0,
+            output_preview: "Answer delivered. Continuing.".into(),
+        });
+        apply_chat_event(&mut state, EventMsg::AgentMessage {
+            message: "初答。".into(),
+            role: Some(openo1_protocol::TimelineTextRole::Answer),
+        });
+        apply_chat_event(&mut state, EventMsg::AgentMessage {
+            message: "先查一下目录".into(),
+            role: None,
+        });
+        apply_chat_event(&mut state, EventMsg::ToolCallBegin {
+            call_id: "r1".into(),
+            tool_name: "read_file".into(),
+            arguments_preview: "a.rs".into(),
+        });
+        apply_chat_event(&mut state, EventMsg::AgentMessage {
+            message: "补充：已确认无遗漏。".into(),
+            role: None,
+        });
+        apply_chat_event(&mut state, EventMsg::TurnComplete {
+            turn_id: "t2".into(),
+            last_agent_message: Some("初答。\n\n补充：已确认无遗漏。".into()),
+            usage: Default::default(),
+            tool_calls_count: 2,
+        });
+        let live = state.chat.live.as_ref().unwrap();
+        assert_eq!(
+            live.segments
+                .iter()
+                .filter(|s| matches!(
+                    s,
+                    LiveSegment::Text { start, end, .. }
+                        if live.message.get(*start..*end) == Some("初答。\n\n补充：已确认无遗漏。")
+                ))
+                .count(),
+            0,
+            "TurnComplete must not duplicate Answer + final supplement when an interim note sits between"
+        );
     }
 }

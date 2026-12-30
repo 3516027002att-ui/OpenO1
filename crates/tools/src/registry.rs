@@ -20,6 +20,19 @@ pub enum ToolKind {
     Freeform,
 }
 
+/// Explicit replay safety classification for crash recovery in dynamic workflows.
+/// Defaults conservatively to `SideEffecting`; never inferred from `is_mutating()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayClass {
+    /// Pure deterministic computation (no external reads or side effects).
+    PureDeterministic,
+    /// Reads external/workspace state without producing observable side effects.
+    StatefulExternalRead,
+    /// May mutate state or cause externally observable side effects (files, shell, browser nav/tabs/scroll/close, memory writes, network writes, UI input, unknown tools).
+    SideEffecting,
+}
+
 /// A single immutable plan feeds scope checks, approval, resource locking and
 /// the blocking writer. Only the writer consumes the plan.
 pub trait BlockingCommit: Send {
@@ -59,6 +72,14 @@ pub trait ToolHandler: Send + Sync {
     }
 
     fn is_mutating(&self, invocation: &ToolInvocation) -> bool;
+
+    /// Conservative replay classification for dynamic workflow recovery.
+    /// Defaults to [`ReplayClass::SideEffecting`] so side-effecting tools that return
+    /// `is_mutating() == false` (browser tabs/nav/scroll, memory writes, shell heuristics)
+    /// are never re-executed automatically after a crash.
+    fn replay_class(&self, _invocation: &ToolInvocation) -> ReplayClass {
+        ReplayClass::SideEffecting
+    }
 
     fn mutation_domain(&self, invocation: &ToolInvocation) -> MutationDomain {
         if self.is_mutating(invocation) {

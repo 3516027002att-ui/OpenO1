@@ -106,7 +106,15 @@ impl BranchContextCache {
         let entry = index.get(&(chat_id.to_owned(), branch_id.to_owned()))?;
         let slot = entry.slot.history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let history = slot.as_ref().filter(|h| h.leaf == leaf)?;
-        Some(super::ChatContextStats::from_context(&history.context))
+        let overhead = *entry
+            .slot
+            .last_overhead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(super::ChatContextStats::from_context_with_overhead(
+            &history.context,
+            overhead,
+        ))
     }
 
     /// Returns the existing warm slot for `(chat_id, branch_id)` without
@@ -130,10 +138,17 @@ struct History {
 #[derive(Default)]
 pub(super) struct BranchSlot {
     history: Mutex<Option<History>>,
+    last_overhead: Mutex<super::ContextOverheadTokens>,
     pub(super) tool_scope: String,
 }
 
 impl BranchSlot {
+    pub(super) fn set_overhead(&self, overhead: super::ContextOverheadTokens) {
+        *self
+            .last_overhead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = overhead;
+    }
     /// A failed, cancelled or unpersisted generation leaves the slot cold.
     /// Its partially generated messages must never become the next prompt.
     pub(super) fn take_for_turn(&self, user: &ChatNode) -> Option<ContextManager> {

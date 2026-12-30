@@ -323,19 +323,19 @@ impl ResponsesApiClient {
         })
     }
 
-    fn parse_usage(val: &Value) -> TokenUsage {
-        TokenUsage {
-            input_tokens: val.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-            output_tokens: val
-                .get("output_tokens")
+    pub(crate) fn parse_usage(val: &Value) -> TokenUsage {
+        let input_tokens = val.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let cached_input_tokens = val
+            .pointer("/input_tokens_details/cached_tokens")
+            .and_then(Value::as_u64);
+        TokenUsage::with_cache_metrics(
+            input_tokens,
+            val.get("output_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
-            cached_input_tokens: val
-                .pointer("/input_tokens_details/cached_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            total_tokens: val.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
-        }
+            cached_input_tokens,
+            val.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+        )
     }
 }
 
@@ -773,5 +773,40 @@ impl ModelClient for ResponsesApiClient {
         })
         .await?;
         completed.ok_or_else(ModelError::incomplete)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_usage_distinguishes_missing_zero_and_positive_cached_tokens() {
+        let missing = ResponsesApiClient::parse_usage(&json!({
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "total_tokens": 1200
+        }));
+        assert_eq!(missing.cached_input_tokens, None);
+        assert_eq!(missing.cache_reported_input_tokens, 0);
+
+        let zero = ResponsesApiClient::parse_usage(&json!({
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "input_tokens_details": { "cached_tokens": 0 },
+            "total_tokens": 1200
+        }));
+        assert_eq!(zero.cached_input_tokens, Some(0));
+        assert_eq!(zero.cache_reported_input_tokens, 1000);
+
+        let hit = ResponsesApiClient::parse_usage(&json!({
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "input_tokens_details": { "cached_tokens": 600 },
+            "total_tokens": 1200
+        }));
+        assert_eq!(hit.cached_input_tokens, Some(600));
+        assert_eq!(hit.cache_reported_input_tokens, 1000);
     }
 }

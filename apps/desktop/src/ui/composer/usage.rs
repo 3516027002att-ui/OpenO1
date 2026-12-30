@@ -49,12 +49,14 @@ fn dialog_chat_usage(root: &Root) -> Option<TokenUsage> {
                 continue;
             }
             let mut u = node.usage.unwrap_or_default();
-            if u.cached_input_tokens == 0 {
-                u.cached_input_tokens = node
+            if u.cached_input_tokens.is_none()
+                && let Some(hit) = node
                     .metadata
                     .get("prompt_cache_hit_tokens")
                     .and_then(serde_json::Value::as_u64)
-                    .unwrap_or_default();
+            {
+                u.cached_input_tokens = Some(hit);
+                u.cache_reported_input_tokens = u.input_tokens;
             }
             if reported(u) {
                 total = add_usage(total, u);
@@ -86,26 +88,28 @@ fn dialog_chat_usage(root: &Root) -> Option<TokenUsage> {
 fn add_usage(mut lhs: TokenUsage, rhs: TokenUsage) -> TokenUsage {
     let lhs_total = lhs.display_total();
     let rhs_total = rhs.display_total();
-    lhs.input_tokens = lhs.input_tokens.saturating_add(rhs.input_tokens);
-    lhs.output_tokens = lhs.output_tokens.saturating_add(rhs.output_tokens);
-    lhs.cached_input_tokens = lhs
-        .cached_input_tokens
-        .saturating_add(rhs.cached_input_tokens);
+    lhs += rhs;
     lhs.total_tokens = lhs_total.saturating_add(rhs_total);
     lhs
 }
 
 fn reported(usage: TokenUsage) -> bool {
-    usage.display_total() > 0 || usage.cached_input_tokens > 0
+    usage.display_total() > 0 || usage.cached_input_tokens.is_some()
 }
 
-fn cache_hit_percent(usage: TokenUsage) -> Option<u64> {
-    if usage.input_tokens == 0 || usage.cached_input_tokens == 0 {
-        return None;
+fn format_percent(ratio: f64) -> String {
+    let pct = (ratio * 1000.0).round().clamp(0.0, 1000.0) / 10.0;
+    if pct.fract().abs() < f64::EPSILON {
+        format!("{:.0}%", pct)
+    } else {
+        format!("{pct:.1}%")
     }
-    let ratio = (usage.cached_input_tokens.min(usage.input_tokens) as f64)
-        / (usage.input_tokens as f64);
-    Some((ratio * 100.0).round().clamp(0.0, 100.0) as u64)
+}
+
+fn cache_metrics_text(usage: TokenUsage) -> (Option<String>, Option<String>) {
+    let hit = usage.cache_hit_rate().map(format_percent);
+    let cov = usage.cache_coverage().map(format_percent);
+    (hit, cov)
 }
 
 fn compact_tokens(n: u64) -> String {
@@ -150,9 +154,9 @@ fn bar(root: &Root, scope: &'static str, usage: TokenUsage) -> Option<El> {
         TokenDisplay::Output => usage.output_tokens,
     };
     let cache = usage.cached_input_tokens;
-    // Missing per-provider counters are deserialized as zero. Never infer
-    // output by subtraction or claim zero cache hits when it was omitted.
-    if count == 0 && cache == 0 {
+    // Missing per-provider counters are represented as `None`. Never claim
+    // zero cache hits when the provider omitted cache metrics.
+    if count == 0 && cache.is_none() {
         return None;
     }
     let t = tokens::tokens();
@@ -160,16 +164,24 @@ fn bar(root: &Root, scope: &'static str, usage: TokenUsage) -> Option<El> {
     if count > 0 {
         summary.push_str(&format!("{} tok", compact_tokens(count)));
     }
-    if let Some(pct) = cache_hit_percent(usage) {
+    let (hit_pct, cov_pct) = cache_metrics_text(usage);
+    if let Some(hit) = &hit_pct {
         if !summary.is_empty() {
             summary.push_str(" · ");
         }
-        summary.push_str(&format!("缓存命中 {pct}%"));
-    } else if cache > 0 {
+        summary.push_str(&format!("缓存命中率 {hit}"));
+        if let Some(cov) = &cov_pct
+            && usage.cache_reported_input_tokens < usage.input_tokens
+        {
+            summary.push_str(&format!(" · 数据覆盖率 {cov}"));
+        }
+    } else if let Some(hits) = cache
+        && hits > 0
+    {
         if !summary.is_empty() {
             summary.push_str(" · ");
         }
-        summary.push_str(&format!("缓存 {}", compact_tokens(cache)));
+        summary.push_str(&format!("缓存 {}", compact_tokens(hits)));
     }
 
     let mode_label = match token_mode {
@@ -182,17 +194,24 @@ fn bar(root: &Root, scope: &'static str, usage: TokenUsage) -> Option<El> {
         format_grouped(usage.input_tokens),
         format_grouped(usage.output_tokens),
     );
-    if cache > 0 {
-        match cache_hit_percent(usage) {
-            Some(pct) => help.push_str(&format!(
-                " · 缓存命中 {}（{pct}%，已计入输入总量）",
-                format_grouped(cache)
-            )),
-            None => help.push_str(&format!(
-                " · 缓存 {}（已计入输入总量）",
-                format_grouped(cache)
-            )),
+    match (cache, hit_pct, cov_pct) {
+        (Some(hits), Some(hit), Some(cov)) => help.push_str(&format!(
+            " · 缓存命中 {} / 已上报输入 {}（命中率 {hit}，覆盖率 {cov}，已计入输入总量）",
+            format_grouped(hits),
+            format_grouped(usage.cache_reported_input_tokens),
+        )),
+        (Some(hits), Some(hit), None) => help.push_str(&format!(
+            " · 缓存命中 {}（命中率 {hit}，已计入输入总量）",
+            format_grouped(hits)
+        )),
+        (Some(hits), None, _) => help.push_str(&format!(
+            " · 缓存 {}（已计入输入总量）",
+            format_grouped(hits)
+        )),
+        (None, _, _) if usage.input_tokens > 0 => {
+            help.push_str(" · 缓存命中：未上报（或旧记录缺少依据）");
         }
+        (None, _, _) => {}
     }
 
     let line = row()
@@ -411,10 +430,25 @@ fn tooltip_card(
             ),
         ));
     }
-    if let Some(usage) = usage
-        && let Some(pct) = cache_hit_percent(usage)
-    {
-        card = card.child(stat_row("缓存命中率", format!("{pct}%")));
+    if let Some(usage) = usage {
+        let (hit, cov) = cache_metrics_text(usage);
+        match (hit, cov) {
+            (Some(hit), Some(cov)) => {
+                card = card.child(stat_row("缓存命中率", hit));
+                card = card.child(stat_row("数据覆盖率", cov));
+            }
+            (Some(hit), None) => {
+                card = card.child(stat_row("缓存命中率", hit));
+            }
+            (None, Some(cov)) if usage.input_tokens > 0 => {
+                card = card.child(stat_row("缓存命中率", "未上报".to_string()));
+                card = card.child(stat_row("数据覆盖率", cov));
+            }
+            (None, None) if usage.input_tokens > 0 => {
+                card = card.child(stat_row("缓存命中率", "未上报".to_string()));
+            }
+            _ => {}
+        }
     }
     card = card.child(stat_row(
         "自动压缩阈值",
@@ -515,4 +549,35 @@ pub(in crate::ui) fn work_context_tooltip(root: &Root) -> Option<El> {
         usage,
         None,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_metrics_text_matches_three_turn_baseline_and_distinguishes_zero_from_unknown() {
+        let mut total = TokenUsage::default();
+        total = add_usage(total, TokenUsage::with_cache_metrics(10_000, 0, None, 10_000));
+        total = add_usage(
+            total,
+            TokenUsage::with_cache_metrics(10_000, 0, Some(8_000), 10_000),
+        );
+        total = add_usage(
+            total,
+            TokenUsage::with_cache_metrics(10_000, 0, Some(0), 10_000),
+        );
+        assert_eq!(
+            cache_metrics_text(total),
+            (Some("40%".into()), Some("66.7%".into()))
+        );
+        assert_eq!(
+            cache_metrics_text(TokenUsage::with_cache_metrics(10_000, 0, Some(0), 10_000)),
+            (Some("0%".into()), Some("100%".into()))
+        );
+        assert_eq!(
+            cache_metrics_text(TokenUsage::with_cache_metrics(10_000, 0, None, 10_000)),
+            (None, Some("0%".into()))
+        );
+    }
 }

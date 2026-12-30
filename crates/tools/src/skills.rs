@@ -4,10 +4,11 @@
 //! parses `SKILL.md` frontmatter without external YAML dependencies, swaps snapshots atomically,
 //! and preserves deterministic `(scope, name ASC)` ordering for Prefix-Cache stability.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
@@ -24,6 +25,13 @@ use crate::spec::{FunctionToolSpec, ToolPayload, ToolResult, ToolSpec};
 
 const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 const MAX_SKILL_DESC_BYTES: usize = 240;
+const MAX_SKILL_INDEX_BYTES: usize = 8_192;
+const MAX_FINGERPRINT_AUX_FILES: usize = 64;
+const MAX_SKILL_REGISTRY_CACHE: usize = 32;
+
+type SkillCacheKey = (Option<PathBuf>, Option<PathBuf>);
+static SKILL_REGISTRY_CACHE: LazyLock<Mutex<HashMap<SkillCacheKey, SkillRegistry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,11 +83,19 @@ impl SkillEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct AuxFingerprintEntry {
+    rel_path: String,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct RootFingerprintEntry {
     scope: SkillScope,
     dir_name: String,
     md_len: u64,
     md_mtime_nanos: u128,
+    aux_files: Vec<AuxFingerprintEntry>,
 }
 
 #[derive(Debug, Default)]
@@ -116,22 +132,58 @@ impl SkillRegistry {
         reg
     }
 
-    /// Builds default trusted roots: `~/.openo1/skills` and optional `<workspace_root>/.openo1/skills`.
-    pub fn for_workspace(workspace_root: Option<&Path>) -> Self {
+    /// Reuses a cached `SkillRegistry` keyed by `(home, workspace_root)` across turns,
+    /// avoiding repeated directory reconstruction while still refreshing on fingerprint change.
+    pub fn shared_for_workspace(workspace_root: Option<&Path>) -> Self {
+        let home = user_home_dir();
+        let ws = workspace_root.map(Path::to_path_buf);
+        let key = (home.clone(), ws.clone());
+        let cached = SKILL_REGISTRY_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        if let Some(reg) = cached {
+            return reg;
+        }
         let mut roots = Vec::with_capacity(2);
-        if let Some(home) = user_home_dir() {
+        if let Some(h) = home {
             roots.push(SkillRoot {
                 scope: SkillScope::User,
-                path: home.join(".openo1").join("skills"),
+                path: h.join(".openo1").join("skills"),
             });
         }
-        if let Some(ws) = workspace_root {
+        if let Some(w) = ws {
             roots.push(SkillRoot {
                 scope: SkillScope::Workspace,
-                path: ws.join(".openo1").join("skills"),
+                path: w.join(".openo1").join("skills"),
             });
         }
-        Self::new(roots)
+        let reg = Self::new(roots);
+        let mut map = SKILL_REGISTRY_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= MAX_SKILL_REGISTRY_CACHE {
+            map.clear();
+        }
+        map.entry(key).or_insert_with(|| reg.clone()).clone()
+    }
+
+    /// Builds default trusted roots: `~/.openo1/skills` and optional `<workspace_root>/.openo1/skills`.
+    pub fn for_workspace(workspace_root: Option<&Path>) -> Self {
+        Self::shared_for_workspace(workspace_root)
+    }
+
+    /// Refreshes once if changed and returns the rendered prompt index without a second scan.
+    pub fn refresh_and_render_index(&self) -> String {
+        let _ = self.refresh_if_changed();
+        self.render_index_cached()
+    }
+
+    /// Returns the already-loaded rendered index without re-statting skill roots.
+    pub fn render_index_cached(&self) -> String {
+        let snap = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
+        snap.rendered_index.clone()
     }
 
     /// Refreshes the in-memory snapshot atomically only when a skill root's directory
@@ -206,7 +258,7 @@ impl SkillRegistry {
             None => PathBuf::from("SKILL.md"),
             Some(raw) => validate_relative_skill_path(raw)?,
         };
-        // Reject symlinks on every intermediate directory as well as the leaf file.
+        // Reject symlinks and Windows junctions on every intermediate directory and leaf file.
         let mut cursor = canonical_dir.clone();
         for comp in rel.components() {
             cursor.push(comp);
@@ -216,10 +268,10 @@ impl SkillRegistry {
                     format!("skill file '{}' not readable: {e}", rel.display()),
                 )
             })?;
-            if meta.file_type().is_symlink() {
+            if crate::project_file::linked(&meta) {
                 return Err(ToolError::blocked(
                     BlockerSource::PermissionPolicy,
-                    format!("refusing to follow symlink inside skill '{trimmed}': {}", rel.display()),
+                    format!("refusing to follow link/junction inside skill '{trimmed}': {}", rel.display()),
                 ));
             }
         }
@@ -230,7 +282,7 @@ impl SkillRegistry {
                 format!("skill file '{}' not readable: {e}", rel.display()),
             )
         })?;
-        if !sym_meta.is_file() {
+        if !sym_meta.is_file() || crate::project_file::linked(&sym_meta) {
             return Err(ToolError::RespondToModel(format!(
                 "skill path '{}' is not a regular file",
                 rel.display()
@@ -248,18 +300,18 @@ impl SkillRegistry {
                 format!("skill path '{}' escapes skill root directory", rel.display()),
             ));
         }
-        if sym_meta.len() > MAX_SKILL_FILE_BYTES {
-            return Err(ToolError::RespondToModel(format!(
-                "skill file '{}' exceeds {MAX_SKILL_FILE_BYTES} byte limit ({} bytes)",
-                rel.display(),
-                sym_meta.len()
-            )));
-        }
-        let content = fs::read_to_string(&canonical_target).map_err(|e| {
-            ToolError::blocked(
-                BlockerSource::TechnicalFailure,
-                format!("failed reading UTF-8 skill file '{}': {e}", rel.display()),
-            )
+        let content = read_bounded_utf8(&canonical_target, MAX_SKILL_FILE_BYTES).map_err(|e| {
+            if e.starts_with("EXCEEDS:") {
+                ToolError::RespondToModel(format!(
+                    "skill file '{}' exceeds {MAX_SKILL_FILE_BYTES} byte limit",
+                    rel.display(),
+                ))
+            } else {
+                ToolError::blocked(
+                    BlockerSource::TechnicalFailure,
+                    format!("failed reading UTF-8 skill file '{}': {e}", rel.display()),
+                )
+            }
         })?;
         Ok((
             entry.summary(),
@@ -276,6 +328,72 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || crate::project_file::linked(&meta) {
+        return Err("not a regular file".to_owned());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("EXCEEDS:{}", meta.len()));
+    }
+    let mut content = String::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_string(&mut content)
+        .map_err(|e| e.to_string())?;
+    if content.len() as u64 > max_bytes {
+        return Err(format!("EXCEEDS:{}", content.len()));
+    }
+    Ok(content)
+}
+
+fn collect_aux_fingerprints(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<AuxFingerprintEntry>,
+) {
+    if depth > 3 || out.len() >= MAX_FINGERPRINT_AUX_FILES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut sorted: Vec<_> = entries.flatten().collect();
+    sorted.sort_by_key(|e| e.file_name());
+    for entry in sorted {
+        if out.len() >= MAX_FINGERPRINT_AUX_FILES {
+            break;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::project_file::linked(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_aux_fingerprints(base, &path, depth + 1, out);
+        } else if meta.is_file() && entry.file_name() != "SKILL.md" {
+            let rel_path = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mtime_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            out.push(AuxFingerprintEntry {
+                rel_path,
+                len: meta.len(),
+                mtime_nanos,
+            });
+        }
+    }
+}
+
 fn compute_fingerprint(roots: &[SkillRoot]) -> Vec<RootFingerprintEntry> {
     let mut fp = Vec::new();
     for root in roots {
@@ -287,14 +405,14 @@ fn compute_fingerprint(roots: &[SkillRoot]) -> Vec<RootFingerprintEntry> {
             let Ok(dir_meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            if crate::project_file::linked(&dir_meta) || !dir_meta.is_dir() {
                 continue;
             }
             let skill_md = path.join("SKILL.md");
             let Ok(md_meta) = fs::symlink_metadata(&skill_md) else {
                 continue;
             };
-            if md_meta.file_type().is_symlink() || !md_meta.is_file() {
+            if crate::project_file::linked(&md_meta) || !md_meta.is_file() {
                 continue;
             }
             let mtime = md_meta
@@ -302,11 +420,15 @@ fn compute_fingerprint(roots: &[SkillRoot]) -> Vec<RootFingerprintEntry> {
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_nanos());
+            let mut aux_files = Vec::new();
+            collect_aux_fingerprints(&path, &path, 0, &mut aux_files);
+            aux_files.sort();
             fp.push(RootFingerprintEntry {
                 scope: root.scope,
                 dir_name: item.file_name().to_string_lossy().into_owned(),
                 md_len: md_meta.len(),
                 md_mtime_nanos: mtime,
+                aux_files,
             });
         }
     }
@@ -338,7 +460,7 @@ fn scan_roots(
             let Ok(dir_meta) = fs::symlink_metadata(&dir_path) else {
                 continue;
             };
-            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            if crate::project_file::linked(&dir_meta) || !dir_meta.is_dir() {
                 continue;
             }
             let Ok(canonical_dir) = fs::canonicalize(&dir_path) else {
@@ -352,16 +474,12 @@ fn scan_roots(
             let Ok(md_meta) = fs::symlink_metadata(&skill_md) else {
                 continue;
             };
-            if md_meta.file_type().is_symlink() || !md_meta.is_file() {
+            if crate::project_file::linked(&md_meta) || !md_meta.is_file() {
                 continue;
             }
-            let parsed = if md_meta.len() <= MAX_SKILL_FILE_BYTES {
-                fs::read_to_string(&skill_md)
-                    .ok()
-                    .and_then(|raw| parse_skill_frontmatter(&raw))
-            } else {
-                None
-            };
+            let parsed = read_bounded_utf8(&skill_md, MAX_SKILL_FILE_BYTES)
+                .ok()
+                .and_then(|raw| parse_skill_frontmatter(&raw));
             if let Some((name, description)) = parsed {
                 let entry = SkillEntry {
                     name: name.clone(),
@@ -517,18 +635,32 @@ fn validate_relative_skill_path(raw: &str) -> Result<PathBuf, ToolError> {
 }
 
 fn render_index_block<'a>(entries: impl Iterator<Item = &'a SkillEntry>) -> String {
-    let mut out = String::new();
-    for entry in entries {
-        if out.is_empty() {
-            out.push_str("## Available Skills\n");
+    let all: Vec<&SkillEntry> = entries.collect();
+    if all.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## Available Skills\n");
+    let mut included = 0usize;
+    let footer_reserve = 72usize;
+    for entry in &all {
+        let mut line = String::with_capacity(entry.name.len() + entry.description.len() + 24);
+        line.push_str("- `");
+        line.push_str(&entry.name);
+        line.push_str("` (");
+        line.push_str(entry.scope.as_str());
+        line.push_str("): ");
+        line.push_str(&entry.description);
+        line.push('\n');
+        let reserve = if included + 1 < all.len() { footer_reserve } else { 0 };
+        if out.len() + line.len() + reserve > MAX_SKILL_INDEX_BYTES {
+            let omitted = all.len() - included;
+            out.push_str(&format!(
+                "- ... ({omitted} more skills; call `list_skills` to view all)\n"
+            ));
+            break;
         }
-        out.push_str("- `");
-        out.push_str(&entry.name);
-        out.push_str("` (");
-        out.push_str(entry.scope.as_str());
-        out.push_str("): ");
-        out.push_str(&entry.description);
-        out.push('\n');
+        out.push_str(&line);
+        included += 1;
     }
     out.trim_end().to_string()
 }
@@ -571,6 +703,10 @@ impl ToolHandler for ListSkillsHandler {
 
     fn is_mutating(&self, _: &ToolInvocation) -> bool {
         false
+    }
+
+    fn replay_class(&self, _: &ToolInvocation) -> crate::registry::ReplayClass {
+        crate::registry::ReplayClass::StatefulExternalRead
     }
 
     fn mutation_domain(&self, _: &ToolInvocation) -> MutationDomain {
@@ -658,6 +794,10 @@ impl ToolHandler for ReadSkillHandler {
         false
     }
 
+    fn replay_class(&self, _: &ToolInvocation) -> crate::registry::ReplayClass {
+        crate::registry::ReplayClass::StatefulExternalRead
+    }
+
     fn mutation_domain(&self, _: &ToolInvocation) -> MutationDomain {
         MutationDomain::ReadOnly(Vec::new())
     }
@@ -693,5 +833,46 @@ impl ToolHandler for ReadSkillHandler {
                 "relative_path": rel,
             }),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_registry_caps_index_tracks_aux_files_and_bounds_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("skills");
+        for i in 0..50 {
+            let sd = root.join(format!("skill_{i:02}"));
+            fs::create_dir_all(&sd).unwrap();
+            let desc = "d".repeat(MAX_SKILL_DESC_BYTES);
+            fs::write(
+                sd.join("SKILL.md"),
+                format!("---\nname: skill_{i:02}\ndescription: {desc}\n---\nbody {i}\n"),
+            )
+            .unwrap();
+        }
+        let aux_path = root.join("skill_00").join("helper.txt");
+        fs::write(&aux_path, "v1").unwrap();
+
+        let reg = SkillRegistry::new(vec![SkillRoot {
+            scope: SkillScope::Workspace,
+            path: root.clone(),
+        }]);
+        let idx = reg.render_index_cached();
+        assert!(idx.len() <= MAX_SKILL_INDEX_BYTES, "len={}", idx.len());
+        assert!(idx.contains("more skills; call `list_skills`"));
+
+        // Modifying an auxiliary file must invalidate the directory fingerprint.
+        assert!(!reg.refresh_if_changed());
+        fs::write(&aux_path, "version_two_longer").unwrap();
+        assert!(reg.refresh_if_changed());
+
+        // Oversized auxiliary file is rejected via bounded read.
+        let big = root.join("skill_00").join("huge.txt");
+        fs::write(&big, vec![b'a'; (MAX_SKILL_FILE_BYTES as usize) + 16]).unwrap();
+        assert!(reg.read_skill_file("skill_00", Some("huge.txt")).is_err());
     }
 }

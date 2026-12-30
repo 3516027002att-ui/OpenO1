@@ -251,10 +251,24 @@ async fn rebuild_keeps_the_full_lineage_and_stops_at_reverted_ancestors() -> Run
         let history = engine
             .rebuild_lineage_context(&chat.id, &chat.active_branch_id, Some("n1000"), "")
             .await?;
-        let expected: Vec<_> = (start..=1000)
-            .map(|index| ResponseItem::message(Role::User, format!("msg-{index}")))
+        let expected_texts: Vec<_> = (start..=1000)
+            .map(|index| format!("msg-{index}"))
             .collect();
-        assert_eq!(history.items(), expected);
+        assert_eq!(history.items().len(), expected_texts.len());
+        for (item, txt) in history.items().iter().zip(expected_texts.iter()) {
+            match item {
+                ResponseItem::Message { role: Role::User, content } => {
+                    assert_eq!(content.first().and_then(|c| c.as_text()), Some(txt.as_str()));
+                    assert!(
+                        content
+                            .get(1)
+                            .and_then(|c| c.as_text())
+                            .is_some_and(|t| t.starts_with("当前时间："))
+                    );
+                }
+                other => panic!("expected user message, got {other:?}"),
+            }
+        }
     }
     let stale = engine
         .rebuild_lineage_context(&chat.id, &chat.active_branch_id, Some("n999"), "")
@@ -327,15 +341,23 @@ async fn failed_tool_step_is_excluded_when_rebuilding_the_next_turn() -> Runtime
     }
     let requests = model.recorded_requests().await;
     assert_eq!(requests.len(), 4);
-    assert_eq!(
-        requests.last().unwrap().input,
-        vec![
-            ResponseItem::message(Role::User, "first"),
-            ResponseItem::message(Role::Assistant, "saved"),
-            ResponseItem::message(Role::User, "second"),
-            ResponseItem::message(Role::User, "third"),
-        ]
-    );
+    let last_input = &requests.last().unwrap().input;
+    assert_eq!(last_input.len(), 4);
+    for (idx, expected_text) in [(0, "first"), (2, "second"), (3, "third")] {
+        match &last_input[idx] {
+            ResponseItem::Message { role: Role::User, content } => {
+                assert_eq!(content.first().and_then(|c| c.as_text()), Some(expected_text));
+                assert!(
+                    content
+                        .get(1)
+                        .and_then(|c| c.as_text())
+                        .is_some_and(|t| t.starts_with("当前时间："))
+                );
+            }
+            other => panic!("expected user message at {idx}, got {other:?}"),
+        }
+    }
+    assert_eq!(last_input[1], ResponseItem::message(Role::Assistant, "saved"));
     runtime.shutdown().await?;
     Ok(())
 }

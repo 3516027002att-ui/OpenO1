@@ -16,6 +16,7 @@ pub enum TimelineTextRole {
     Body,
     Note,
     Milestone,
+    Answer,
 }
 
 impl TimelineTextRole {
@@ -23,6 +24,7 @@ impl TimelineTextRole {
         match raw {
             Some("note") => Self::Note,
             Some("milestone") => Self::Milestone,
+            Some("answer") => Self::Answer,
             _ => Self::Body,
         }
     }
@@ -32,6 +34,7 @@ impl TimelineTextRole {
             Self::Body => None,
             Self::Note => Some("note"),
             Self::Milestone => Some("milestone"),
+            Self::Answer => Some("answer"),
         }
     }
 }

@@ -1695,18 +1695,19 @@ impl ChatsRepo {
                             .as_deref()
                             .and_then(|raw| serde_json::from_str::<openo1_protocol::TokenUsage>(raw).ok())
                             .unwrap_or_default();
-                        if u.cached_input_tokens == 0
+                        if u.cached_input_tokens.is_none()
                             && let Ok(meta) = serde_json::from_str::<serde_json::Value>(&metadata_json)
                             && let Some(hit) = meta
                                 .get("prompt_cache_hit_tokens")
                                 .and_then(serde_json::Value::as_u64)
                         {
-                            u.cached_input_tokens = hit;
+                            u.cached_input_tokens = Some(hit);
+                            u.cache_reported_input_tokens = u.input_tokens;
                         }
                         if u.input_tokens > 0
                             || u.output_tokens > 0
                             || u.total_tokens > 0
-                            || u.cached_input_tokens > 0
+                            || u.cached_input_tokens.is_some()
                         {
                             total += u;
                             any_reported = true;

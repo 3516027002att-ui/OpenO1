@@ -39,6 +39,19 @@ impl ToolRouter {
         self.registry.get(name)
     }
 
+    pub fn replay_class(&self, call: &ToolCall, context: Arc<ToolContext>) -> crate::registry::ReplayClass {
+        let Some(handler) = self.registry.get(&call.name) else {
+            return crate::registry::ReplayClass::SideEffecting;
+        };
+        let invocation = ToolInvocation {
+            call_id: call.call_id.clone(),
+            tool_name: call.name.clone(),
+            payload: call.payload.clone(),
+            context,
+        };
+        handler.replay_class(&invocation)
+    }
+
     pub fn build_tool_call(&self, item: &ResponseItem) -> Option<ToolCall> {
         match item {
             ResponseItem::FunctionCall {

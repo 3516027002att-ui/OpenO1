@@ -200,7 +200,7 @@ fn project_event(row: &Row<'_>, id: &str) -> Option<(WorkHistoryEvent, usize)> {
     let kind = match fields.kind.as_str() {
         "agent_message" if main => Kind::AgentMessage {
             message: fields.message.filter(|text| !text.trim().is_empty())?,
-            role: fields.role.filter(|r| matches!(r.as_str(), "note" | "milestone")),
+            role: fields.role.filter(|r| matches!(r.as_str(), "note" | "milestone" | "answer")),
         },
         "agent_reasoning" if main => Kind::Reasoning {
             text: fields.text.filter(|text| !text.trim().is_empty())?,

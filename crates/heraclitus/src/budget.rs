@@ -114,7 +114,7 @@ pub enum BudgetError {
 /// Two-phase budget accounting ledger (`reserve` -> `commit` / `commit_usage` / `release`)
 /// supporting 3-mode `BudgetMode` (`OutputTokens | TotalTokens | Unlimited`), fine-grained
 /// input/output/cached token accounting, and a locked verification reserve floor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BudgetLedger {
     pub budget: EffectiveBudget,
     /// Metered tokens spent against the active [`BudgetMode`] (`output_tokens` in `OutputTokens`
@@ -125,7 +125,9 @@ pub struct BudgetLedger {
     #[serde(default)]
     pub spent_output_tokens: u64,
     #[serde(default)]
-    pub spent_cached_input_tokens: u64,
+    pub spent_cached_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub spent_cache_reported_input_tokens: u64,
     #[serde(default)]
     pub spent_total_tokens: u64,
     pub spent_tool_calls: usize,
@@ -135,13 +137,99 @@ pub struct BudgetLedger {
     #[serde(default)]
     pub verifier_spent_output_tokens: u64,
     #[serde(default)]
-    pub verifier_spent_cached_input_tokens: u64,
+    pub verifier_spent_cached_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub verifier_spent_cache_reported_input_tokens: u64,
     #[serde(default)]
     pub verifier_spent_total_tokens: u64,
     pub verifier_spent_tool_calls: usize,
     pub elapsed_wall_ms: u64,
     pub active_reservations: BTreeMap<String, BudgetReservation>,
     pub exhaustion_events: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for BudgetLedger {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawBudgetLedger {
+            budget: EffectiveBudget,
+            spent_tokens: u64,
+            #[serde(default)]
+            spent_input_tokens: u64,
+            #[serde(default)]
+            spent_output_tokens: u64,
+            #[serde(default)]
+            spent_cached_input_tokens: Option<u64>,
+            #[serde(default)]
+            spent_cache_reported_input_tokens: Option<u64>,
+            #[serde(default)]
+            spent_total_tokens: u64,
+            spent_tool_calls: usize,
+            verifier_spent_tokens: u64,
+            #[serde(default)]
+            verifier_spent_input_tokens: u64,
+            #[serde(default)]
+            verifier_spent_output_tokens: u64,
+            #[serde(default)]
+            verifier_spent_cached_input_tokens: Option<u64>,
+            #[serde(default)]
+            verifier_spent_cache_reported_input_tokens: Option<u64>,
+            #[serde(default)]
+            verifier_spent_total_tokens: u64,
+            verifier_spent_tool_calls: usize,
+            elapsed_wall_ms: u64,
+            active_reservations: BTreeMap<String, BudgetReservation>,
+            exhaustion_events: Vec<String>,
+        }
+        fn normalize_cache(
+            cached: Option<u64>,
+            reported: Option<u64>,
+            input: u64,
+        ) -> (Option<u64>, u64) {
+            match reported {
+                Some(r) => (cached, r),
+                None => match cached {
+                    Some(hits) if hits > 0 => (Some(hits), input),
+                    _ => (None, 0),
+                },
+            }
+        }
+        let raw = RawBudgetLedger::deserialize(deserializer)?;
+        let (spent_cached_input_tokens, spent_cache_reported_input_tokens) = normalize_cache(
+            raw.spent_cached_input_tokens,
+            raw.spent_cache_reported_input_tokens,
+            raw.spent_input_tokens,
+        );
+        let (verifier_spent_cached_input_tokens, verifier_spent_cache_reported_input_tokens) =
+            normalize_cache(
+                raw.verifier_spent_cached_input_tokens,
+                raw.verifier_spent_cache_reported_input_tokens,
+                raw.verifier_spent_input_tokens,
+            );
+        Ok(Self {
+            budget: raw.budget,
+            spent_tokens: raw.spent_tokens,
+            spent_input_tokens: raw.spent_input_tokens,
+            spent_output_tokens: raw.spent_output_tokens,
+            spent_cached_input_tokens,
+            spent_cache_reported_input_tokens,
+            spent_total_tokens: raw.spent_total_tokens,
+            spent_tool_calls: raw.spent_tool_calls,
+            verifier_spent_tokens: raw.verifier_spent_tokens,
+            verifier_spent_input_tokens: raw.verifier_spent_input_tokens,
+            verifier_spent_output_tokens: raw.verifier_spent_output_tokens,
+            verifier_spent_cached_input_tokens,
+            verifier_spent_cache_reported_input_tokens,
+            verifier_spent_total_tokens: raw.verifier_spent_total_tokens,
+            verifier_spent_tool_calls: raw.verifier_spent_tool_calls,
+            elapsed_wall_ms: raw.elapsed_wall_ms,
+            active_reservations: raw.active_reservations,
+            exhaustion_events: raw.exhaustion_events,
+        })
+    }
 }
 
 impl BudgetLedger {
@@ -151,13 +239,15 @@ impl BudgetLedger {
             spent_tokens: 0,
             spent_input_tokens: 0,
             spent_output_tokens: 0,
-            spent_cached_input_tokens: 0,
+            spent_cached_input_tokens: None,
+            spent_cache_reported_input_tokens: 0,
             spent_total_tokens: 0,
             spent_tool_calls: 0,
             verifier_spent_tokens: 0,
             verifier_spent_input_tokens: 0,
             verifier_spent_output_tokens: 0,
-            verifier_spent_cached_input_tokens: 0,
+            verifier_spent_cached_input_tokens: None,
+            verifier_spent_cache_reported_input_tokens: 0,
             verifier_spent_total_tokens: 0,
             verifier_spent_tool_calls: 0,
             elapsed_wall_ms: 0,
@@ -175,6 +265,7 @@ impl BudgetLedger {
             input_tokens: self.spent_input_tokens,
             output_tokens: self.spent_output_tokens,
             cached_input_tokens: self.spent_cached_input_tokens,
+            cache_reported_input_tokens: self.spent_cache_reported_input_tokens,
             total_tokens: if self.spent_total_tokens > 0 {
                 self.spent_total_tokens
             } else {
@@ -188,6 +279,7 @@ impl BudgetLedger {
             input_tokens: self.verifier_spent_input_tokens,
             output_tokens: self.verifier_spent_output_tokens,
             cached_input_tokens: self.verifier_spent_cached_input_tokens,
+            cache_reported_input_tokens: self.verifier_spent_cache_reported_input_tokens,
             total_tokens: if self.verifier_spent_total_tokens > 0 {
                 self.verifier_spent_total_tokens
             } else {
@@ -360,13 +452,15 @@ impl BudgetLedger {
             BudgetMode::OutputTokens(_) => TokenUsage {
                 input_tokens: 0,
                 output_tokens: actual_tokens,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+                cache_reported_input_tokens: 0,
                 total_tokens: actual_tokens,
             },
             BudgetMode::TotalTokens(_) | BudgetMode::Unlimited => TokenUsage {
                 input_tokens: 0,
                 output_tokens: 0,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+                cache_reported_input_tokens: 0,
                 total_tokens: actual_tokens,
             },
         };
@@ -406,13 +500,15 @@ impl BudgetLedger {
             BudgetMode::OutputTokens(_) => TokenUsage {
                 input_tokens: 0,
                 output_tokens: tokens,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+                cache_reported_input_tokens: 0,
                 total_tokens: tokens,
             },
             BudgetMode::TotalTokens(_) | BudgetMode::Unlimited => TokenUsage {
                 input_tokens: 0,
                 output_tokens: 0,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+                cache_reported_input_tokens: 0,
                 total_tokens: tokens,
             },
         };
@@ -436,9 +532,16 @@ impl BudgetLedger {
         self.spent_tokens = self.spent_tokens.saturating_add(metered);
         self.spent_input_tokens = self.spent_input_tokens.saturating_add(usage.input_tokens);
         self.spent_output_tokens = self.spent_output_tokens.saturating_add(usage.output_tokens);
-        self.spent_cached_input_tokens = self
-            .spent_cached_input_tokens
-            .saturating_add(usage.cached_input_tokens);
+        self.spent_cache_reported_input_tokens = self
+            .spent_cache_reported_input_tokens
+            .saturating_add(usage.cache_reported_input_tokens);
+        self.spent_cached_input_tokens =
+            match (self.spent_cached_input_tokens, usage.cached_input_tokens) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
         self.spent_total_tokens = self.spent_total_tokens.saturating_add(total);
         self.spent_tool_calls = self.spent_tool_calls.saturating_add(tool_calls);
         self.elapsed_wall_ms = self.elapsed_wall_ms.saturating_add(wall_ms);
@@ -451,9 +554,18 @@ impl BudgetLedger {
             self.verifier_spent_output_tokens = self
                 .verifier_spent_output_tokens
                 .saturating_add(usage.output_tokens);
-            self.verifier_spent_cached_input_tokens = self
-                .verifier_spent_cached_input_tokens
-                .saturating_add(usage.cached_input_tokens);
+            self.verifier_spent_cache_reported_input_tokens = self
+                .verifier_spent_cache_reported_input_tokens
+                .saturating_add(usage.cache_reported_input_tokens);
+            self.verifier_spent_cached_input_tokens = match (
+                self.verifier_spent_cached_input_tokens,
+                usage.cached_input_tokens,
+            ) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             self.verifier_spent_total_tokens =
                 self.verifier_spent_total_tokens.saturating_add(total);
             self.verifier_spent_tool_calls =
@@ -563,5 +675,41 @@ mod tests {
             ledger.available_tokens_for(WorkerArchetype::Implementer),
             4_500
         );
+    }
+
+    #[test]
+    fn budget_ledger_normalizes_legacy_zero_cache_and_tracks_coverage() {
+        let mut ledger = BudgetLedger::new(EffectiveBudget::default());
+        ledger.record_usage(
+            WorkerArchetype::Implementer,
+            TokenUsage::with_cache_metrics(10_000, 10, None, 10_010),
+            0,
+            0,
+        );
+        ledger.record_usage(
+            WorkerArchetype::Implementer,
+            TokenUsage::with_cache_metrics(10_000, 10, Some(8_000), 10_010),
+            0,
+            0,
+        );
+        ledger.record_usage(
+            WorkerArchetype::Implementer,
+            TokenUsage::with_cache_metrics(10_000, 10, Some(0), 10_010),
+            0,
+            0,
+        );
+        let usage = ledger.spent_usage();
+        assert_eq!(usage.cached_input_tokens, Some(8_000));
+        assert_eq!(usage.cache_reported_input_tokens, 20_000);
+        assert!((usage.cache_hit_rate().unwrap() - 0.4).abs() < 1e-9);
+        assert!((usage.cache_coverage().unwrap() - (2.0 / 3.0)).abs() < 1e-9);
+
+        let mut legacy: serde_json::Value = serde_json::to_value(&ledger).unwrap();
+        let obj = legacy.as_object_mut().unwrap();
+        obj.remove("spent_cache_reported_input_tokens");
+        obj.insert("spent_cached_input_tokens".into(), 0.into());
+        let resumed: BudgetLedger = serde_json::from_value(legacy).unwrap();
+        assert_eq!(resumed.spent_cached_input_tokens, None);
+        assert_eq!(resumed.spent_cache_reported_input_tokens, 0);
     }
 }

@@ -15,11 +15,11 @@ pub use prompts::CHAT_DIALOGUE_ADDENDUM;
 pub use prompts::CHAT_MEMORY_ATTRIBUTION_ADDENDUM;
 pub use prompts::CHAT_TOOLS_CORE_PROMPT;
 pub use prompts::CHAT_TOOLS_MEMORY_RECALL_LINE;
-pub use prompts::CHAT_TOOLS_PROMPT;
 pub use prompts::CHAT_TOOLS_REACT_LINE;
 pub use prompts::CHAT_TOOLS_SAVE_MEMORY_LINE;
 pub use prompts::CHAT_TOOLS_WORK_PROMPT;
 pub use prompts::DYNAMIC_WORKFLOW_UPGRADE_PROMPT;
+pub use prompts::LOOP_TOOL_PROMPT;
 pub use prompts::MILESTONE_AND_BLOCKER_PROMPT;
 pub use prompts::OPENO1_AGENT_CORE_PROMPT;
 pub use prompts::SKILLS_PROTOCOL_PROMPT;
@@ -116,12 +116,7 @@ mod tests {
             msg: EventMsg::TurnComplete {
                 turn_id: "turn-1".to_string(),
                 last_agent_message: Some("done".to_string()),
-                usage: TokenUsage {
-                    input_tokens: 10,
-                    output_tokens: 5,
-                    cached_input_tokens: 2,
-                    total_tokens: 15,
-                },
+                usage: TokenUsage::with_cache_metrics(10, 5, Some(2), 15),
                 tool_calls_count: 1,
             },
         };
@@ -215,12 +210,7 @@ mod tests {
         assert!(!default_policy.allow_computer_use);
 
         // Verify fixed-point BudgetMode bps and serde roundtrip
-        let usage = TokenUsage {
-            input_tokens: 400,
-            output_tokens: 100,
-            cached_input_tokens: 200,
-            total_tokens: 500,
-        };
+        let usage = TokenUsage::with_cache_metrics(400, 100, Some(200), 500);
         assert_eq!(
             BudgetMode::OutputTokens(200).consumed_bps(usage),
             Some(5000)
@@ -345,5 +335,37 @@ mod tests {
             let decoded: EventMsg = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[test]
+    fn token_usage_tracks_optional_cache_denominator_and_normalizes_legacy_zero() {
+        let mut total = TokenUsage::default();
+        total += TokenUsage::with_cache_metrics(10_000, 100, None, 10_100);
+        total += TokenUsage::with_cache_metrics(10_000, 100, Some(8_000), 10_100);
+        total += TokenUsage::with_cache_metrics(10_000, 100, Some(0), 10_100);
+        assert_eq!(total.input_tokens, 30_000);
+        assert_eq!(total.cached_input_tokens, Some(8_000));
+        assert_eq!(total.cache_reported_input_tokens, 20_000);
+        assert!((total.cache_hit_rate().unwrap() - 0.4).abs() < 1e-9);
+        assert!((total.cache_coverage().unwrap() - (2.0 / 3.0)).abs() < 1e-9);
+
+        let encoded = serde_json::to_string(&TokenUsage::with_cache_metrics(10_000, 0, Some(0), 10_000)).unwrap();
+        let decoded: TokenUsage = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.cached_input_tokens, Some(0));
+        assert_eq!(decoded.cache_reported_input_tokens, 10_000);
+
+        let legacy_zero: TokenUsage = serde_json::from_str(
+            r#"{"input_tokens":10000,"output_tokens":500,"cached_input_tokens":0,"total_tokens":10500}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_zero.cached_input_tokens, None);
+        assert_eq!(legacy_zero.cache_reported_input_tokens, 0);
+
+        let legacy_hit: TokenUsage = serde_json::from_str(
+            r#"{"input_tokens":10000,"output_tokens":500,"cached_input_tokens":8000,"total_tokens":10500}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_hit.cached_input_tokens, Some(8_000));
+        assert_eq!(legacy_hit.cache_reported_input_tokens, 10_000);
     }
 }

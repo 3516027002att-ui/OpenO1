@@ -111,6 +111,22 @@ pub struct WorkContextStats {
     pub compacted_items: usize,
     pub compacted_tokens: u64,
     pub summary_tokens: u64,
+    #[serde(default)]
+    pub system_prompt_tokens: u64,
+    #[serde(default)]
+    pub tool_schema_tokens: u64,
+    #[serde(default)]
+    pub skill_index_tokens: u64,
+    #[serde(default)]
+    pub zone1_tokens: u64,
+    #[serde(default)]
+    pub project_tokens: u64,
+    #[serde(default)]
+    pub attached_tokens: u64,
+    #[serde(default)]
+    pub overhead_tokens: u64,
+    #[serde(default)]
+    pub is_estimated: bool,
     pub percent: u8,
 }
 
@@ -203,7 +219,7 @@ pub enum EventMsg {
         title: String,
         content: PanelContent,
     },
-    /// Durable OpenUI document snapshot update (idempotent by `(doc_id, revision)`).
+    /// Durable OpenUI document snapshot update (idempotent by `(doc_id, source_revision, state_revision)`).
     OpenUiUpdated {
         doc_id: String,
         owner_kind: String,
@@ -213,11 +229,17 @@ pub enum EventMsg {
         surface: String,
         library_id: String,
         revision: u64,
+        #[serde(default)]
+        source_revision: u64,
+        #[serde(default)]
+        state_revision: u64,
     },
     /// Reactive `$state` JSON snapshot update for an OpenUI document.
     OpenUiStateChanged {
         doc_id: String,
         revision: u64,
+        #[serde(default)]
+        state_revision: u64,
         state_json: String,
     },
     SessionConfigured {

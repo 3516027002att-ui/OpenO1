@@ -74,6 +74,12 @@ impl ScriptError {
             message: msg.into(),
         }
     }
+    fn ambiguous(msg: impl Into<String>) -> Self {
+        Self {
+            kind: "WorkflowAmbiguousError",
+            message: msg.into(),
+        }
+    }
     fn to_js_error(&self) -> JsVal {
         let mut map = BTreeMap::new();
         map.insert("name".to_owned(), JsVal::String(self.kind.to_owned()));
@@ -543,10 +549,13 @@ impl Env {
 }
 
 /// Deterministic hierarchical scope path for positional `journal.jsonl` caching.
+/// `kv_counter` is tracked independently from `counter` while preserving the full
+/// branch hierarchy (e.g. `0`, `1/par[0]/kv/0`, `1/par[1]/kv/0`, `2`).
 #[derive(Clone)]
 struct ScopePath {
     prefix: String,
     counter: Arc<AtomicUsize>,
+    kv_counter: Arc<AtomicUsize>,
 }
 
 impl ScopePath {
@@ -554,6 +563,7 @@ impl ScopePath {
         Self {
             prefix: String::new(),
             counter: Arc::new(AtomicUsize::new(0)),
+            kv_counter: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -570,6 +580,15 @@ impl ScopePath {
         }
     }
 
+    fn next_kv_key(&self) -> String {
+        let idx = self.kv_counter.fetch_add(1, Ordering::Relaxed);
+        if self.prefix.is_empty() {
+            format!("kv/{idx}")
+        } else {
+            format!("{}/kv/{idx}", self.prefix)
+        }
+    }
+
     fn child(&self, segment: String) -> Self {
         let prefix = if self.prefix.is_empty() {
             segment
@@ -579,6 +598,7 @@ impl ScopePath {
         Self {
             prefix,
             counter: Arc::new(AtomicUsize::new(0)),
+            kv_counter: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -592,6 +612,8 @@ pub struct WorkflowPhaseProgress {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowRunSummary {
     pub run_id: String,
+    #[serde(default)]
+    pub workflow_lineage_id: String,
     pub workflow_name: String,
     pub status: String,
     pub result: Value,
@@ -606,12 +628,15 @@ pub struct WorkflowRunSummary {
     pub logs: Vec<String>,
     pub error: Option<String>,
     pub dropped_for_budget: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_ops: Vec<super::journal::AmbiguousOpRecord>,
 }
 
 #[derive(Clone)]
 struct SharedRunState {
     host: DynamicWorkflowHost,
     workflow_run_id: String,
+    workflow_lineage_id: String,
     workflow_name: String,
     journal: WorkflowJournal,
     budget: Arc<RunBudget>,
@@ -630,6 +655,11 @@ struct SharedRunState {
     workflow_dir: std::path::PathBuf,
     host_tools: Arc<openo1_tools::ToolRouter>,
     host_tool_specs: Arc<Vec<openo1_tools::ToolSpec>>,
+    /// Rust-owned unresolved `AmbiguousPaused` operations. JS `try/catch` and
+    /// `pipeline()`/`parallel()` error-to-null conversion CANNOT clear this set.
+    ambiguous_ops: Arc<StdMutex<BTreeMap<String, super::journal::AmbiguousOpRecord>>>,
+    /// Branch-scoped KV dependency stamps observed before invoking `agent()`.
+    kv_deps: Arc<StdMutex<BTreeMap<String, super::journal::KvReadDep>>>,
     cancel: CancellationToken,
 }
 
@@ -637,7 +667,51 @@ impl SharedRunState {
     fn child_scope(&self, segment: String) -> Self {
         let mut cloned = self.clone();
         cloned.scope_path = self.scope_path.child(segment);
+        let deps_snapshot = self
+            .kv_deps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        cloned.kv_deps = Arc::new(StdMutex::new(deps_snapshot));
         cloned
+    }
+
+    fn record_ambiguous_op(&self, op: super::journal::AmbiguousOpRecord) {
+        self.ambiguous_ops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(op.logical_op_id.clone(), op);
+    }
+
+    fn snapshot_kv_deps(&self) -> Vec<super::journal::KvReadDep> {
+        self.kv_deps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    fn merge_kv_deps_from(&self, other: &Self) {
+        let incoming = other
+            .kv_deps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if incoming.is_empty() {
+            return;
+        }
+        let mut target = self.kv_deps.lock().unwrap_or_else(PoisonError::into_inner);
+        for (k, v) in incoming {
+            target
+                .entry(k)
+                .and_modify(|cur| {
+                    if v.rev > cur.rev || (v.rev == cur.rev && v.existed && !cur.existed) {
+                        *cur = v.clone();
+                    }
+                })
+                .or_insert(v);
+        }
     }
 
     fn emit_phase(&self, title: String) {
@@ -796,9 +870,16 @@ pub async fn execute_workflow_with_shared(
     let host_tool_specs = Arc::new(host_registry.specs());
     let host_tools = Arc::new(openo1_tools::ToolRouter::new(host_registry));
 
+    let initial_ambiguous: BTreeMap<String, super::journal::AmbiguousOpRecord> = journal
+        .prior_unresolved_ambiguous()
+        .into_iter()
+        .map(|op| (op.logical_op_id.clone(), op))
+        .collect();
+    let workflow_lineage_id = journal.lineage_id().to_owned();
     let shared = SharedRunState {
         host: host.clone(),
         workflow_run_id: workflow_run_id.clone(),
+        workflow_lineage_id: workflow_lineage_id.clone(),
         workflow_name: meta.name.clone(),
         journal: journal.clone(),
         budget: Arc::clone(&budget),
@@ -817,6 +898,8 @@ pub async fn execute_workflow_with_shared(
         workflow_dir,
         host_tools,
         host_tool_specs,
+        ambiguous_ops: Arc::new(StdMutex::new(initial_ambiguous)),
+        kv_deps: Arc::new(StdMutex::new(BTreeMap::new())),
         cancel,
     };
 
@@ -832,21 +915,48 @@ pub async fn execute_workflow_with_shared(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
+    let ambiguous_ops: Vec<super::journal::AmbiguousOpRecord> = shared
+        .ambiguous_ops
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
 
-    let (status, result, error) = match eval_res {
-        Ok(val) => ("completed".to_owned(), val.to_json(), None),
-        Err(err) => {
-            let st = if err.kind == "WorkflowCancelledError" {
-                "cancelled"
-            } else {
-                "failed"
-            };
-            (st.to_owned(), Value::Null, Some(err.to_string()))
+    let (status, result, error) = if !ambiguous_ops.is_empty() {
+        // Rust-owned guard: unresolved side-effecting ops ALWAYS prevent reporting
+        // `completed`, even if JS caught the error or `parallel()` mapped it to `null`.
+        let op_ids: Vec<&str> = ambiguous_ops
+            .iter()
+            .map(|o| o.logical_op_id.as_str())
+            .collect();
+        let val = match eval_res {
+            Ok(v) => v.to_json(),
+            Err(_) => Value::Null,
+        };
+        let msg = format!(
+            "workflow paused with {} unresolved ambiguous operation(s): {}",
+            ambiguous_ops.len(),
+            op_ids.join(", ")
+        );
+        ("ambiguous_paused".to_owned(), val, Some(msg))
+    } else {
+        match eval_res {
+            Ok(val) => ("completed".to_owned(), val.to_json(), None),
+            Err(err) => {
+                let st = if err.kind == "WorkflowCancelledError" {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                (st.to_owned(), Value::Null, Some(err.to_string()))
+            }
         }
     };
 
     let summary = WorkflowRunSummary {
         run_id: workflow_run_id,
+        workflow_lineage_id,
         workflow_name: meta.name.clone(),
         status,
         result,
@@ -861,6 +971,7 @@ pub async fn execute_workflow_with_shared(
         logs,
         error,
         dropped_for_budget: shared.dropped_for_budget.load(Ordering::Relaxed),
+        ambiguous_ops,
     };
     Ok((meta, summary))
 }
@@ -2311,17 +2422,93 @@ async fn call_native(
         NativeFn::Parallel => run_parallel(shared, args).await,
         NativeFn::Workflow => run_nested_workflow(shared, args).await,
         NativeFn::Store => {
-            let key = args.first().map(JsVal::to_js_string).unwrap_or_default();
+            let kv_key = args.first().map(JsVal::to_js_string).unwrap_or_default();
             let val = args.get(1).map(JsVal::to_json).unwrap_or(Value::Null);
-            super::exec_ext::kv_store_put(&shared.workflow_dir, &key, val)
-                .map_err(ScriptError::runtime)?;
-            Ok(JsVal::Bool(true))
+            let call_key = shared.scope_path.next_kv_key();
+            let val_hash = openo1_tools::sha256_hex(
+                &serde_json::to_vec(&val).unwrap_or_default(),
+            );
+            let prior = shared.journal.prior_kv_write(&call_key);
+            if let Some(ref p) = prior
+                && p.kv_key == kv_key
+                && p.deleted == val.is_null()
+                && p.value_hash == val_hash
+            {
+                let live = super::exec_ext::kv_store_get_versioned(&shared.workflow_dir, &kv_key)
+                    .map_err(ScriptError::runtime)?;
+                if live.rev == p.new_rev {
+                    shared
+                        .kv_deps
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(
+                            live.kv_key.clone(),
+                            super::journal::KvReadDep::from_snapshot(&live),
+                        );
+                    return Ok(JsVal::Bool(true));
+                }
+            }
+            let expected_rev = prior
+                .as_ref()
+                .filter(|p| p.kv_key == kv_key)
+                .map(|p| p.new_rev);
+            match super::exec_ext::kv_store_put_checked(
+                &shared.workflow_dir,
+                &kv_key,
+                val,
+                expected_rev,
+            )
+            .map_err(ScriptError::runtime)?
+            {
+                super::exec_ext::KvWriteOutcome::Written {
+                    new_rev,
+                    deleted,
+                    value_hash,
+                    tombstone_floor_rev,
+                } => {
+                    shared
+                        .journal
+                        .append_kv_write(&call_key, &kv_key, expected_rev, new_rev, deleted, &value_hash)
+                        .map_err(ScriptError::runtime)?;
+                    shared
+                        .kv_deps
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(
+                            kv_key.trim().to_owned(),
+                            super::journal::KvReadDep {
+                                kv_key: kv_key.trim().to_owned(),
+                                existed: !deleted,
+                                rev: new_rev,
+                                value_hash,
+                                tombstone_floor_rev,
+                            },
+                        );
+                    Ok(JsVal::Bool(true))
+                }
+                super::exec_ext::KvWriteOutcome::StaleConflict {
+                    current_rev, ..
+                } => Err(ScriptError::runtime(format!(
+                    "KV write conflict at {call_key} for key '{kv_key}': live rev {current_rev} is newer than prior rev {}",
+                    expected_rev.unwrap_or(0)
+                ))),
+            }
         }
         NativeFn::Load => {
-            let key = args.first().map(JsVal::to_js_string).unwrap_or_default();
-            let val = super::exec_ext::kv_store_get(&shared.workflow_dir, &key)
+            let kv_key = args.first().map(JsVal::to_js_string).unwrap_or_default();
+            let call_key = shared.scope_path.next_kv_key();
+            let snap = super::exec_ext::kv_store_get_versioned(&shared.workflow_dir, &kv_key)
                 .map_err(ScriptError::runtime)?;
-            Ok(val.map_or(JsVal::Null, JsVal::from_json))
+            shared.journal.append_kv_read(&call_key, &snap);
+            shared
+                .kv_deps
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(
+                    snap.kv_key.clone(),
+                    super::journal::KvReadDep::from_snapshot(&snap),
+                );
+            Ok(snap.value.map_or(JsVal::Null, JsVal::from_json))
         }
         NativeFn::WaitCell => {
             let cell_id = args.first().map(JsVal::to_js_string).unwrap_or_default();
@@ -2357,6 +2544,22 @@ async fn call_host_tool(
         .first()
         .map(JsVal::to_json)
         .unwrap_or_else(|| serde_json::json!({}));
+    let call_key = shared.scope_path.next_key();
+    let input_fingerprint = openo1_tools::sha256_hex(
+        serde_json::json!({
+            "tool": tool_name,
+            "args": arg_val,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let logical_op_id = super::journal::compute_logical_op_id(
+        &shared.workflow_lineage_id,
+        &call_key,
+        &input_fingerprint,
+    );
+    let idempotency_key = super::journal::idempotency_key_for_op(&logical_op_id);
+
     let payload = if tool_name == "apply_patch"
         && let Some(raw) = arg_val.as_str()
     {
@@ -2402,6 +2605,7 @@ async fn call_host_tool(
     ctx.skill_registry = shared.host.skill_registry.clone();
     ctx.valid_receipt_ids = shared.host.valid_receipt_ids.clone();
     ctx.milestone_observer = shared.host.milestone_observer.clone();
+    ctx.idempotency_key = Some(idempotency_key.clone());
     ctx.cancel_token = shared.cancel.clone();
 
     let call = openo1_tools::ToolCall {
@@ -2409,7 +2613,107 @@ async fn call_host_tool(
         name: tool_name.to_owned(),
         payload,
     };
-    let result = shared.host_tools.dispatch(call.clone(), Arc::new(ctx)).await;
+    let ctx_arc = Arc::new(ctx);
+    let replay_class = shared.host_tools.replay_class(&call, Arc::clone(&ctx_arc));
+
+    // Verify-before-retry against durable lineage state.
+    let mut attempt: u32 = 1;
+    if let Some(prior) = shared.journal.prior_op_state(&logical_op_id) {
+        attempt = prior.last_attempt.saturating_add(1);
+        if prior.resolved == Some(super::journal::AmbiguousResolution::Abort) {
+            let reason = prior.error.unwrap_or_else(|| {
+                format!("side-effecting tool '{tool_name}' ({call_key}) was aborted by user")
+            });
+            return Err(ScriptError::runtime(reason));
+        }
+        match prior.status {
+            super::journal::OpStatus::CompletedSynced => {
+                shared.append_log(format!("[op cache hit] {tool_name} ({call_key})"));
+                let cached = prior.result.unwrap_or_else(|| {
+                    serde_json::json!({
+                        "success": true,
+                        "content": "operation confirmed completed by user adjudication",
+                        "metadata": { "resolved": "confirm_completed" },
+                    })
+                });
+                return Ok(JsVal::from_json(cached));
+            }
+            super::journal::OpStatus::AmbiguousPaused => {
+                let rec = super::journal::AmbiguousOpRecord {
+                    logical_op_id: logical_op_id.clone(),
+                    attempt_id: prior.attempt_id,
+                    idempotency_key,
+                    call_key,
+                    tool_name: tool_name.to_owned(),
+                    reason: prior.error.unwrap_or_else(|| {
+                        "prior attempt paused in AmbiguousPaused; awaiting user resolution"
+                            .to_owned()
+                    }),
+                };
+                shared.record_ambiguous_op(rec.clone());
+                return Err(ScriptError::ambiguous(rec.reason));
+            }
+            super::journal::OpStatus::IntentPersisted
+                if replay_class == openo1_tools::ReplayClass::SideEffecting =>
+            {
+                let reason = format!(
+                    "side-effecting tool '{tool_name}' ({call_key}) crashed after IntentPersisted; refusing automatic retry"
+                );
+                let _ = shared.journal.append_op_outcome(
+                    &logical_op_id,
+                    &prior.attempt_id,
+                    prior.last_attempt,
+                    super::journal::OpStatus::AmbiguousPaused,
+                    &call_key,
+                    tool_name,
+                    &input_fingerprint,
+                    None,
+                    Some(reason.clone()),
+                );
+                shared.record_ambiguous_op(super::journal::AmbiguousOpRecord {
+                    logical_op_id,
+                    attempt_id: prior.attempt_id,
+                    idempotency_key,
+                    call_key,
+                    tool_name: tool_name.to_owned(),
+                    reason: reason.clone(),
+                });
+                return Err(ScriptError::ambiguous(reason));
+            }
+            super::journal::OpStatus::ConfirmedFailedNoEffect
+            | super::journal::OpStatus::Pending
+            | super::journal::OpStatus::IntentPersisted => {}
+        }
+    }
+
+    if shared.budget.is_exceeded() {
+        shared.dropped_for_budget.fetch_add(1, Ordering::Relaxed);
+        return Err(ScriptError::budget(format!(
+            "Workflow token budget exceeded ({}). Refusing host tool '{tool_name}'.",
+            shared.budget.exceeded_label(),
+        )));
+    }
+
+    let attempt_id =
+        super::journal::compute_attempt_id(&shared.workflow_run_id, &logical_op_id, attempt);
+    // Fail-closed: persist and sync OpIntent before dispatching side-effecting ops.
+    if replay_class == openo1_tools::ReplayClass::SideEffecting {
+        shared
+            .journal
+            .append_op_intent(
+                &logical_op_id,
+                &attempt_id,
+                attempt,
+                &idempotency_key,
+                &call_key,
+                tool_name,
+                &input_fingerprint,
+                replay_class,
+            )
+            .map_err(|e| ScriptError::runtime(format!("failed persisting op intent: {e}")))?;
+    }
+
+    let result = shared.host_tools.dispatch(call.clone(), ctx_arc).await;
     if let Some(ref valid_ids) = shared.host.valid_receipt_ids
         && let Ok(mut set) = valid_ids.write()
     {
@@ -2427,11 +2731,69 @@ async fn call_host_tool(
         sink(openo1_protocol::TokenUsage::default(), 1);
     }
 
-    Ok(JsVal::from_json(serde_json::json!({
+    let out_json = serde_json::json!({
         "success": result.success,
         "content": result.content,
         "metadata": result.metadata,
-    })))
+    });
+    if replay_class == openo1_tools::ReplayClass::SideEffecting {
+        let tool_ambiguous = result
+            .metadata
+            .get("ambiguous")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let confirmed_no_effect = result
+            .metadata
+            .get("no_effect")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let outcome_status = if tool_ambiguous {
+            super::journal::OpStatus::AmbiguousPaused
+        } else if result.success {
+            super::journal::OpStatus::CompletedSynced
+        } else if confirmed_no_effect {
+            super::journal::OpStatus::ConfirmedFailedNoEffect
+        } else {
+            super::journal::OpStatus::AmbiguousPaused
+        };
+        let sync_res = shared.journal.append_op_outcome(
+            &logical_op_id,
+            &attempt_id,
+            attempt,
+            outcome_status,
+            &call_key,
+            tool_name,
+            &input_fingerprint,
+            Some(out_json.clone()),
+            (!result.success).then(|| result.content.clone()),
+        );
+        if outcome_status == super::journal::OpStatus::AmbiguousPaused || sync_res.is_err() {
+            let reason = match sync_res {
+                Err(e) => format!(
+                    "side-effecting tool '{tool_name}' ({call_key}) ran, but outcome persistence failed: {e}"
+                ),
+                Ok(()) if tool_ambiguous => format!(
+                    "side-effecting tool '{tool_name}' ({call_key}) returned ambiguous outcome: {}",
+                    result.content
+                ),
+                Ok(()) => format!(
+                    "side-effecting tool '{tool_name}' ({call_key}) failed without confirmed no_effect guarantee: {}",
+                    result.content
+                ),
+            };
+            shared.record_ambiguous_op(super::journal::AmbiguousOpRecord {
+                logical_op_id,
+                attempt_id,
+                idempotency_key,
+                call_key,
+                tool_name: tool_name.to_owned(),
+                reason: reason.clone(),
+            });
+            return Err(ScriptError::ambiguous(reason));
+        }
+    }
+
+    Ok(JsVal::from_json(out_json))
 }
 
 async fn run_pipeline(shared: &SharedRunState, args: Vec<JsVal>) -> Result<JsVal, ScriptError> {
@@ -2462,44 +2824,58 @@ async fn run_pipeline(shared: &SharedRunState, args: Vec<JsVal>) -> Result<JsVal
     let pipe_site = shared.scope_path.next_index();
     let futs = items.into_iter().enumerate().map(|(i, orig_item)| {
         let item_shared = shared.child_scope(format!("{pipe_site}/pipe[{i}]"));
+        let parent_shared = shared.clone();
         let stages = stages.clone();
         async move {
             let mut prev = orig_item.clone();
             for (k, stage) in stages.into_iter().enumerate() {
                 let stage_shared = item_shared.child_scope(format!("s[{k}]"));
-                match invoke_val(
+                let stage_res = invoke_val(
                     &stage_shared,
                     stage,
                     vec![prev, orig_item.clone(), JsVal::Number(i as f64)],
                 )
-                .await
-                {
-                    Ok(JsVal::Promise(p)) => match p.resolve().await {
-                        Ok(val) => prev = val,
-                        Err(err) => {
-                            if err.kind == "WorkflowCancelledError" {
-                                return Err(err);
+                .await;
+                match stage_res {
+                    Ok(JsVal::Promise(p)) => {
+                        let resolved = p.resolve().await;
+                        item_shared.merge_kv_deps_from(&stage_shared);
+                        match resolved {
+                            Ok(val) => prev = val,
+                            Err(err) => {
+                                if err.kind == "WorkflowCancelledError" {
+                                    parent_shared.merge_kv_deps_from(&item_shared);
+                                    return Err(err);
+                                }
+                                stage_shared.append_log(format!(
+                                    "pipeline item {i} stage {k} failed: {}",
+                                    err.message
+                                ));
+                                parent_shared.merge_kv_deps_from(&item_shared);
+                                return Ok(JsVal::Null);
                             }
-                            stage_shared.append_log(format!(
-                                "pipeline item {i} stage {k} failed: {}",
-                                err.message
-                            ));
-                            return Ok(JsVal::Null);
                         }
-                    },
-                    Ok(val) => prev = val,
+                    }
+                    Ok(val) => {
+                        item_shared.merge_kv_deps_from(&stage_shared);
+                        prev = val;
+                    }
                     Err(err) => {
+                        item_shared.merge_kv_deps_from(&stage_shared);
                         if err.kind == "WorkflowCancelledError" {
+                            parent_shared.merge_kv_deps_from(&item_shared);
                             return Err(err);
                         }
                         stage_shared.append_log(format!(
                             "pipeline item {i} stage {k} failed: {}",
                             err.message
                         ));
+                        parent_shared.merge_kv_deps_from(&item_shared);
                         return Ok(JsVal::Null);
                     }
                 }
             }
+            parent_shared.merge_kv_deps_from(&item_shared);
             Ok(prev)
         }
     });
@@ -2542,12 +2918,14 @@ async fn run_parallel(shared: &SharedRunState, args: Vec<JsVal>) -> Result<JsVal
     let local_dropped = Arc::new(AtomicUsize::new(0));
     let futs = thunks.into_iter().enumerate().map(|(i, thunk)| {
         let branch_shared = shared.child_scope(format!("{par_site}/par[{i}]"));
+        let parent_shared = shared.clone();
         let local_dropped = Arc::clone(&local_dropped);
         async move {
             let res = match invoke_val(&branch_shared, thunk, Vec::new()).await {
                 Ok(JsVal::Promise(p)) => p.resolve().await,
                 other => other,
             };
+            parent_shared.merge_kv_deps_from(&branch_shared);
             match res {
                 Ok(val) => Ok(val),
                 Err(err) => {
@@ -2702,6 +3080,7 @@ async fn run_nested_workflow(
     ));
     let child_args = args.get(1).cloned().unwrap_or(JsVal::Undefined);
     let result = run_parsed_script(&child_shared, &parsed, child_args).await?;
+    shared.merge_kv_deps_from(&child_shared);
     shared.mark_yield();
     Ok(result)
 }
@@ -2984,12 +3363,17 @@ fn spawn_agent_promise(shared: SharedRunState, args: Vec<JsVal>) -> Result<JsVal
     }
     // Check positional resume cache synchronously at invocation site so concurrent
     // parallel()/pipeline() branches observe deterministic script order without spawning.
-    if let Some(cached) = shared.journal.try_replay(&call_key, &input_hash) {
+    if let Some(cached) =
+        shared
+            .journal
+            .try_replay_with_kv(&call_key, &input_hash, Some(&shared.workflow_dir))
+    {
         shared.append_log(format!("[cache hit] {label} ({call_key})"));
         return Ok(JsVal::Promise(PromiseHandle::ready(Ok(JsVal::from_json(
             cached,
         )))));
     }
+    let agent_kv_deps = shared.snapshot_kv_deps();
 
     Ok(JsVal::Promise(PromiseHandle::spawn(Box::pin(async move {
         if shared.cancel.is_cancelled() {
@@ -3073,7 +3457,7 @@ fn spawn_agent_promise(shared: SharedRunState, args: Vec<JsVal>) -> Result<JsVal
                 } else {
                     usage.input_tokens.saturating_add(usage.output_tokens)
                 };
-                shared.journal.append_result(
+                shared.journal.append_result_with_kv_deps(
                     &call_key,
                     &input_hash,
                     &label,
@@ -3083,6 +3467,7 @@ fn spawn_agent_promise(shared: SharedRunState, args: Vec<JsVal>) -> Result<JsVal
                         tool_calls,
                         duration_ms,
                     },
+                    agent_kv_deps,
                 );
                 let _ = shared.host.event_tx.send(Event {
                     id: shared.host.run_id.clone(),

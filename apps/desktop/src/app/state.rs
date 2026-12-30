@@ -406,19 +406,23 @@ pub struct StoppedReply {
     pub segments: Vec<LiveSegment>,
 }
 
+pub fn abort_reason_label(reason: crate::api::dto::TurnAbortReason) -> &'static str {
+    use crate::api::dto::TurnAbortReason::*;
+    match reason {
+        Interrupted => "已停止生成",
+        GoalBlocked => "目标遇到阻碍，等待补充信息或处理依赖",
+        GoalStalled => "目标暂时没有新进展，已暂停执行",
+        MaxTurnsReached => "生成已停止，已达到回合上限",
+        BudgetExhausted => "生成已停止，预算已用尽",
+        VerificationFailed => "生成失败，未通过验证",
+        Denied => "生成已停止，请求未获批准",
+        Error => "生成失败，执行时发生错误",
+    }
+}
+
 impl StoppedReply {
     pub fn label(&self) -> &'static str {
-        use crate::api::dto::TurnAbortReason::*;
-        match self.reason {
-            Interrupted => "已停止生成",
-            GoalBlocked => "目标遇到阻碍，等待补充信息或处理依赖",
-            GoalStalled => "目标暂时没有新进展，已暂停执行",
-            MaxTurnsReached => "生成已停止，已达到回合上限",
-            BudgetExhausted => "生成已停止，预算已用尽",
-            VerificationFailed => "生成失败，未通过验证",
-            Denied => "生成已停止，请求未获批准",
-            Error => "生成失败，执行时发生错误",
-        }
+        abort_reason_label(self.reason)
     }
 }
 

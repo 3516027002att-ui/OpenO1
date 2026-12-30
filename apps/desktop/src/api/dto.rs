@@ -219,29 +219,7 @@ pub enum ImageDetail {
     High,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenUsage {
-    #[serde(default)]
-    pub input_tokens: u64,
-    #[serde(default)]
-    pub output_tokens: u64,
-    #[serde(default)]
-    pub cached_input_tokens: u64,
-    #[serde(default)]
-    pub total_tokens: u64,
-}
-
-impl TokenUsage {
-    /// Compatible endpoints can omit the total. Cache hits are already
-    /// included in input tokens. Keep the wire values intact.
-    pub fn display_total(&self) -> u64 {
-        if self.total_tokens == 0 {
-            self.input_tokens.saturating_add(self.output_tokens)
-        } else {
-            self.total_tokens
-        }
-    }
-}
+pub use openo1_protocol::TokenUsage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1402,6 +1380,22 @@ pub struct ChatContextStats {
     pub compacted_items: usize,
     pub compacted_tokens: u64,
     pub summary_tokens: u64,
+    #[serde(default)]
+    pub system_prompt_tokens: u64,
+    #[serde(default)]
+    pub tool_schema_tokens: u64,
+    #[serde(default)]
+    pub skill_index_tokens: u64,
+    #[serde(default)]
+    pub zone1_tokens: u64,
+    #[serde(default)]
+    pub project_tokens: u64,
+    #[serde(default)]
+    pub attached_tokens: u64,
+    #[serde(default)]
+    pub overhead_tokens: u64,
+    #[serde(default)]
+    pub is_estimated: bool,
     pub percent: u8,
 }
 
@@ -2594,10 +2588,16 @@ pub enum EventMsg {
         surface: String,
         library_id: String,
         revision: u64,
+        #[serde(default)]
+        source_revision: u64,
+        #[serde(default)]
+        state_revision: u64,
     },
     OpenUiStateChanged {
         doc_id: String,
         revision: u64,
+        #[serde(default)]
+        state_revision: u64,
         state_json: String,
     },
     SessionConfigured {
@@ -2930,9 +2930,31 @@ pub struct OpenUiDocument {
     pub saved_queries_json: String,
     pub revision: u64,
     #[serde(default)]
+    pub source_revision: u64,
+    #[serde(default)]
+    pub state_revision: u64,
+    #[serde(default)]
     pub archived: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+impl OpenUiDocument {
+    pub const fn effective_source_revision(&self) -> u64 {
+        if self.source_revision > 0 {
+            self.source_revision
+        } else {
+            self.revision
+        }
+    }
+
+    pub const fn effective_state_revision(&self) -> u64 {
+        if self.state_revision > 0 {
+            self.state_revision
+        } else {
+            self.revision
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2950,6 +2972,8 @@ pub struct OpenUiPatchStateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_id: Option<String>,
     pub expected_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_state_revision: Option<u64>,
     pub state_json: String,
 }
 
@@ -2958,6 +2982,8 @@ pub struct OpenUiPatchSourceRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_id: Option<String>,
     pub expected_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_source_revision: Option<u64>,
     pub patch_source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,

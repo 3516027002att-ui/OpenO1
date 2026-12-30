@@ -81,6 +81,7 @@ pub use openo1_apply_patch::PatchObserver;
 pub use orchestrator::ApprovalRequirement;
 pub use orchestrator::ToolOrchestrator;
 pub use parallel::ToolCallRuntime;
+pub use registry::ReplayClass;
 pub use registry::ToolHandler;
 pub use registry::ToolKind;
 pub use registry::ToolRegistry;

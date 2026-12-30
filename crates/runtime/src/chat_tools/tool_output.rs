@@ -35,6 +35,7 @@ pub(crate) fn live_result(tool: &str) -> bool {
             | "ask_user"
             | "set_work_permission"
             | "emit_milestone"
+            | "loop"
             | "list_skills"
             | "read_skill"
     )
@@ -42,6 +43,7 @@ pub(crate) fn live_result(tool: &str) -> bool {
 
 pub(crate) enum TimelineEntry {
     Text(String),
+    Answer(String),
     Milestone(String),
     Tools { start: usize, end: usize },
 }
@@ -79,6 +81,25 @@ impl TurnReceipts {
         } else {
             timeline.push(TimelineEntry::Text(text));
         }
+    }
+
+    pub(crate) fn push_answer(&self, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let mut timeline = self
+            .timeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        timeline.push(TimelineEntry::Answer(text));
+    }
+
+    pub(crate) fn has_explicit_answer(&self) -> bool {
+        self.timeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|entry| matches!(entry, TimelineEntry::Answer(t) if !t.trim().is_empty()))
     }
 
     pub(crate) fn push_milestone(&self, text: String) {

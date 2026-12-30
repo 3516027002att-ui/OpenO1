@@ -1434,10 +1434,7 @@ impl SubagentSupervisor {
         let mut history = std::mem::take(&mut *history.lock().await);
         history.ensure_call_outputs_paired();
         history.compact_if_needed(WORKER_HISTORY_TOKENS, 12);
-        Some((crate::ContextSnapshot {
-            items: history.into_prompt_without_reasoning(),
-            compaction: None,
-        }, plan))
+        Some((crate::ContextSnapshot::from_manager(&history), plan))
     }
 
     /// Call only after receipt collection, budget commit and report validation.
@@ -1626,12 +1623,7 @@ mod tests {
                     arguments: json!({"file_path": "sample.txt"}).to_string(),
                 },
             ],
-            usage: TokenUsage {
-                input_tokens: 10,
-                output_tokens: 5,
-                cached_input_tokens: 0,
-                total_tokens: 15,
-            },
+            usage: TokenUsage::with_cache_metrics(10, 5, None, 15),
         })
         .await;
 
@@ -1646,12 +1638,7 @@ mod tests {
                 })
                 .to_string(),
             }],
-            usage: TokenUsage {
-                input_tokens: 15,
-                output_tokens: 8,
-                cached_input_tokens: 0,
-                total_tokens: 23,
-            },
+            usage: TokenUsage::with_cache_metrics(15, 8, None, 23),
         })
         .await;
 

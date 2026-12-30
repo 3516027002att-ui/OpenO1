@@ -365,6 +365,15 @@ impl ToolHandler for WorkflowTool {
                 text.push('\n');
             }
         }
+        if !summary.ambiguous_ops.is_empty() {
+            text.push_str("\nAmbiguous paused operations (awaiting explicit user resolution):");
+            for op in &summary.ambiguous_ops {
+                text.push_str(&format!(
+                    "\n  - logical_op_id={} tool={} call_key={} idempotency_key={} reason={}",
+                    op.logical_op_id, op.tool_name, op.call_key, op.idempotency_key, op.reason
+                ));
+            }
+        }
         if let Some(ref err) = summary.error {
             text.push_str(&format!(
                 "\nError: {err}\nRecovery: workflow({{ scriptPath: \"{}\", resumeFromRunId: \"{}\" }})",
@@ -393,6 +402,7 @@ impl ToolHandler for WorkflowTool {
         };
         let mut meta = json!({
             "run_id": summary.run_id,
+            "workflow_lineage_id": summary.workflow_lineage_id,
             "workflow_name": summary.workflow_name,
             "status": summary.status,
             "agent_count": summary.agent_count,
@@ -406,6 +416,7 @@ impl ToolHandler for WorkflowTool {
             "journal_path": display_path(&journal_file),
             "result_path": result_path_meta,
             "dropped_for_budget": summary.dropped_for_budget,
+            "ambiguous_ops": summary.ambiguous_ops,
         });
         if let Some(ref cid) = yielded_cell_id {
             meta["cell_id"] = Value::String(cid.clone());
@@ -428,7 +439,7 @@ impl ToolHandler for WorkflowTool {
         if let Some(err) = result_write_error {
             meta["result_write_error"] = Value::String(err);
         }
-        if summary.error.is_some() {
+        if summary.error.is_some() || summary.status == "ambiguous_paused" {
             Ok(ToolResult {
                 content: text,
                 success: false,

@@ -297,6 +297,8 @@ pub struct CompactionViewSnapshot {
     pub compacted_through_idx: usize,
     pub summary_item: ResponseItem,
     pub compacted_token_estimate: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_byte_cap: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -317,14 +319,17 @@ struct StoredContext {
 #[derive(Deserialize)]
 struct StoredBoundary {
     compacted_through_idx: usize,
+    #[serde(default)]
+    summary_byte_cap: Option<usize>,
 }
 
 impl From<StoredContext> for ContextSnapshot {
     fn from(stored: StoredContext) -> Self {
-        Self::from_owned(
-            stored.items,
-            stored.compaction.map(|v| v.compacted_through_idx),
-        )
+        let (idx, cap) = match stored.compaction {
+            Some(v) => (Some(v.compacted_through_idx), v.summary_byte_cap),
+            None => (None, None),
+        };
+        Self::from_owned(stored.items, idx, cap)
     }
 }
 
@@ -332,9 +337,19 @@ fn is_visible(item: &ResponseItem) -> bool {
     !matches!(item, ResponseItem::Reasoning { .. })
 }
 
-fn visible_compaction(items: &[ResponseItem], split: Option<usize>) -> Option<CompactionView> {
+fn visible_compaction(
+    items: &[ResponseItem],
+    split: Option<usize>,
+    summary_byte_cap: Option<usize>,
+) -> Option<CompactionView> {
     let prefix = items.get(..split?)?;
-    (!prefix.is_empty()).then(|| CompactionView::from_prefix(prefix))
+    if prefix.is_empty() {
+        return None;
+    }
+    let cap = summary_byte_cap
+        .unwrap_or(openo1_core::MAX_HANDOFF_LEDGER_BYTES)
+        .min(openo1_core::MAX_SUMMARY_BYTES);
+    Some(CompactionView::from_prefix_with_budget(prefix, cap))
 }
 
 impl Serialize for ContextSnapshot {
@@ -346,7 +361,10 @@ impl Serialize for ContextSnapshot {
         }
         // Public fields also allow callers to construct a snapshot directly.
         // Never serialize an unchecked summary or copy a normal item log twice.
-        let split = self.compaction.as_ref().map(|v| v.compacted_through_idx);
+        let (split, cap) = match self.compaction.as_ref() {
+            Some(v) => (Some(v.compacted_through_idx), v.summary_byte_cap),
+            None => (None, None),
+        };
         let filtered;
         let (items, boundary) = if self.items.iter().all(is_visible) {
             (self.items.as_slice(), split)
@@ -357,7 +375,7 @@ impl Serialize for ContextSnapshot {
         };
         SnapshotRef {
             items,
-            compaction: visible_compaction(items, boundary),
+            compaction: visible_compaction(items, boundary, cap),
         }
         .serialize(serializer)
     }
@@ -365,11 +383,12 @@ impl Serialize for ContextSnapshot {
 
 impl ContextSnapshot {
     pub fn from_manager(manager: &ContextManager) -> Self {
-        let (items, boundary) = Self::copy_visible(
-            manager.items(),
-            manager.compaction_view().map(|v| v.compacted_through_idx),
-        );
-        Self::from_visible(items, boundary)
+        let (split, cap) = match manager.compaction_view() {
+            Some(v) => (Some(v.compacted_through_idx), v.summary_byte_cap),
+            None => (None, None),
+        };
+        let (items, boundary) = Self::copy_visible(manager.items(), split);
+        Self::from_visible(items, boundary, cap)
     }
 
     fn copy_visible(
@@ -385,26 +404,39 @@ impl ContextSnapshot {
         (visible, boundary)
     }
 
-    fn from_owned(mut items: Vec<ResponseItem>, split: Option<usize>) -> Self {
+    fn from_owned(
+        mut items: Vec<ResponseItem>,
+        split: Option<usize>,
+        summary_byte_cap: Option<usize>,
+    ) -> Self {
         let boundary = split
             .and_then(|end| items.get(..end))
             .map(|prefix| prefix.iter().filter(|item| is_visible(item)).count());
         items.retain(is_visible);
-        Self::from_visible(items, boundary)
+        Self::from_visible(items, boundary, summary_byte_cap)
     }
 
-    fn from_visible(items: Vec<ResponseItem>, boundary: Option<usize>) -> Self {
-        let compaction = visible_compaction(&items, boundary).map(|v| CompactionViewSnapshot {
-            compacted_through_idx: v.compacted_through_idx,
-            summary_item: v.summary_item,
-            compacted_token_estimate: v.compacted_token_estimate,
-        });
+    fn from_visible(
+        items: Vec<ResponseItem>,
+        boundary: Option<usize>,
+        summary_byte_cap: Option<usize>,
+    ) -> Self {
+        let compaction =
+            visible_compaction(&items, boundary, summary_byte_cap).map(|v| CompactionViewSnapshot {
+                compacted_through_idx: v.compacted_through_idx,
+                summary_item: v.summary_item,
+                compacted_token_estimate: v.compacted_token_estimate,
+                summary_byte_cap: v.summary_byte_cap,
+            });
         Self { items, compaction }
     }
 
     pub fn into_manager(self) -> ContextManager {
-        let visible =
-            Self::from_owned(self.items, self.compaction.map(|v| v.compacted_through_idx));
+        let (idx, cap) = match self.compaction {
+            Some(v) => (Some(v.compacted_through_idx), v.summary_byte_cap),
+            None => (None, None),
+        };
+        let visible = Self::from_owned(self.items, idx, cap);
         let mut manager = visible.into_verified_turn_history();
         manager.ensure_call_outputs_paired();
         manager
@@ -417,6 +449,7 @@ impl ContextSnapshot {
             compacted_through_idx: v.compacted_through_idx,
             summary_item: v.summary_item,
             compacted_token_estimate: v.compacted_token_estimate,
+            summary_byte_cap: v.summary_byte_cap,
         });
         ContextManager::from_parts(self.items, compaction)
     }
@@ -981,6 +1014,7 @@ mod tests {
             compacted_through_idx: 3,
             summary_item: ResponseItem::message(Role::User, "reasoning: private prefix"),
             compacted_token_estimate: 100,
+            summary_byte_cap: None,
         };
         let manager = ContextManager::from_parts(items.clone(), Some(legacy.clone()));
         let clean = ContextSnapshot::from_manager(&manager);

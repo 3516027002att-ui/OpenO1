@@ -467,10 +467,8 @@ struct SaveExplicitMemoryArgs {
     detail_text: String,
     #[serde(default)]
     tags: Vec<String>,
-    #[serde(default)]
-    attribution: Option<MemoryAttribution>,
-    #[serde(default)]
-    scope: Option<MemoryScope>,
+    attribution: MemoryAttribution,
+    scope: MemoryScope,
     #[serde(default)]
     supersede_memory_id: Option<String>,
 }
@@ -508,7 +506,7 @@ impl ToolHandler for SaveExplicitMemoryTool {
                     },
                     "supersede_memory_id": { "type": "string", "description": "Optional existing L-A2 memory ID or anchor handle (`mem:a2_...`) to supersede with a new version." }
                 },
-                "required": ["summary_text"],
+                "required": ["summary_text", "attribution", "scope"],
                 "additionalProperties": false
             }),
             strict: false,
@@ -516,11 +514,11 @@ impl ToolHandler for SaveExplicitMemoryTool {
     }
 
     fn is_mutating(&self, _: &ToolInvocation) -> bool {
-        false
+        true
     }
 
     fn mutation_domain(&self, _: &ToolInvocation) -> MutationDomain {
-        MutationDomain::ReadOnly(Vec::new())
+        MutationDomain::WorkspaceGlobal
     }
 
     fn concurrency_domain(&self, _: &ToolInvocation) -> ConcurrencyDomain {

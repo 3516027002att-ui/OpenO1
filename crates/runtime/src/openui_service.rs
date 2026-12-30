@@ -156,7 +156,10 @@ impl UiToolHandler for ChatOutlineTool {
 pub struct PatchStateInput {
     #[serde(default)]
     pub chat_id: Option<String>,
+    #[serde(default)]
     pub expected_revision: u64,
+    #[serde(default)]
+    pub expected_state_revision: Option<u64>,
     pub state_json: String,
 }
 
@@ -164,7 +167,10 @@ pub struct PatchStateInput {
 pub struct PatchSourceInput {
     #[serde(default)]
     pub chat_id: Option<String>,
+    #[serde(default)]
     pub expected_revision: u64,
+    #[serde(default)]
+    pub expected_source_revision: Option<u64>,
     pub patch_source: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -334,10 +340,40 @@ impl OpenUiService {
                     surface: doc.surface.as_str().to_owned(),
                     library_id: doc.library_id.clone(),
                     revision: doc.revision,
+                    source_revision: doc.source_revision,
+                    state_revision: doc.state_revision,
                 },
             )
             .await;
         Ok(doc)
+    }
+
+    async fn resolve_event_scope(&self, doc: &OpenUiDocument) -> EventScope {
+        let project_id = if let Some(cid) = doc.chat_id.as_deref() {
+            self.storage
+                .chats()
+                .get_chat(cid)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|c| c.project_id)
+        } else if let Some(wid) = doc.work_id.as_deref() {
+            self.storage
+                .works()
+                .get_work(wid)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|w| w.project_id)
+        } else {
+            None
+        };
+        EventScope {
+            project_id,
+            chat_id: doc.chat_id.clone(),
+            work_id: doc.work_id.clone(),
+            worker_id: None,
+        }
     }
 
     pub async fn patch_state(
@@ -353,28 +389,27 @@ impl OpenUiService {
                 "state_json must be a JSON object".into(),
             ));
         }
+        let expected_state_rev = input
+            .expected_state_revision
+            .unwrap_or(input.expected_revision);
         let doc = self
             .storage
             .openui()
             .patch_state_cas(
                 doc_id,
                 input.chat_id.as_deref(),
-                input.expected_revision,
+                expected_state_rev,
                 input.state_json,
             )
             .await?;
-        let scope = EventScope {
-            project_id: None,
-            chat_id: doc.chat_id.clone(),
-            work_id: doc.work_id.clone(),
-            worker_id: None,
-        };
+        let scope = self.resolve_event_scope(&doc).await;
         self.event_bus
             .publish(
                 scope,
                 EventMsg::OpenUiStateChanged {
                     doc_id: doc.doc_id.clone(),
                     revision: doc.revision,
+                    state_revision: doc.state_revision,
                     state_json: doc.state_json.clone(),
                 },
             )
@@ -390,16 +425,23 @@ impl OpenUiService {
         let existing = self
             .get_document(doc_id, input.chat_id.as_deref())
             .await?;
-        if existing.revision != input.expected_revision {
+        let expected_source_rev = input
+            .expected_source_revision
+            .unwrap_or(input.expected_revision);
+        if existing.source_revision != expected_source_rev {
             return Err(RuntimeError::conflict(
                 "openui_revision_conflict",
                 "openui_document",
                 doc_id,
                 format!(
-                    "revision mismatch: expected {}, actual {}",
-                    input.expected_revision, existing.revision
+                    "source_revision mismatch: expected {}, actual {}",
+                    expected_source_rev, existing.source_revision
                 ),
-                json!({ "actual_revision": existing.revision }),
+                json!({
+                    "actual_revision": existing.revision,
+                    "actual_source_revision": existing.source_revision,
+                    "actual_state_revision": existing.state_revision,
+                }),
             ));
         }
         let cas = match (
@@ -452,17 +494,12 @@ impl OpenUiService {
             .patch_source_cas(
                 doc_id,
                 input.chat_id.as_deref(),
-                input.expected_revision,
+                expected_source_rev,
                 merged.source_text,
                 input.title,
             )
             .await?;
-        let scope = EventScope {
-            project_id: None,
-            chat_id: doc.chat_id.clone(),
-            work_id: doc.work_id.clone(),
-            worker_id: None,
-        };
+        let scope = self.resolve_event_scope(&doc).await;
         self.event_bus
             .publish(
                 scope,
@@ -474,6 +511,8 @@ impl OpenUiService {
                     surface: doc.surface.as_str().to_owned(),
                     library_id: doc.library_id.clone(),
                     revision: doc.revision,
+                    source_revision: doc.source_revision,
+                    state_revision: doc.state_revision,
                 },
             )
             .await;

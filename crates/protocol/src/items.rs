@@ -290,25 +290,131 @@ impl ResponseItem {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct TokenUsage {
     #[serde(default)]
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    /// `None` = unreported (or legacy row without raw provenance),
+    /// `Some(0)` = provider explicitly reported zero cache hits,
+    /// `Some(n)` = provider reported `n` cached input tokens.
     #[serde(default)]
-    pub cached_input_tokens: u64,
+    pub cached_input_tokens: Option<u64>,
+    /// Cumulative `input_tokens` across turns where `cached_input_tokens` was
+    /// explicitly reported (`Some(_)`). Serves as the independent denominator for
+    /// cache hit rate (`hits / reported_input`) and coverage (`reported_input / input_tokens`).
+    #[serde(default)]
+    pub cache_reported_input_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
+}
+
+impl TokenUsage {
+    pub const fn with_cache_metrics(
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_input_tokens: Option<u64>,
+        total_tokens: u64,
+    ) -> Self {
+        let cache_reported_input_tokens = if cached_input_tokens.is_some() {
+            input_tokens
+        } else {
+            0
+        };
+        Self {
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            cache_reported_input_tokens,
+            total_tokens,
+        }
+    }
+
+    /// Compatible endpoints can omit the total. Cache hits are already
+    /// included in input tokens. Keep the wire values intact.
+    pub const fn display_total(&self) -> u64 {
+        if self.total_tokens == 0 {
+            self.input_tokens.saturating_add(self.output_tokens)
+        } else {
+            self.total_tokens
+        }
+    }
+
+    /// Cache hit rate over turns that explicitly reported cache metrics:
+    /// `hits / cache_reported_input_tokens`.
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        if self.cache_reported_input_tokens == 0 {
+            return None;
+        }
+        let hits = self.cached_input_tokens?;
+        Some((hits.min(self.cache_reported_input_tokens) as f64)
+            / (self.cache_reported_input_tokens as f64))
+    }
+
+    /// Fraction of total `input_tokens` covered by explicit cache reporting:
+    /// `cache_reported_input_tokens / input_tokens`.
+    pub fn cache_coverage(&self) -> Option<f64> {
+        if self.input_tokens == 0 {
+            return None;
+        }
+        Some((self.cache_reported_input_tokens.min(self.input_tokens) as f64)
+            / (self.input_tokens as f64))
+    }
+}
+
+impl<'de> Deserialize<'de> for TokenUsage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawTokenUsage {
+            #[serde(default)]
+            input_tokens: u64,
+            #[serde(default)]
+            output_tokens: u64,
+            #[serde(default)]
+            cached_input_tokens: Option<u64>,
+            #[serde(default)]
+            cache_reported_input_tokens: Option<u64>,
+            #[serde(default)]
+            total_tokens: u64,
+        }
+        let raw = RawTokenUsage::deserialize(deserializer)?;
+        let (cached_input_tokens, cache_reported_input_tokens) =
+            match raw.cache_reported_input_tokens {
+                Some(reported) => (raw.cached_input_tokens, reported),
+                None => match raw.cached_input_tokens {
+                    // Legacy rows saved `0` even when the provider omitted cache metrics.
+                    // Without the reported-input denominator, treat `0` as unknown.
+                    Some(hits) if hits > 0 => (Some(hits), raw.input_tokens),
+                    _ => (None, 0),
+                },
+            };
+        Ok(Self {
+            input_tokens: raw.input_tokens,
+            output_tokens: raw.output_tokens,
+            cached_input_tokens,
+            cache_reported_input_tokens,
+            total_tokens: raw.total_tokens,
+        })
+    }
 }
 
 impl AddAssign for TokenUsage {
     fn add_assign(&mut self, rhs: Self) {
         self.input_tokens = self.input_tokens.saturating_add(rhs.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(rhs.output_tokens);
-        self.cached_input_tokens = self
-            .cached_input_tokens
-            .saturating_add(rhs.cached_input_tokens);
+        self.cache_reported_input_tokens = self
+            .cache_reported_input_tokens
+            .saturating_add(rhs.cache_reported_input_tokens);
+        self.cached_input_tokens = match (self.cached_input_tokens, rhs.cached_input_tokens) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         self.total_tokens = self.total_tokens.saturating_add(rhs.total_tokens);
     }
 }

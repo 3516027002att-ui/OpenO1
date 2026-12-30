@@ -183,6 +183,7 @@ enum Kind {
     Plan,
     Math,
     React,
+    Loop,
     Other,
 }
 
@@ -209,6 +210,7 @@ impl Kind {
             "update_plan" => Self::Plan,
             "math_eval" => Self::Math,
             "react_to_message" => Self::React,
+            "loop" => Self::Loop,
             _ => Self::Other,
         }
     }
@@ -252,6 +254,7 @@ impl Kind {
             Self::Plan => "更新计划",
             Self::Math => "计算表达式",
             Self::React => "回应消息",
+            Self::Loop => "继续推敲",
             Self::Other => "调用工具",
         }
     }
@@ -1326,6 +1329,7 @@ fn detail(
             | "ask_user"
             | "set_work_permission"
             | "emit_milestone"
+            | "loop"
             | "list_skills"
             | "read_skill"
     );
@@ -1343,7 +1347,9 @@ fn detail(
         body = body.child(widgets::caption(&format!("阻塞来源：{label}")));
     }
     let live_unarchived = live_only && call.success().is_some();
-    if !present {
+    if call.name() == "loop" {
+        body = body.child(widgets::caption("内部控制步骤，不展示控制参数"));
+    } else if !present {
         body = body.child(widgets::caption(if live_unarchived {
             "实时查询结果不存档预览"
         } else {

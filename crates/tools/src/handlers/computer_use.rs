@@ -193,6 +193,10 @@ impl ToolHandler for DesktopScreenshotHandler {
         false
     }
 
+    fn replay_class(&self, _inv: &ToolInvocation) -> crate::registry::ReplayClass {
+        crate::registry::ReplayClass::StatefulExternalRead
+    }
+
     fn mutation_domain(&self, _inv: &ToolInvocation) -> MutationDomain {
         MutationDomain::ReadOnly(Vec::new())
     }
@@ -305,6 +309,10 @@ impl ToolHandler for DesktopListWindowsHandler {
         false
     }
 
+    fn replay_class(&self, _inv: &ToolInvocation) -> crate::registry::ReplayClass {
+        crate::registry::ReplayClass::StatefulExternalRead
+    }
+
     fn concurrency_domain(&self, _inv: &ToolInvocation) -> ConcurrencyDomain {
         ConcurrencyDomain::DesktopScreenRead
     }
@@ -387,6 +395,10 @@ impl ToolHandler for DesktopUiTreeHandler {
 
     fn is_mutating(&self, _inv: &ToolInvocation) -> bool {
         false
+    }
+
+    fn replay_class(&self, _inv: &ToolInvocation) -> crate::registry::ReplayClass {
+        crate::registry::ReplayClass::StatefulExternalRead
     }
 
     fn concurrency_domain(&self, _inv: &ToolInvocation) -> ConcurrencyDomain {

@@ -77,7 +77,8 @@ async fn boost_orchestration_end_to_end_fanout_verify_synthesize_and_checkpoint(
             usage: TokenUsage {
                 input_tokens: 50,
                 output_tokens: 40,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                 total_tokens: 90,
             },
         })
@@ -97,7 +98,8 @@ async fn boost_orchestration_end_to_end_fanout_verify_synthesize_and_checkpoint(
             usage: TokenUsage {
                 input_tokens: 30,
                 output_tokens: 15,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                 total_tokens: 45,
             },
         })
@@ -116,7 +118,8 @@ async fn boost_orchestration_end_to_end_fanout_verify_synthesize_and_checkpoint(
             usage: TokenUsage {
                 input_tokens: 35,
                 output_tokens: 20,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                 total_tokens: 55,
             },
         })
@@ -133,7 +136,8 @@ async fn boost_orchestration_end_to_end_fanout_verify_synthesize_and_checkpoint(
             usage: TokenUsage {
                 input_tokens: 40,
                 output_tokens: 25,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                 total_tokens: 65,
             },
         })
@@ -152,7 +156,8 @@ async fn boost_orchestration_end_to_end_fanout_verify_synthesize_and_checkpoint(
             usage: TokenUsage {
                 input_tokens: 45,
                 output_tokens: 20,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                 total_tokens: 65,
             },
         })
@@ -171,7 +176,8 @@ async fn boost_orchestration_end_to_end_fanout_verify_synthesize_and_checkpoint(
             usage: TokenUsage {
                 input_tokens: 60,
                 output_tokens: 25,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                 total_tokens: 85,
             },
         })
@@ -305,7 +311,8 @@ async fn trivial_atomic_task_takes_fast_path_without_multi_agent_overhead() {
         usage: TokenUsage {
             input_tokens: 10,
             output_tokens: 5,
-            cached_input_tokens: 0,
+            cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
             total_tokens: 15,
         },
     })
@@ -510,7 +517,8 @@ async fn reproducible_benchmark_harness_runs_direct_standard_and_boost_and_write
                         usage: TokenUsage {
                             input_tokens: 20,
                             output_tokens: 10,
-                            cached_input_tokens: 0,
+                            cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                             total_tokens: 30,
                         },
                     }));
@@ -539,7 +547,8 @@ async fn reproducible_benchmark_harness_runs_direct_standard_and_boost_and_write
                                 usage: TokenUsage {
                                     input_tokens: 30,
                                     output_tokens: 20,
-                                    cached_input_tokens: 0,
+                                    cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                                     total_tokens: 50,
                                 },
                             })
@@ -559,7 +568,8 @@ async fn reproducible_benchmark_harness_runs_direct_standard_and_boost_and_write
                                 usage: TokenUsage {
                                     input_tokens: 40,
                                     output_tokens: 20,
-                                    cached_input_tokens: 0,
+                                    cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                                     total_tokens: 60,
                                 },
                             })
@@ -574,7 +584,8 @@ async fn reproducible_benchmark_harness_runs_direct_standard_and_boost_and_write
                                 usage: TokenUsage {
                                     input_tokens: 50,
                                     output_tokens: 15,
-                                    cached_input_tokens: 0,
+                                    cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                                     total_tokens: 65,
                                 },
                             })
@@ -938,7 +949,8 @@ async fn worker_control_pause_steer_and_resume_end_to_end_via_heraclitus_session
             usage: TokenUsage {
                 input_tokens: 20,
                 output_tokens: 15,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                 total_tokens: 35,
             },
         })
@@ -957,7 +969,8 @@ async fn worker_control_pause_steer_and_resume_end_to_end_via_heraclitus_session
             usage: TokenUsage {
                 input_tokens: 25,
                 output_tokens: 10,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                 total_tokens: 35,
             },
         })
@@ -976,7 +989,8 @@ async fn worker_control_pause_steer_and_resume_end_to_end_via_heraclitus_session
             usage: TokenUsage {
                 input_tokens: 30,
                 output_tokens: 15,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                 total_tokens: 45,
             },
         })
@@ -992,7 +1006,8 @@ async fn worker_control_pause_steer_and_resume_end_to_end_via_heraclitus_session
             usage: TokenUsage {
                 input_tokens: 20,
                 output_tokens: 10,
-                cached_input_tokens: 0,
+                cached_input_tokens: None,
+            cache_reported_input_tokens: 0,
                 total_tokens: 30,
             },
         })

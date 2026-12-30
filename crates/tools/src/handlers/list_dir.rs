@@ -345,6 +345,10 @@ impl ToolHandler for ListDirHandler {
         false
     }
 
+    fn replay_class(&self, _invocation: &ToolInvocation) -> crate::registry::ReplayClass {
+        crate::registry::ReplayClass::StatefulExternalRead
+    }
+
     fn approval_requirement(
         &self,
         invocation: &ToolInvocation,

@@ -381,6 +381,8 @@ pub struct ToolContext {
     pub milestone_observer: Option<Arc<dyn MilestoneObserver>>,
     /// Optional hot-reloadable `SkillRegistry` scoped to trusted user + workspace roots.
     pub skill_registry: Option<crate::skills::SkillRegistry>,
+    /// Optional stable idempotency key derived from `logical_op_id` for retrying external ops.
+    pub idempotency_key: Option<String>,
     pub cancel_token: CancellationToken,
 }
 
@@ -417,6 +419,7 @@ impl ToolContext {
             valid_receipt_ids: None,
             milestone_observer: None,
             skill_registry: None,
+            idempotency_key: None,
             cancel_token: CancellationToken::new(),
         }
     }

@@ -1407,16 +1407,18 @@ mod tests {
             (work.id.clone(), EventMsg::AgentMessageDelta { delta: "partial".into() }),
             (format!("{}:reader", work.id), tool()),
             (work.id.clone(), tool()),
+            (work.id.clone(), EventMsg::AgentMessage { message: "delivered".into(), role: Some(openo1_protocol::TimelineTextRole::Answer) }),
             (work.id.clone(), EventMsg::AgentMessage { message: "public".into(), role: None }),
         ] {
             tx.send(Event { id, msg }).unwrap();
         }
         drop(tx);
         drain.await.unwrap();
-        let page = storage.works().work_history(&work.id, None, 2).await.unwrap();
-        assert_eq!(page.events.len(), 2);
+        let page = storage.works().work_history(&work.id, None, 3).await.unwrap();
+        assert_eq!(page.events.len(), 3);
         assert!(page.events[0].worker_id.is_none());
-        assert!(matches!(&page.events[1].kind, WorkHistoryKind::AgentMessage { message, .. } if message == "public"));
+        assert!(matches!(&page.events[1].kind, WorkHistoryKind::AgentMessage { message, role } if message == "delivered" && role.as_deref() == Some("answer")));
+        assert!(matches!(&page.events[2].kind, WorkHistoryKind::AgentMessage { message, role } if message == "public" && role.is_none()));
         let prior = storage.works().work_history(&work.id, page.next_before, 2).await.unwrap();
         assert_eq!(prior.events.len(), 1);
         assert_eq!(prior.events[0].worker_id.as_deref(), Some("reader"));

@@ -796,7 +796,9 @@ fn render_component(
             .openui
             .documents
             .get(doc_id)
-            .map_or(cached.revision, |d| d.revision);
+            .map_or(cached.source_revision.max(cached.revision), |d| {
+                d.effective_source_revision()
+            });
         let span = node.span;
         let snippet = span
             .slice(cached.runtime.parser.raw_source())

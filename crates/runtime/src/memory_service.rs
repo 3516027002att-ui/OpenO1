@@ -65,19 +65,28 @@ pub struct SaveExplicitMemoryInput {
     pub detail_text: String,
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Optional attribution confirming the fact originated from the user rather than assistant inference.
-    #[serde(default)]
-    pub attribution: Option<MemoryAttribution>,
-    /// Optional scope guard; `CurrentTask` is refused from persisting into long-term L-A2.
-    #[serde(default)]
-    pub scope: Option<MemoryScope>,
+    /// Required attribution confirming the fact originated from the user rather than assistant inference.
+    pub attribution: MemoryAttribution,
+    /// Required scope guard; `CurrentTask` is refused from persisting into long-term L-A2.
+    pub scope: MemoryScope,
     /// Optional existing memory ID or `[mem:a2_xxxx]` anchor handle to supersede.
     #[serde(default)]
     pub supersede_memory_id: Option<String>,
     #[serde(default)]
     pub source_chat_id: Option<String>,
+    /// Runtime-bound source node ID/range (never model-supplied) required for live L-A2 rollback cleanup.
     #[serde(default)]
     pub source_node_range: Option<String>,
+}
+
+impl MemoryAttribution {
+    pub const fn default_confidence_salience_bps(self) -> (u16, u16) {
+        match self {
+            Self::ExplicitRemember => (10_000, 10_000),
+            Self::UserConfirmedChoice => (9_000, 8_500),
+            Self::UserStated => (8_000, 7_500),
+        }
+    }
 }
 
 /// Outcome of Chat's real-time `L-A2` capture, explicitly preserving user sovereignty.
@@ -212,7 +221,7 @@ impl MemoryService {
         &self,
         input: SaveExplicitMemoryInput,
     ) -> RuntimeResult<SaveExplicitMemoryOutcome> {
-        if input.scope == Some(MemoryScope::CurrentTask) {
+        if input.scope == MemoryScope::CurrentTask {
             return Err(RuntimeError::InvalidArgument(
                 "current_task scope notes must not be saved into long-term L-A2 memory".to_string(),
             ));
@@ -223,13 +232,26 @@ impl MemoryService {
                 "summary_text cannot be empty when saving explicit memory".to_string(),
             ));
         }
-        let mut tags = input.tags;
-        if let Some(attr) = input.attribution {
-            let tag = attr.as_tag();
-            if !tags.iter().any(|t| t == tag) {
-                tags.push(tag.to_string());
-            }
-        }
+        let source_node_range = input
+            .source_node_range
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                RuntimeError::InvalidArgument(
+                    "live L-A2 save requires a runtime-bound non-empty source_node_range".to_string(),
+                )
+            })?;
+        // Strip any caller-supplied stale `attribution:*` tags and always stamp the verified one.
+        let mut tags: Vec<String> = input
+            .tags
+            .into_iter()
+            .filter(|t| !t.trim().starts_with("attribution:"))
+            .collect();
+        let attr_tag = input.attribution.as_tag().to_string();
+        tags.push(attr_tag.clone());
+        let (confidence_bps, salience_bps) = input.attribution.default_confidence_salience_bps();
         let title = input.title.trim().to_string();
 
         // 1. Resolve explicit supersede target (by memory ID or anchor handle) if provided.
@@ -282,6 +304,20 @@ impl MemoryService {
             }
 
             if existing.status == MemoryStatus::Active && existing.layer == MemoryLayer::LA2 {
+                // If caller passed no custom tags, retain existing non-attribution tags while
+                // replacing any stale `attribution:*` tag with the new verified attribution tag.
+                let merged_tags = if tags.len() == 1 {
+                    let mut retained: Vec<String> = existing
+                        .tags
+                        .iter()
+                        .filter(|t| !t.trim().starts_with("attribution:"))
+                        .cloned()
+                        .collect();
+                    retained.push(attr_tag.clone());
+                    retained
+                } else {
+                    tags.clone()
+                };
                 let patch = UpdateMemoryPatch {
                     expected_version: existing.version,
                     title: if title.is_empty() { None } else { Some(title) },
@@ -291,16 +327,12 @@ impl MemoryService {
                     } else {
                         Some(input.detail_text)
                     },
-                    tags: if tags.is_empty() {
-                        None
-                    } else {
-                        Some(tags.clone())
-                    },
+                    tags: Some(merged_tags),
                     user_locked: None,
                     source_chat_id: input.source_chat_id.clone().map(Some),
-                    source_node_range: input.source_node_range.clone().map(Some),
-                    confidence_bps: Some(10_000),
-                    salience_bps: Some(10_000),
+                    source_node_range: Some(Some(source_node_range.clone())),
+                    confidence_bps: Some(confidence_bps),
+                    salience_bps: Some(salience_bps),
                 };
                 match self
                     .storage
@@ -339,9 +371,9 @@ impl MemoryService {
                     tags,
                     user_locked: false,
                     source_chat_id: input.source_chat_id,
-                    source_node_range: input.source_node_range,
-                    confidence_bps: 10_000,
-                    salience_bps: 10_000,
+                    source_node_range: Some(source_node_range),
+                    confidence_bps,
+                    salience_bps,
                 },
             )
             .await?;
@@ -507,5 +539,98 @@ impl MemoryService {
         input: AppendThinkingEntry,
     ) -> RuntimeResult<ThinkingThreadEntry> {
         Ok(self.storage.memory().append_thinking_entry(input).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn save_explicit_memory_enforces_source_node_range_scope_tags_and_confidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(openo1_storage::StorageConfig::in_dir(dir.path())).unwrap();
+        let bus = EventBus::new(storage.clone(), 16).await.unwrap();
+        let svc = MemoryService::new(storage, bus);
+
+        // CurrentTask rejected.
+        let err = svc
+            .save_explicit_memory_from_chat(SaveExplicitMemoryInput {
+                title: "temp".into(),
+                summary_text: "one-off".into(),
+                detail_text: String::new(),
+                tags: Vec::new(),
+                attribution: MemoryAttribution::UserStated,
+                scope: MemoryScope::CurrentTask,
+                supersede_memory_id: None,
+                source_chat_id: Some("c1".into()),
+                source_node_range: Some("n1".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidArgument(_)));
+
+        // Missing source_node_range rejected.
+        let err = svc
+            .save_explicit_memory_from_chat(SaveExplicitMemoryInput {
+                title: "missing-range".into(),
+                summary_text: "fact".into(),
+                detail_text: String::new(),
+                tags: Vec::new(),
+                attribution: MemoryAttribution::UserStated,
+                scope: MemoryScope::LongTerm,
+                supersede_memory_id: None,
+                source_chat_id: Some("c1".into()),
+                source_node_range: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidArgument(_)));
+
+        // Stale caller attribution:* tag is stripped; UserStated doesn't impersonate 10_000 bps.
+        let SaveExplicitMemoryOutcome::Created(entry) = svc
+            .save_explicit_memory_from_chat(SaveExplicitMemoryInput {
+                title: "editor".into(),
+                summary_text: "Uses Helix".into(),
+                detail_text: String::new(),
+                tags: vec!["prefs".into(), "attribution:explicit_remember".into()],
+                attribution: MemoryAttribution::UserStated,
+                scope: MemoryScope::LongTerm,
+                supersede_memory_id: None,
+                source_chat_id: Some("c1".into()),
+                source_node_range: Some("n1".into()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        assert_eq!(entry.confidence_bps, 8_000);
+        assert_eq!(entry.salience_bps, 7_500);
+        assert!(entry.tags.contains(&"attribution:user_stated".to_string()));
+        assert!(!entry.tags.contains(&"attribution:explicit_remember".to_string()));
+
+        // Updating with empty custom tags keeps `prefs` and replaces attribution tag cleanly.
+        let SaveExplicitMemoryOutcome::Updated(updated) = svc
+            .save_explicit_memory_from_chat(SaveExplicitMemoryInput {
+                title: "editor".into(),
+                summary_text: "Uses Neovim".into(),
+                detail_text: String::new(),
+                tags: Vec::new(),
+                attribution: MemoryAttribution::ExplicitRemember,
+                scope: MemoryScope::LongTerm,
+                supersede_memory_id: Some(entry.id),
+                source_chat_id: Some("c1".into()),
+                source_node_range: Some("n2".into()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Updated");
+        };
+        assert_eq!(updated.confidence_bps, 10_000);
+        assert!(updated.tags.contains(&"prefs".to_string()));
+        assert!(updated.tags.contains(&"attribution:explicit_remember".to_string()));
+        assert!(!updated.tags.contains(&"attribution:user_stated".to_string()));
     }
 }

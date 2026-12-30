@@ -124,6 +124,8 @@ pub fn node_row(root: &Root, node: &ChatNode, width: f32) -> El {
         thinking_ms,
         model,
         node.created_at_ms,
+        node.metadata.get("completed").and_then(Value::as_bool),
+        node.metadata.get("abort_reason").and_then(Value::as_str),
         (display.local.appearance as u8, display.local.reply_size),
         display.reduced_motion(),
         display.reduced_transparency(),
@@ -448,7 +450,8 @@ fn render_live_segments(
                 let has_openui = crate::ui::openui::text_has_openui(slice);
                 let before_tools = last_tools_idx.is_some_and(|ti| idx < ti);
                 let is_note = role == openo1_protocol::TimelineTextRole::Note
-                    || (!is_tail
+                    || (role != openo1_protocol::TimelineTextRole::Answer
+                        && !is_tail
                         && !has_openui
                         && openo1_protocol::is_interim_note_text(slice)
                         && (before_tools || active));
@@ -624,7 +627,8 @@ fn build_node(
                             push_dedup_note(&mut ep_notes, slice);
                             continue;
                         }
-                        openo1_protocol::TimelineTextRole::Body => {
+                        openo1_protocol::TimelineTextRole::Body
+                        | openo1_protocol::TimelineTextRole::Answer => {
                             let _ = last_tools_idx;
                         }
                     }
@@ -732,6 +736,30 @@ fn build_node(
         } else {
             reactions
         });
+    }
+
+    if node.role == ChatRole::Assistant
+        && node.metadata.get("completed").and_then(Value::as_bool) == Some(false)
+    {
+        let reason = node
+            .metadata
+            .get("abort_reason")
+            .and_then(|v| serde_json::from_value::<crate::api::dto::TurnAbortReason>(v.clone()).ok());
+        let label = reason.map_or("生成未完成", crate::app::state::abort_reason_label);
+        let failed = matches!(
+            reason,
+            Some(
+                crate::api::dto::TurnAbortReason::Error
+                    | crate::api::dto::TurnAbortReason::VerificationFailed
+            )
+        );
+        let t = tokens::tokens();
+        body = body.child(
+            text(label)
+                .key(format!("{scope}/abort-status"))
+                .font(tokens::caption())
+                .color(if failed { t.error } else { t.text_secondary }),
+        );
     }
 
     body.child(meta(root, scope, node, width, actions_visible, menu_open))

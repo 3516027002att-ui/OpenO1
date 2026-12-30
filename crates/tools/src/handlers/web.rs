@@ -168,6 +168,10 @@ impl ToolHandler for WebSearchHandler {
         false
     }
 
+    fn replay_class(&self, _invocation: &ToolInvocation) -> crate::registry::ReplayClass {
+        crate::registry::ReplayClass::StatefulExternalRead
+    }
+
     fn mutation_domain(&self, _invocation: &ToolInvocation) -> MutationDomain {
         MutationDomain::ReadOnly(Vec::new())
     }
@@ -499,6 +503,10 @@ impl ToolHandler for WebFetchHandler {
 
     fn is_mutating(&self, _invocation: &ToolInvocation) -> bool {
         false
+    }
+
+    fn replay_class(&self, _invocation: &ToolInvocation) -> crate::registry::ReplayClass {
+        crate::registry::ReplayClass::StatefulExternalRead
     }
 
     fn mutation_domain(&self, _invocation: &ToolInvocation) -> MutationDomain {

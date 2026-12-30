@@ -185,6 +185,10 @@ impl ToolHandler for ReadFileHandler {
         false
     }
 
+    fn replay_class(&self, _invocation: &ToolInvocation) -> crate::registry::ReplayClass {
+        crate::registry::ReplayClass::StatefulExternalRead
+    }
+
     fn mutation_domain(&self, invocation: &ToolInvocation) -> MutationDomain {
         match parse_args(&invocation.payload) {
             Ok(args) => {

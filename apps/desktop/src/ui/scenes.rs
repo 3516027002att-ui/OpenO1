@@ -80,12 +80,7 @@ fn build(long: bool) -> Preview {
                 Vec::new()
             },
             tool_calls: Vec::new(),
-            usage: Some(TokenUsage {
-                input_tokens: 120,
-                output_tokens: 340,
-                cached_input_tokens: 64,
-                total_tokens: 460,
-            }),
+            usage: Some(TokenUsage::with_cache_metrics(120, 340, Some(64), 460)),
             metadata: json!({}),
             created_at_ms: now + i as u64 * 30_000,
         });
@@ -120,12 +115,7 @@ fn build(long: bool) -> Preview {
                 success: Some(true),
                 duration_ms: Some(412),
             }],
-            usage: TokenUsage {
-                input_tokens: 220,
-                output_tokens: 96,
-                cached_input_tokens: 128,
-                total_tokens: 316,
-            },
+            usage: TokenUsage::with_cache_metrics(220, 96, Some(128), 316),
             active: true,
             segments: Vec::new(),
             started_at: None,
@@ -236,12 +226,7 @@ fn work(now: u64) -> WorkRecord {
         checkpoint_artifact_id: None,
         checkpoint_path: None,
         checkpoint_sha256: None,
-        usage: TokenUsage {
-            input_tokens: 12_000,
-            output_tokens: 3_400,
-            cached_input_tokens: 8_000,
-            total_tokens: 15_400,
-        },
+        usage: TokenUsage::with_cache_metrics(12_000, 3_400, Some(8_000), 15_400),
         summary: None,
         result: None,
         error_message: None,

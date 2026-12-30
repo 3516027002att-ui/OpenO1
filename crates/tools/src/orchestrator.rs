@@ -47,6 +47,8 @@ impl ToolOrchestrator {
         let args_preview =
             if invocation.context.patch_observer.is_some() && handler.name() == "apply_patch" {
                 "apply_patch".to_string()
+            } else if handler.name() == crate::handlers::LOOP_TOOL_NAME {
+                String::new()
             } else {
                 preview_text(&invocation.payload.preview(), 400)
             };
@@ -58,7 +60,8 @@ impl ToolOrchestrator {
             })
             .await;
 
-        let result = Self::execute_inner(handler, invocation).await;
+        let dispatched = std::sync::atomic::AtomicBool::new(false);
+        let result = Self::execute_inner_tracked(handler, invocation, &dispatched).await;
         let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let mut result = match result {
@@ -77,6 +80,11 @@ impl ToolOrchestrator {
         };
         if result.metadata.is_null() {
             result.metadata = serde_json::json!({});
+        }
+        if !result.success && !dispatched.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(obj) = result.metadata.as_object_mut()
+        {
+            obj.insert("no_effect".to_string(), Value::Bool(true));
         }
         if !result.success
             && let Some(src) = result
@@ -110,7 +118,16 @@ impl ToolOrchestrator {
 
     pub(crate) async fn execute_inner(
         handler: &dyn ToolHandler,
+        invocation: ToolInvocation,
+    ) -> Result<ToolResult, ToolError> {
+        let dispatched = std::sync::atomic::AtomicBool::new(false);
+        Self::execute_inner_tracked(handler, invocation, &dispatched).await
+    }
+
+    pub(crate) async fn execute_inner_tracked(
+        handler: &dyn ToolHandler,
         mut invocation: ToolInvocation,
+        dispatched: &std::sync::atomic::AtomicBool,
     ) -> Result<ToolResult, ToolError> {
         invocation.context = invocation.context.permission_snapshot();
         invocation.context.check_permission()?;
@@ -278,6 +295,7 @@ impl ToolOrchestrator {
             .filter(|_| handler.archive_output())
             .cloned();
 
+        dispatched.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut out = if let Some(commit) = commit {
             run_blocking_commit(invocation, resource_guard, commit).await?
         } else {

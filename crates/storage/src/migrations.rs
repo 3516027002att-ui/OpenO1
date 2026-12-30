@@ -91,6 +91,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "v15_library_dedup_and_source_identity",
         sql: include_str!("sql/v15_library_dedup_and_source_identity.sql"),
     },
+    Migration {
+        version: 16,
+        name: "v16_openui_dual_revisions",
+        sql: include_str!("sql/v16_openui_dual_revisions.sql"),
+    },
 ];
 
 /// Git may check out these reviewed files with LF or CRLF.
@@ -160,6 +165,10 @@ fn checksum_matches(version: i64, compiled: &str, recorded: &str) -> bool {
         15 => [
             "421f22058404c74a3482ea582832a1fb13ec4aa2a277fa2ac1a970884de45f9c",
             "ca442924862951dca92c4dfa7a56f4460b562cdb8391dfa2bf7fe1bab869b80c",
+        ],
+        16 => [
+            "dc1cc85879960d43827efe1760bca7f10988d653cf58e30f22a66be7830d6391",
+            "f246349c99af5e532346b9c34f1775237b9fb0925a4225dc493bd17d8ac104bd",
         ],
         _ => return false,
     };
