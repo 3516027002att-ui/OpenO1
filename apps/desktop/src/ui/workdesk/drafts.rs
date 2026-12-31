@@ -89,6 +89,7 @@ pub(in crate::ui) fn bind(root: &mut Root) -> bool {
         effort: work.effort.take(),
     };
     work.menu = None;
+    work.naming = false;
     let next = work.drafts.parked.remove(&target).unwrap_or_default();
     let previous = std::mem::replace(&mut work.drafts.owner, target);
     if !old.empty() {

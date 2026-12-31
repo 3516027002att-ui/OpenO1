@@ -399,6 +399,8 @@ pub struct SharedState {
     pub(crate) pro_report_sources: BTreeMap<String, ProReportSources>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) boost: Option<Box<BoostSession>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) swarm: Option<Box<crate::swarm::Checkpoint>>,
     pub verdicts: Vec<VerificationVerdict>,
     pub blockers: BTreeMap<String, BlockerRecord>,
     pub negative_memory: Vec<NegativeMemoryEntry>,
@@ -484,6 +486,7 @@ impl SharedState {
             reports: Vec::new(),
             pro_report_sources: BTreeMap::new(),
             boost: None,
+            swarm: None,
             verdicts: Vec::new(),
             blockers: BTreeMap::new(),
             negative_memory: Vec::new(),
@@ -507,6 +510,11 @@ impl SharedState {
             workflow_invocations: BTreeMap::new(),
             consumed_injection_ids: Vec::new(),
         }
+    }
+
+    pub(crate) fn is_swarm(&self) -> bool {
+        self.profile.kind == openo1_protocol::OrchestrationProfileKind::Swarm
+            && self.workflow_checkpoint.is_none()
     }
 
     pub fn is_boost(&self) -> bool {

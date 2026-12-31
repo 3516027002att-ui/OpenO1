@@ -197,6 +197,17 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
     {
         return;
     }
+    if let C::ControlWorker { worker_id, work_id, action } = &cmd {
+        let swarm = root.app.selected_work().is_some_and(|work| {
+            work.execution_tier == crate::api::dto::OrchestrationProfileKind::Swarm
+        });
+        if root.ui.workspace.controlling.is_some() || root.app.work_busy(work_id)
+            || (swarm && !crate::ui::workdesk::swarm::can_control(root, worker_id, action))
+            || (!swarm && !root.app.works.workers.contains_key(worker_id))
+        {
+            return;
+        }
+    }
     let view = &mut root.app.works;
     let ticket = match &cmd {
         C::LoadWorks {
@@ -237,11 +248,8 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
         // never supersede the only callback allowed to settle the first.
         C::InjectWork { .. } => return injection::dispatch(root, client, cmd),
         C::ControlWorker {
-            work_id, worker_id, ..
+            work_id, ..
         } => {
-            if root.ui.workspace.controlling.is_some() || !view.workers.contains_key(worker_id) {
-                return;
-            }
             view.begin_scoped(
                 Request::Control,
                 scope_project,
@@ -279,13 +287,6 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
             apply::work_detail,
         ),
         C::StartWork { req } => {
-            if req.execution_tier == Some(crate::api::dto::OrchestrationProfileKind::Workflow)
-                && root.app.health.as_ref().is_none_or(|h| !h.work_dynamic_workflow)
-            {
-                root.app
-                    .toast(crate::app::ToastKind::Warning, "请更新本机服务后再使用 Dynamic Workflow 模式");
-                return;
-            }
             // A write must release its own slot even if the stream changed.
             // Do not accept an old snapshot or silently re-send after reconnect.
             let operation = root.app.next_operation();

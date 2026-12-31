@@ -109,10 +109,14 @@ fn check_chat_options(rt: &Runtime<Root>) {
 fn check_chat(rt: &Runtime<Root>, action: &str) {
     let [x, _, w, _] = rect(rt, "stage");
     let [cx, _, cw, _] = rect(rt, "chat-column");
-    let [rx, _, rw, _] = rect(rt, "compress");
     assert!(cw >= tokens::STAGE_MIN_W - 0.5, "chat width {cw}");
-    assert!((cx + cw - rx).abs() < 0.5);
-    assert!((x + w - rx - rw).abs() < 0.5);
+    if let Some(([rx, _, rw, _], _)) = rt.presented("compress") {
+        assert!((cx + cw - rx).abs() < 0.5);
+        assert!((x + w - rx - rw).abs() < 0.5);
+    } else {
+        assert!((cw - w).abs() < 0.5);
+        reachable(rt, "stage-navigation");
+    }
     inside(rt, "stage-mode-switcher", "stage-header");
     let [tx, _, tw, _] = rect(rt, "stage-mode-switcher");
     assert!((tx + tw * 0.5 - x - w * 0.5).abs() <= 1.0, "tabs off center at {:?}", rt.viewport());
@@ -158,6 +162,7 @@ fn check_panel(rt: &Runtime<Root>, pane: &str) {
         "right-diff",
         "right-approvals",
         "right-editor",
+        "right-canvas",
         "drawer-close",
     ] {
         inside(rt, key, "right-header");
@@ -165,17 +170,324 @@ fn check_panel(rt: &Runtime<Root>, pane: &str) {
     }
     let [sx, _, sw, _] = rect(rt, "stage");
     let [px, _, pw, _] = rect(rt, pane);
-    assert!((sx + sw - px).abs() < 0.5);
     assert!((px + pw - rt.viewport().0).abs() < 0.5);
-    if pane == "right-drawer" {
-        assert!(rt.presented("sidebar").is_none());
-        let target = (rt.viewport().0 * 0.44).round().clamp(340.0, 520.0);
-        assert!((pw - target).abs() < 0.5);
+    if rt.viewport().0 < tokens::PANEL_FOCUS_BELOW {
+        assert_eq!(pane, "right-drawer");
+        assert_eq!(px, 0.0);
+        assert!(rt.find_by_role("button", "返回正文").is_ok());
+        assert!(rt.presented("resize-right-panel").is_none());
     } else {
+        assert!((sx + sw - px).abs() < 0.5);
         assert!(sw >= 459.5);
-        let target = (rt.viewport().0 * 0.36).round().clamp(392.0, 520.0);
+        let target = match rt.state.app.nav.right_tab {
+            RightTab::Work if workdesk::in_panel_conversation(&rt.state) => 400.0_f32,
+            RightTab::Work => 320.0,
+            RightTab::Approvals => 340.0,
+            RightTab::Diff => 520.0,
+            RightTab::Editor => 600.0,
+            RightTab::Canvas => 560.0,
+        };
         assert!((pw - target.min(rt.viewport().0 - sx - 460.0)).abs() < 0.5);
     }
+}
+
+#[test]
+fn inspector_profiles_preserve_text_and_manual_widths_across_tabs_and_restart() {
+    headless(|| {
+        let mut root = Root::new();
+        scenes::shell(&mut root);
+        root.app.prefs.right_collapsed = false;
+        root.app.nav.right_tab = RightTab::Work;
+        let mut rt = Runtime::new(root, view, tokens::WINDOW_SIZE, Env::new(false, 1.0));
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "right")[2], 320.0);
+        assert_eq!(rect(&rt, "composer")[2], 680.0);
+        reachable(&rt, "stage-navigation");
+        rt.click("stage-navigation");
+        settle(&mut rt);
+        reachable(&rt, "compress-collapse");
+        let [x, y, w, h] = rect(&rt, "resize-right-panel");
+        let (x, y) = (x + 0.5 * w, y + 0.5 * h);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(x - 80.0, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x - 80.0, y);
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "right")[2], 400.0);
+        let saved = serde_json::to_string(&rt.state.app.prefs.display).unwrap();
+        rt.update(|root, _| root.app.prefs.display = serde_json::from_str(&saved).unwrap());
+        rt.set_viewport((1600.0, 820.0), 1.5);
+        for (tab, expected) in [
+            ("right-editor", 600.0),
+            ("right-canvas", 560.0),
+            ("right-approvals", 340.0),
+            ("right-diff", 520.0),
+            ("right-work", 400.0),
+        ] {
+            rt.click(tab);
+            settle(&mut rt);
+            assert_eq!(rect(&rt, "right")[2], expected, "{tab}");
+            for key in [
+                "right-work", "right-approvals", "right-diff", "right-editor", "right-canvas",
+                "drawer-close",
+            ] {
+                reachable(&rt, key);
+                inside(&rt, key, "right-header");
+            }
+            reachable(&rt, "panel-swap");
+            inside(&rt, "panel-swap", "chrome");
+            let swap_r = rect(&rt, "panel-swap");
+            let panel_r = rect(&rt, "stage-panel");
+            assert!(swap_r[0] + swap_r[2] <= panel_r[0] + 0.5, "panel-swap must sit left of stage-panel");
+            assert!(rt.overflow_warnings().is_empty(), "{tab}: {:?}", rt.overflow_warnings());
+        }
+        rt.update(|root, _| {
+            root.app.prefs.display.right_panel_widths.tasks = Some(300);
+            let approvals = &mut root.app.preview.as_mut().unwrap().approvals;
+            approvals.resize(102, approvals[0].clone());
+        });
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "right")[2], 300.0);
+        assert!(rt.find_by_role("tab", "审批 102").is_ok());
+        assert!(rt.overflow_warnings().is_empty(), "{:?}", rt.overflow_warnings());
+        reachable(&rt, "right-canvas");
+        reachable(&rt, "panel-swap");
+        rt.click("panel-swap");
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "right")[0], rect(&rt, "sidebar-rail")[2]);
+        assert_eq!(rect(&rt, "stage")[0], rect(&rt, "right")[0] + 300.0);
+        reachable(&rt, "resize-right-panel");
+    });
+}
+
+#[test]
+fn legacy_panel_width_is_migrated_once_and_double_click_only_resets_the_current_view() {
+    headless(|| {
+        let mut root = Root::new();
+        scenes::shell(&mut root);
+        root.app.prefs.right_collapsed = false;
+        root.app.prefs.display = serde_json::from_str(r#"{"right_panel_width":488}"#).unwrap();
+        let mut rt = Runtime::new(root, view, tokens::WINDOW_SIZE, Env::new(false, 1.0));
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "right")[2], 488.0);
+        rt.set_viewport((1100.0, 680.0), 1.5);
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "right")[2], 392.0);
+        rt.set_viewport(tokens::WINDOW_SIZE, 1.0);
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "right")[2], 488.0);
+        rt.click("resize-right-panel");
+        rt.click("resize-right-panel");
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "right")[2], 320.0);
+        let json = serde_json::to_string(&rt.state.app.prefs.display).unwrap();
+        rt.update(|root, _| {
+            root.app.prefs.display = serde_json::from_str(&json).unwrap();
+            let task = root.app.preview.as_ref().unwrap().works[0].clone();
+            root.app.works.select(task.id.clone());
+            root.app.works.list.push(task);
+        });
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "right")[2], 488.0);
+        rt.update(|root, _| {
+            root.ui.workspace.list_for = Some(root.app.works.selection_generation());
+        });
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "right")[2], 320.0);
+        rt.click("right-editor");
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "right")[2], 488.0);
+        rt.update(|root, _| {
+            assert!(root.app.prefs.display.reset_panel_widths());
+            root.ui.workspace.list_for = None;
+            root.app.nav.right_tab = RightTab::Work;
+        });
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "right")[2], 400.0);
+    });
+}
+
+#[test]
+fn opening_workspace_never_swaps_chat_and_sidebar_collapse_hides_toggle_into_logo() {
+    headless(|| {
+        // Stale persisted `panel_swapped: true` is reset by `reset_panel_widths`
+        // and must not swap panes on a fresh launch whose right panel starts closed.
+        let mut stale = DisplayPreferences::default();
+        stale.panel_swapped = true;
+        assert!(stale.reset_panel_widths());
+        assert!(!stale.panel_swapped);
+
+        let mut root = Root::new();
+        scenes::shell(&mut root);
+        root.app.prefs.display.panel_swapped = false;
+        root.app.prefs.display.right_panel_width = Some(534);
+        root.app.prefs.sidebar_collapsed = false;
+        root.app.prefs.right_collapsed = true;
+        let mut rt = Runtime::new(root, view, tokens::WINDOW_SIZE, Env::new(false, 1.0));
+        settle(&mut rt);
+
+        // Expanded sidebar: collapse button sits inside the sidebar header width.
+        inside(&rt, "chrome-sidebar", "sidebar-header-bar");
+        assert!(rect(&rt, "chrome-sidebar")[0] + rect(&rt, "chrome-sidebar")[2] <= rect(&rt, "sidebar")[2] + 0.5);
+
+        // Collapse via button inside sidebar -> button disappears, logo re-expands.
+        rt.click("chrome-sidebar");
+        settle(&mut rt);
+        assert!(rt.state.app.prefs.sidebar_collapsed);
+        assert!(rt.presented("chrome-sidebar").is_none());
+        rt.click("sidebar-expand-logo");
+        settle(&mut rt);
+        assert!(!rt.state.app.prefs.sidebar_collapsed);
+        inside(&rt, "chrome-sidebar", "sidebar-header-bar");
+
+        // Open right panel and switch to workspace across multiple sizes/DPIs.
+        rt.click("stage-panel");
+        settle(&mut rt);
+        for (width, scale) in [(1280.0, 1.0), (1280.0, 1.5), (1440.0, 1.25), (1024.0, 1.0)] {
+            rt.set_viewport((width, 820.0), scale);
+            settle(&mut rt);
+            rt.click("right-editor");
+            settle(&mut rt);
+            assert!(
+                !rt.state.app.prefs.display.panel_swapped,
+                "opening workspace flipped panel_swapped at {width}@{scale}"
+            );
+            let stage_r = rect(&rt, "stage");
+            let panel_key = if rt.presented("right-drawer").is_some() {
+                "right-drawer"
+            } else {
+                "right"
+            };
+            let right_r = rect(&rt, panel_key);
+            assert!(
+                stage_r[0] < right_r[0],
+                "expected chat stage left of workspace at {width}@{scale}: stage={stage_r:?}, right={right_r:?}"
+            );
+            let editor_r = rect(&rt, "right-editor");
+            let close_r = rect(&rt, "drawer-close");
+            assert!(
+                editor_r[0] + editor_r[2] <= close_r[0] + 0.5,
+                "right-editor overlaps drawer-close at {width}@{scale}: editor={editor_r:?}, close={close_r:?}"
+            );
+            let canvas_r = rect(&rt, "right-canvas");
+            assert!(
+                canvas_r[0] + canvas_r[2] <= close_r[0] + 0.5,
+                "right-canvas overlaps drawer-close at {width}@{scale}: canvas={canvas_r:?}, close={close_r:?}"
+            );
+            reachable(&rt, "panel-swap");
+            inside(&rt, "panel-swap", "chrome");
+            assert!(
+                rect(&rt, "panel-swap")[0] + rect(&rt, "panel-swap")[2] <= rect(&rt, "stage-panel")[0] + 0.5,
+                "panel-swap must stay left of stage-panel at {width}@{scale}"
+            );
+            if rt.presented("sidebar").is_none() && rt.presented("sidebar-rail").is_none() {
+                let logo_r = rect(&rt, "sidebar-expand-logo");
+                assert!(
+                    logo_r[0] + logo_r[2] <= 56.0 + 0.5,
+                    "collapsed logo overflows 56px leading slot at {width}@{scale}: {logo_r:?}"
+                );
+            }
+            for tab in ["workspace-files", "workspace-search", "workspace-edit"] {
+                if rt.presented(tab).is_some() {
+                    rt.click(tab);
+                    settle(&mut rt);
+                    assert!(!rt.state.app.prefs.display.panel_swapped);
+                }
+            }
+        }
+
+        // Clicking swap still swaps panes and collapses sidebar; collapse button disappears.
+        rt.set_viewport((1280.0, 820.0), 1.0);
+        settle(&mut rt);
+        rt.click("panel-swap");
+        settle(&mut rt);
+        assert!(rt.state.app.prefs.display.panel_swapped);
+        assert!(rt.state.app.prefs.sidebar_collapsed);
+        assert!(rt.presented("chrome-sidebar").is_none());
+        assert!(rect(&rt, "right")[0] < rect(&rt, "stage")[0]);
+
+        // Clicking swap again restores docked order cleanly.
+        rt.click("panel-swap");
+        settle(&mut rt);
+        assert!(!rt.state.app.prefs.display.panel_swapped);
+        assert!(rect(&rt, "stage")[0] < rect(&rt, "right")[0]);
+
+        // Clicking top-left logo expands sidebar back and restores collapse button inside it.
+        rt.click("sidebar-expand-logo");
+        settle(&mut rt);
+        assert!(!rt.state.app.prefs.sidebar_collapsed);
+        inside(&rt, "chrome-sidebar", "sidebar-header-bar");
+
+        // Async startup load with persisted `panel_swapped: true` resets it to `false`
+        // even if the user already opened Workspace before the load callback landed.
+        rt.update(|root, _| {
+            root.app.prefs.right_collapsed = false;
+            let mut persisted = DisplayPreferences::default();
+            persisted.panel_swapped = true;
+            crate::ui::adapter::display::apply_loaded_display_prefs(root, persisted);
+        });
+        settle(&mut rt);
+        assert!(!rt.state.app.prefs.display.panel_swapped);
+        assert!(rect(&rt, "stage")[0] < rect(&rt, "right")[0]);
+
+        // Collapsing via `Menu::App` -> `切换侧栏` hides `chrome-sidebar` and moves focus
+        // to `sidebar-expand-logo` instead of returning focus to the vanished `menu-App`.
+        rt.click("menu-App");
+        settle(&mut rt);
+        let collapse_item = rt
+            .find_by_role("menuitem", "切换侧栏")
+            .expect("missing 切换侧栏 menuitem");
+        let [cx, cy, cw, ch] = collapse_item.rect;
+        rt.pointer_down(cx + cw * 0.5, cy + ch * 0.5);
+        rt.pointer_up(cx + cw * 0.5, cy + ch * 0.5);
+        settle(&mut rt);
+        assert!(rt.state.app.prefs.sidebar_collapsed);
+        assert!(rt.presented("chrome-sidebar").is_none());
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("sidebar-expand-logo"),
+            "Menu::App collapse must land focus on sidebar-expand-logo"
+        );
+
+        // With `left == 0.0` (non-collapsed sidebar forced hidden by drawer at 1000x820),
+        // `sidebar-expand-logo` must still fit cleanly inside the 56px leading chrome slot.
+        rt.update(|root, _| {
+            root.app.prefs.sidebar_collapsed = false;
+            root.app.prefs.right_collapsed = false;
+            root.app.nav.right_tab = RightTab::Editor;
+        });
+        rt.set_viewport((1000.0, 820.0), 1.0);
+        settle(&mut rt);
+        assert!(rt.presented("sidebar").is_none());
+        assert!(rt.presented("sidebar-rail").is_none());
+        let logo_r = rect(&rt, "sidebar-expand-logo");
+        assert!(
+            logo_r[0] + logo_r[2] <= 56.0 + 0.5,
+            "left==0 collapsed logo overflows 56px leading slot: {logo_r:?}"
+        );
+    });
+}
+
+#[test]
+fn focused_panel_yields_to_explicit_page_navigation() {
+    headless(|| {
+        let mut rt = Runtime::new(Root::new(), view, tokens::WINDOW_MIN, Env::new(false, 1.0));
+        settle(&mut rt);
+        rt.click("composer-input");
+        key(&mut rt, Key::Text("保留中栏草稿".into()));
+        key(&mut rt, Key::Command('\\'));
+        rt.click("stage-mode-work");
+        settle(&mut rt);
+        assert!(rt.state.app.prefs.right_collapsed);
+        reachable(&rt, "new-work-prompt");
+        key(&mut rt, Key::Command('\\'));
+        key(&mut rt, Key::Command('1'));
+        assert!(rt.state.app.prefs.right_collapsed);
+        assert_eq!(rt.state.ui.composer.text, "保留中栏草稿");
+        reachable(&rt, "composer-input");
+    });
 }
 
 #[test]
@@ -340,6 +652,13 @@ fn panel_requests_respect_live_owner_duplicate_frames_and_unsaved_edits() {
         rt.click("display-open");
         settle(&mut rt);
         assert_eq!(rt.state.ui.editor.tab_count(), 2);
+        assert!(rt.presented("count-right-editor").is_none());
+        assert!(!rt.state.app.prefs.sidebar_collapsed);
+        reachable(&rt, "panel-swap");
+        rt.click("panel-swap");
+        settle(&mut rt);
+        assert!(rt.state.app.prefs.display.panel_swapped);
+        assert!(rt.state.app.prefs.sidebar_collapsed);
         assert!(rt.state.app.next_panel().is_none());
         rt.state.app.nav.screen = Screen::Work;
         rt.state.app.works.select("work-a".into());
@@ -362,7 +681,14 @@ fn chat_and_work_use_enter_for_newlines_and_ctrl_enter_for_submission() {
             },
         };
         settle(&mut rt);
-        rt.click("composer-input");
+        let click_writing_area = |rt: &mut Runtime<Root>, viewport: &str| {
+            let [x, y, w, h] = rect(rt, viewport);
+            rt.pointer_down(x + w / 2.0, y + h - 6.0);
+            rt.pointer_up(x + w / 2.0, y + h - 6.0);
+            settle(rt);
+        };
+        click_writing_area(&mut rt, "composer-viewport");
+        assert_eq!(rt.presented_focus_key(), Some("composer-input"));
         key(&mut rt, Key::Text("第一行".into()));
         key(&mut rt, Key::Enter);
         assert_eq!(rt.state.ui.composer.text, "第一行\n");
@@ -388,8 +714,28 @@ fn chat_and_work_use_enter_for_newlines_and_ctrl_enter_for_submission() {
 
         rt.click("stage-mode-work");
         settle(&mut rt);
-        rt.click("new-work-title");
+        assert!(rt.presented("new-work-title").is_none());
+        click_writing_area(&mut rt, "task-viewport");
+        assert_eq!(rt.presented_focus_key(), Some("new-work-prompt"));
+        rt.click("work-name");
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(), Some("new-work-title"));
         key(&mut rt, Key::Enter);
+        assert_eq!(rt.presented_focus_key(), Some("new-work-prompt"));
+        assert!(rt.presented("new-work-title").is_none());
+        rt.click("work-name");
+        settle(&mut rt);
+        key(&mut rt, Key::Text("日程安排".into()));
+        key(&mut rt, Key::Enter);
+        assert_eq!(rt.state.ui.new_work_title.text, "日程安排");
+        assert_eq!(rt.presented_focus_key(), Some("new-work-prompt"));
+        assert!(rt.find_by_role("button", "编辑任务名称，日程安排").is_ok());
+        rt.click("work-name");
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(), Some("new-work-title"));
+        key(&mut rt, Key::Text("与复核".into()));
+        key(&mut rt, Key::Enter);
+        assert_eq!(rt.state.ui.new_work_title.text, "日程安排与复核");
         assert_eq!(rt.presented_focus_key(), Some("new-work-prompt"));
         key(&mut rt, Key::Text("任务说明".into()));
         key(&mut rt, Key::Enter);
@@ -443,7 +789,7 @@ fn stage_and_inspector_breakpoints_fit_at_each_dpi() {
         rt.click("work-tier");
         settle(&mut rt);
         inside(&rt, "work-tier-menu", "work-home");
-        for tier in ["work-tier-standard", "work-tier-boost"] {
+        for tier in ["work-tier-standard", "work-tier-boost", "work-tier-workflow", "work-tier-swarm"] {
             inside(&rt, tier, "work-tier-menu");
             reachable(&rt, tier);
         }
@@ -473,7 +819,7 @@ fn stage_and_inspector_breakpoints_fit_at_each_dpi() {
         for selector in ["work-tier", "work-model", "work-effort", "start-work"] {
             inside(&rt, selector, "work-launch");
         }
-        let [x, _, width, _] = rect(&rt, "stage");
+        let [x, _, width, _] = rect(&rt, "right-drawer");
         let [left, _, tabs, _] = rect(&rt, "stage-mode-switcher");
         assert!((left + tabs * 0.5 - x - width * 0.5).abs() <= 1.0);
         key(&mut rt, Key::Command('\\'));
@@ -487,10 +833,12 @@ fn stage_and_inspector_breakpoints_fit_at_each_dpi() {
         });
         settle(&mut rt);
         rt.click("composer-input");
-        let dock = 248.0 + 460.0 + 392.0;
+        let dock = 248.0 + 460.0 + 300.0;
         for scale in [1.0, 1.5, 2.0] {
             for width in [
                 900.0,
+                999.0,
+                1000.0,
                 1040.0,
                 1179.0,
                 1180.0,
@@ -518,19 +866,21 @@ fn stage_and_inspector_breakpoints_fit_at_each_dpi() {
                 assert_eq!(rect(&rt, "sidebar")[2], 248.0);
                 assert!(rt.presented("right-tabs").is_none());
                 key(&mut rt, Key::Command('\\'));
-                check_chat(&rt, "composer-send");
+                if width >= tokens::PANEL_FOCUS_BELOW {
+                    check_chat(&rt, "composer-send");
+                    assert_eq!(rt.presented_focus_key(), Some("composer-input"));
+                }
                 if width < dock {
                     check_panel(&rt, "right-drawer");
-                    assert_eq!(rect(&rt, "compress")[2], tokens::COMPRESS_ICON_W);
                 } else {
                     check_panel(&rt, "right");
                     inside(&rt, "sidebar-footer", "sidebar");
                     assert_eq!(rect(&rt, "sidebar")[2], 248.0);
                 }
                 assert!(!rt.state.app.prefs.sidebar_collapsed);
-                assert_eq!(rt.presented_focus_key(), Some("composer-input"));
                 key(&mut rt, Key::Command('\\'));
                 assert!(rt.presented("right-tabs").is_none());
+                assert_eq!(rt.presented_focus_key(), Some("composer-input"));
             }
         }
         rt.set_viewport(tokens::WINDOW_MIN, 1.5);
@@ -541,6 +891,253 @@ fn stage_and_inspector_breakpoints_fit_at_each_dpi() {
             rt.state.app.chat.scroll_to_node.as_deref(),
             Some("node_preview_0005")
         );
+    });
+}
+
+#[test]
+fn narrow_panel_navigation_keeps_the_current_title_with_its_branch() {
+    headless(|| {
+        let mut root = Root::new();
+        scenes::shell(&mut root);
+        remember(&mut root);
+        root.app.prefs.right_collapsed = false;
+        root.app.prefs.compress_collapsed = true;
+        root.app.preview.as_mut().unwrap().title = "春季项目计划与夏季规划".into();
+        let mut rt = Runtime::new(root, view, tokens::WINDOW_MIN, Env::new(false, 1.0));
+        let mut insets = rune::ChromeInsets::default();
+        insets.trailing = 138.0;
+        insets.height = 52.0;
+        rt.set_chrome_insets(insets);
+        let widths = [900.0, 984.0, 985.0, 1040.0, 1099.0, 1100.0, 1280.0];
+        for (width, collapsed, swapped) in widths.into_iter().map(|w| (w, false, false))
+            .chain([(900.0, true, false), (900.0, true, true), (1000.0, true, true), (1280.0, true, true)])
+        {
+            rt.update(|root, _| {
+                root.app.prefs.sidebar_collapsed = collapsed;
+                root.app.prefs.display.panel_swapped = swapped;
+            });
+            rt.set_viewport((width, 680.0), 1.5);
+            settle(&mut rt);
+            let [x, _, w, _] = rect(&rt, "stage-title");
+            assert!(w >= 112.0, "title reduced to {w} at {width}");
+            assert!((rect(&rt, "stage-branch")[0] - x - w).abs() <= 5.0);
+            for name in ["stage-branch", "nav-back", "chrome-approvals", "stage-panel", "stage-navigation"] {
+                reachable(&rt, name);
+            }
+            let [x, _, w, _] = if width < tokens::PANEL_FOCUS_BELOW {
+                rect(&rt, "right-drawer")
+            } else {
+                rect(&rt, "stage")
+            };
+            let [left, _, tabs, _] = rect(&rt, "stage-mode-switcher");
+            assert!((left + tabs / 2.0 - x - w / 2.0).abs() <= 1.0);
+            assert!(rt.overflow_warnings().is_empty(), "{:?}", rt.overflow_warnings());
+        }
+        rt.update(|root, _| {
+            root.app.prefs.sidebar_collapsed = false;
+            root.app.prefs.display.panel_swapped = false;
+            root.app.nav.screen = Screen::Work;
+            root.ui.workspace.conversation = true;
+            let task = root.app.preview.as_ref().unwrap().works[0].clone();
+            root.app.works.select(task.id.clone());
+            root.app.works.list.push(task);
+        });
+        rt.set_viewport(tokens::WINDOW_MIN, 1.0);
+        settle(&mut rt);
+        assert!(rect(&rt, "stage-title")[2] >= 56.0);
+        assert!(rt.presented("stage-branch").is_none());
+        reachable(&rt, "chrome-approvals");
+    });
+}
+
+#[test]
+fn compact_sidebar_preserves_drafts_and_reveals_search_without_covering_the_inspector() {
+    headless(|| {
+        let mut rt = Runtime::new(Root::new(), view, tokens::WINDOW_MIN, Env::new(false, 1.5));
+        let mut insets = rune::ChromeInsets::default();
+        insets.trailing = 138.0;
+        insets.height = 52.0;
+        rt.set_chrome_insets(insets);
+        settle(&mut rt);
+        rt.click("composer-input");
+        key(&mut rt, Key::Text("尚未发出".into()));
+        key(&mut rt, Key::Command('b'));
+        assert_eq!(rt.presented_focus_key(), Some("composer-input"));
+        for name in [
+            "sidebar-new-chat",
+            "sidebar-search",
+            "sidebar-temporary-chat",
+            "sidebar-library",
+            "sidebar-preferences",
+            "sidebar-shortcuts",
+        ] {
+            inside(&rt, name, "sidebar-rail");
+            reachable(&rt, name);
+        }
+        rt.click("sidebar-preferences");
+        settle(&mut rt);
+        assert_eq!(rt.state.app.nav.screen, Screen::Settings);
+        assert!(rt.presented("popup-Preferences").is_none());
+        for tab_key in [
+            "settings-nav-general",
+            "settings-nav-models",
+            "settings-nav-memory",
+            "settings-nav-shortcuts",
+        ] {
+            reachable(&rt, tab_key);
+        }
+        key(&mut rt, Key::Command('1'));
+        key(&mut rt, Key::Command('\\'));
+        for width in [900.0, 999.0, 1000.0, 1280.0] {
+            rt.set_viewport((width, 640.0), 1.5);
+            settle(&mut rt);
+            assert!(rt.presented("chrome-sidebar").is_none());
+            reachable(&rt, "sidebar-expand-logo");
+            if width < tokens::PANEL_FOCUS_BELOW {
+                check_panel(&rt, "right-drawer");
+                continue;
+            }
+            check_panel(&rt, "right");
+            reachable(&rt, "sidebar-search");
+            let [x, _, w, _] = rect(&rt, "stage");
+            let [left, _, tabs, _] = rect(&rt, "stage-mode-switcher");
+            assert!((x - rect(&rt, "sidebar-rail")[2]).abs() < 0.5);
+            assert!((left + tabs / 2.0 - x - w / 2.0).abs() <= 1.0);
+            assert!(rt.overflow_warnings().is_empty(), "{:?}", rt.overflow_warnings());
+        }
+        rt.click("sidebar-search");
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(), Some("sidebar-search-input"));
+        inside(&rt, "sidebar-search-input", "sidebar");
+        check_panel(&rt, "right");
+        key(&mut rt, Key::Escape);
+        assert_eq!(rt.presented_focus_key(), Some("sidebar-search"));
+        key(&mut rt, Key::Command('b'));
+        rt.set_viewport(tokens::WINDOW_MIN, 1.5);
+        settle(&mut rt);
+        assert!(rt.presented("chrome-sidebar").is_none());
+        rt.click("sidebar-expand-logo");
+        settle(&mut rt);
+        inside(&rt, "sidebar-scroll", "sidebar");
+        assert!(rt.state.app.prefs.right_collapsed);
+        key(&mut rt, Key::Command('b'));
+        key(&mut rt, Key::Command('\\'));
+        key(&mut rt, Key::Command('k'));
+        inside(&rt, "sidebar-search-input", "sidebar");
+        assert!(rt.state.app.prefs.right_collapsed);
+        assert_eq!(rt.state.ui.composer.text, "尚未发出");
+        assert!(rt.state.app.chat.chat_id.is_none());
+        rt.click("sidebar-search-close");
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(), Some("sidebar-search"));
+        key(&mut rt, Key::Command('b'));
+        rt.click("stage-mode-work");
+        settle(&mut rt);
+        reachable(&rt, "sidebar-new-work");
+        assert!(rt.presented("sidebar-temporary-chat").is_none());
+        rt.click("sidebar-new-work");
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(), Some("new-work-prompt"));
+        assert!(rt.state.ui.workspace.starting.is_none());
+    });
+}
+
+#[test]
+fn search_opens_the_matching_row_without_leaving_focus_on_an_unrelated_action() {
+    headless(|| {
+        for (screen, query, target) in [
+            (Screen::Chat, "会话树", "sidebar-chat-chat_preview"),
+            (Screen::Work, "解析器", "sidebar-work-work_preview"),
+        ] {
+            let mut root = Root::new();
+            scenes::shell(&mut root);
+            root.app.nav.screen = screen;
+            root.app.nav.project_id = Some("proj_preview_1".into());
+            root.app.nav.unassigned_only = false;
+            root.app.chat.select(Some("chat_preview".into()), None);
+            root.ui.shell.projects_folded = true;
+            root.ui.shell.chats_folded = true;
+            let mut rt = Runtime::new(root, view, tokens::WINDOW_SIZE, Env::new(false, 1.0));
+            settle(&mut rt);
+            key(&mut rt, Key::Command('k'));
+            key(&mut rt, Key::Escape);
+            assert!(rt.state.ui.shell.projects_folded && rt.state.ui.shell.chats_folded);
+            key(&mut rt, Key::Command('k'));
+            key(&mut rt, Key::Text(query.into()));
+            assert!(rt.presented("search-count").is_some());
+            assert!(rt.presented("children-chat_preview").is_none());
+            key(&mut rt, Key::Enter);
+            assert_eq!(rt.presented_focus_key(), Some(target));
+            inside(&rt, target, "sidebar-scroll");
+            key(&mut rt, Key::Enter);
+            assert_eq!(rt.state.app.nav.screen, screen);
+            assert!(!rt.state.app.nav.temporary);
+        }
+    });
+}
+
+#[test]
+fn project_chat_titles_have_room_for_distinct_endings_without_moving_actions() {
+    headless(|| {
+        let mut root = Root::new();
+        scenes::shell(&mut root);
+        let label = "滨江慢行空间设计与夜间照明";
+        let chat = &mut root.app.preview.as_mut().unwrap().chats[1];
+        chat.title = label.into();
+        chat.starred = true;
+        chat.do_not_remember = true;
+        chat.title_locked = true;
+        root.app.nav.project_id = chat.project_id.clone();
+        root.app.nav.unassigned_only = false;
+        let mut rt = Runtime::new(root, view, tokens::WINDOW_SIZE, Env::new(false, 1.0));
+        settle(&mut rt);
+        let title = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(label)).unwrap();
+        // Two leading characters, the ellipsis and four characters identifying the topic.
+        assert!(title.rect[2] >= 98.0, "marked title has only {} points", title.rect[2]);
+        let resting_width = rt.find_by_role("button", label).unwrap().rect[2];
+        let more = "会话-actions-chat_preview_2";
+        let pin = "pin-chat-chat_preview_2";
+        let row = rect(&rt, "chat-chat_preview_2");
+        let controls = rect(&rt, more);
+        let pin_bounds = rect(&rt, pin);
+        rt.pointer_move(row[0] + 20.0, row[1] + row[3] / 2.0);
+        settle(&mut rt);
+        assert_eq!(rect(&rt, more), controls);
+        let hovered = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(label)).unwrap();
+        assert!(hovered.rect[2] >= 98.0, "hover hid the title prefix");
+        reachable(&rt, more);
+        rt.pointer_move(500.0, 500.0);
+        rt.update(|_, tx| tx.focus(more, true));
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(), Some(more));
+        assert_eq!(rect(&rt, "chat-chat_preview_2"), row);
+        assert_eq!(rect(&rt, more), controls);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some(more) && e.opacity > 0.99));
+        rt.update(|root, tx| {
+            tx.blur();
+            root.app.preview.as_mut().unwrap().chats[1].pinned = true;
+        });
+        settle(&mut rt);
+        assert_eq!(rect(&rt, more), controls, "pinning swapped the two actions");
+        assert_eq!(rect(&rt, pin), pin_bounds);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some(pin) && e.opacity > 0.99));
+        let (x, y) = (row[0] + 20.0, row[1] + row[3] / 2.0);
+        rt.pointer_move(x, y);
+        settle(&mut rt);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        rt.pointer_move(500.0, 500.0);
+        // Rune fades hover affordances on the frame clock after the pointer leaves.
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        let pinned_width = rt.find_by_role("button", label).unwrap().rect[2];
+        assert_eq!(pinned_width, resting_width - pin_bounds[2]);
+        let action = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(more)).unwrap();
+        assert!(action.opacity < 0.01, "selection left action opacity {} at {:?}, focus {:?}",
+            action.opacity, action.rect, rt.presented_focus_key());
     });
 }
 
@@ -595,21 +1192,50 @@ fn drawer_keyboard_pointer_and_resizing_preserve_preferences_and_draft() {
         root.app.works.select("work_preview".into());
         let mut rt = Runtime::new(root, view, tokens::WINDOW_MIN, Env::new(false, 1.5));
         settle(&mut rt);
-        // Reverse the drawer while it is still entering. The transport is
-        // intentionally absent, so the stop affordance must stay disabled.
-        rt.click("stage-panel");
+        let [x, y, w, h] = rect(&rt, "messages-scroll");
+        rt.set_wheel_glide(false);
+        for _ in 0..5 {
+            rt.wheel(x + w / 2.0, y + h / 2.0, 300.0);
+            rt.frame(1.0 / 60.0);
+        }
+        // Runtime::click invokes settle_all, which re-pins stick-bottom viewports.
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.scroll_at_bottom("messages-scroll"), Some(false));
+        let message = rt.elements().into_iter().find(|el| {
+            el.key.as_deref().is_some_and(|key| key.starts_with("node-node_preview_"))
+                && el.rect[1] >= y
+                && el.rect[1] < y + h
+        }).expect("a visible chat turn");
+        let anchor = message.key.unwrap();
+        let original_turn = rect(&rt, &anchor);
+        let original_column = rect(&rt, "chat-column");
+        let (x, y) = rt.find("stage-panel").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
         for _ in 0..5 {
             rt.frame(1.0 / 60.0);
-            inside(&rt, "composer-stop", "composer");
-            disabled_button(&rt, "composer-stop", "恢复连接后可停止生成");
-            reachable(&rt, "composer-input");
+            assert!(!rt.state.app.prefs.right_collapsed);
+            assert_eq!(rect(&rt, "chat-column"), original_column);
+            let [x, y, w, h] = rect(&rt, "composer-input");
+            let hit = rt.element_at_with(x + w / 2.0, y + h / 2.0, rune::Pick::new().interactive(true));
+            assert!(hit.is_none_or(|el| !el.path().contains("composer-input")));
         }
-        key(&mut rt, Key::Escape);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.app.prefs.right_collapsed);
+        assert_eq!(rect(&rt, &anchor), original_turn);
+        assert_eq!(rt.scroll_at_bottom("messages-scroll"), Some(false));
+        settle(&mut rt);
         assert!(rt.presented("right-drawer").is_none());
         check_chat(&rt, "composer-stop");
         rt.click("stage-panel");
         settle(&mut rt);
-        check_chat(&rt, "composer-stop");
         check_panel(&rt, "right-drawer");
         assert!(!rt.state.app.prefs.sidebar_collapsed);
         rt.click("right-diff");
@@ -635,11 +1261,12 @@ fn drawer_keyboard_pointer_and_resizing_preserve_preferences_and_draft() {
         inside(&rt, "sidebar-footer", "sidebar");
         rt.click("composer-input");
         key(&mut rt, Key::Command('\\'));
-        assert_eq!(rt.presented_focus_key(), Some("composer-input"));
+        assert_ne!(rt.presented_focus_key(), Some("composer-input"));
         assert_eq!(rt.state.app.nav.right_tab, RightTab::Approvals);
         inside(&rt, "right-approvals", "right-drawer");
         key(&mut rt, Key::Escape);
         assert!(rt.state.app.prefs.right_collapsed);
+        assert_eq!(rt.presented_focus_key(), Some("composer-input"));
         rt.update(|root, _| root.app.prefs.display.reduce_motion = true);
         settle(&mut rt);
         rt.click("stage-panel");
@@ -659,7 +1286,8 @@ fn drawer_keyboard_pointer_and_resizing_preserve_preferences_and_draft() {
         key(&mut rt, Key::Command('b'));
         assert!(rt.state.app.prefs.sidebar_collapsed);
         assert!(rt.presented("sidebar").is_none());
-        rt.click("chrome-sidebar");
+        assert!(rt.presented("chrome-sidebar").is_none());
+        rt.click("sidebar-expand-logo");
         rt.click("stage-navigation");
         settle(&mut rt);
         check_chat(&rt, "composer-stop");
@@ -695,7 +1323,6 @@ fn drawer_keyboard_pointer_and_resizing_preserve_preferences_and_draft() {
         rt.set_viewport(tokens::WINDOW_MIN, 1.0);
         settle(&mut rt);
         check_panel(&rt, "right-drawer");
-        check_chat(&rt, "composer-stop");
         key(&mut rt, Key::Command('b'));
         assert!(rt.state.app.prefs.right_collapsed);
         assert!(!rt.state.app.prefs.sidebar_collapsed);
@@ -710,6 +1337,7 @@ fn long_identifiers_and_scrollable_drafts_keep_controls_reachable_at_ui_zoom() {
         scenes::shell(&mut root);
         let preview = root.app.preview.as_mut().unwrap();
         let mut chat = preview.chats[0].clone();
+        chat.project_id = None;
         for i in 0..40 {
             chat.id = format!("extra-{i}");
             preview.chats.push(chat.clone());
@@ -882,5 +1510,319 @@ fn diff_paths_lines_and_rollback_fit_docked_and_in_drawer() {
             assert_eq!(request.expected_checkpoint_seq, Some(claim.seq));
             assert_eq!(request.reviewed_checkpoint.as_ref(), Some(&claim));
         }
+    });
+}
+
+#[test]
+fn library_keyboard_targets_one_file_and_cancel_restores_its_trigger() {
+    headless(|| {
+        let mut root = Root::new();
+        root.app.nav.screen = Screen::Library;
+        root.app.conn.phase = ConnPhase::Ready;
+        root.app.client = Some(crate::api::Client::new("http://localhost".into(), "test".into()));
+        root.app.health = Some(crate::api::dto::HealthResponse {
+            artifact_library: true,
+            library_v2: true,
+            ..Default::default()
+        });
+        for id in ["one", "two"] {
+            root.app.library.entries.push(serde_json::from_value(serde_json::json!({
+                "id": id, "storage_mode": "managed_blob", "artifact_id": id,
+                "display_name": "同名.txt", "mime_type": "text/plain", "byte_len": 123,
+                "created_at_ms": 1, "updated_at_ms": 1
+            })).unwrap());
+        }
+        let mut rt = Runtime::new(root, view, tokens::WINDOW_MIN, Env::new(false, 1.5));
+        settle(&mut rt);
+        rt.update(|_, tx| tx.focus("library-more-one", true));
+        settle(&mut rt);
+        key(&mut rt, Key::Enter);
+        key(&mut rt, Key::Tab);
+        assert_eq!(rt.presented_focus_key(), Some("library-rename-one"));
+        key(&mut rt, Key::Enter);
+        assert_eq!(rt.presented_focus_key(), Some("library-rename-input-one"));
+        key(&mut rt, Key::Escape);
+        assert_eq!(rt.presented_focus_key(), Some("library-more-one"));
+        key(&mut rt, Key::Text(" ".into()));
+        rt.click("library-delete-one");
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(), Some("library-cancel-one"));
+        key(&mut rt, Key::Enter);
+        assert_eq!(rt.presented_focus_key(), Some("library-more-one"));
+        rt.click("library-more-two");
+        settle(&mut rt);
+        rt.click("library-delete-two");
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(), Some("library-cancel-two"));
+        assert!(rt.presented("library-delete-confirm-one").is_none());
+        key(&mut rt, Key::Escape);
+        assert_eq!(rt.presented_focus_key(), Some("library-more-two"));
+        assert!(rt.state.app.library.action.is_none());
+    });
+}
+
+#[test]
+fn table_only_reply_remains_interactive_after_hydration() {
+    headless(|| {
+        let mut root = Root::new();
+        scenes::shell(&mut root);
+        let node = root.app.preview.as_mut().unwrap().nodes.last_mut().unwrap();
+        node.content_text.clear();
+        node.preview_text.clear();
+        node.metadata = serde_json::json!({"openui_blocks": 1});
+        let doc = crate::api::dto::OpenUiDocument {
+            doc_id: "only-table".into(),
+            owner_kind: "chat_node".into(),
+            chat_id: Some(node.chat_id.clone()),
+            branch_id: Some(node.branch_id.clone()),
+            node_id: Some(node.id.clone()),
+            work_id: None,
+            title: String::new(),
+            surface: "inline".into(),
+            library_id: "openo1-core".into(),
+            library_version: "1.0.0".into(),
+            source_text: r#"root = Card("变化", "", [Table([{"key":"变化量"}], [{"变化量":4},{"变化量":-8}])])"#.into(),
+            state_json: "{}".into(),
+            saved_queries_json: "{}".into(),
+            revision: 1,
+            source_revision: 1,
+            state_revision: 1,
+            archived: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let mut rt = Runtime::new(root, view, tokens::WINDOW_SIZE, Env::new(false, 1.0));
+        settle(&mut rt);
+        rt.update(move |root, _| {
+            root.ui.openui.ensure_doc(&doc.doc_id, &doc, None);
+            root.app.openui.upsert(doc);
+        });
+        settle(&mut rt);
+        let first = "oui-only-table-root#c1-r-0";
+        let second = "oui-only-table-root#c1-r-1";
+        let sort = "oui-only-table-root#c1-sort-0";
+        reachable(&rt, sort);
+        assert!(rect(&rt, first)[1] < rect(&rt, second)[1]);
+        rt.click(sort);
+        settle(&mut rt);
+        assert!(rect(&rt, first)[1] > rect(&rt, second)[1]);
+        assert_eq!(rt.state.ui.openui.docs["only-table"].local_state_version, 0);
+    });
+}
+
+#[test]
+fn panel_swap_stays_beside_stage_panel_toggles_without_expanding_and_disables_when_narrow() {
+    headless(|| {
+        let mut root = Root::new();
+        scenes::shell(&mut root);
+        root.app.prefs.right_collapsed = true;
+        let mut rt = Runtime::new(root, view, tokens::WINDOW_SIZE, Env::new(false, 1.0));
+        settle(&mut rt);
+
+        // Visible immediately left of stage-panel even while panel is closed.
+        reachable(&rt, "panel-swap");
+        inside(&rt, "panel-swap", "chrome");
+        assert!(rect(&rt, "panel-swap")[0] + rect(&rt, "panel-swap")[2] <= rect(&rt, "stage-panel")[0] + 0.5);
+        assert!(rt.presented("right-header").is_none());
+
+        // Clicking swap while closed toggles preference and collapses sidebar WITHOUT opening panel.
+        rt.click("panel-swap");
+        settle(&mut rt);
+        assert!(rt.state.app.prefs.display.panel_swapped);
+        assert!(rt.state.app.prefs.right_collapsed);
+        assert!(rt.state.app.prefs.sidebar_collapsed);
+
+        // Narrow window (<1000) keeps panel-swap visible but disabled.
+        rt.set_viewport(tokens::WINDOW_MIN, 1.0);
+        settle(&mut rt);
+        assert!(rt.presented("panel-swap").is_some());
+        disabled_button(&rt, "panel-swap", "窗口较窄时无法切换工作面板位置");
+    });
+}
+
+#[test]
+fn sidebar_more_menu_is_root_vertical_without_duplicate_rename_and_memory_la2_is_read_only() {
+    headless(|| {
+        let mut root = Root::new();
+        scenes::shell(&mut root);
+        root.app.conn.phase = ConnPhase::Ready;
+        root.app.client = Some(crate::api::Client::new("http://localhost".into(), "fixture".into()));
+        let preview = root.app.preview.take().unwrap();
+        root.app.projects = preview.projects;
+        root.app.chats = preview.chats;
+        let chat_id = root.app.chats[0].id.clone();
+        root.app.nav.project_id = root.app.chats[0].project_id.clone();
+        root.app.nav.unassigned_only = false;
+        let mut rt = Runtime::new(root, view, tokens::WINDOW_SIZE, Env::new(false, 1.0));
+        settle(&mut rt);
+
+        let row_rect = rect(&rt, &format!("chat-{chat_id}"));
+        rt.pointer_move(row_rect[0] + 20.0, row_rect[1] + row_rect[3] / 2.0);
+        settle(&mut rt);
+        rt.click(&format!("会话-actions-{chat_id}"));
+        settle(&mut rt);
+        reachable(&rt, "sidebar-actions");
+        assert!(rt.presented("sidebar-rename").is_none(), "rename input must stay hidden until clicked");
+        for expected in ["sidebar-pin", "sidebar-rename-action", "sidebar-fork", "sidebar-open-window", "sidebar-archive", "sidebar-delete"] {
+            reachable(&rt, expected);
+        }
+        // Verify vertical stacking (each next row sits strictly below the previous).
+        assert!(rect(&rt, "sidebar-rename-action")[1] > rect(&rt, "sidebar-pin")[1]);
+        assert!(rect(&rt, "sidebar-open-window")[1] > rect(&rt, "sidebar-fork")[1]);
+        assert!(rect(&rt, "sidebar-delete")[1] > rect(&rt, "sidebar-archive")[1]);
+
+        // Excluded options must not appear.
+        assert!(rt.find_all_by_role("menuitem", "分享").is_empty());
+        assert!(rt.find_all_by_role("menuitem", "标记为未读").is_empty());
+
+        // Modified keys (Ctrl+R / Shift+P) must not fire scoped menu shortcuts.
+        rt.key(KeyEvent {
+            key: Key::Text("r".into()),
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("p".into()),
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        settle(&mut rt);
+        assert!(rt.presented("sidebar-rename").is_none());
+        assert!(rt.presented("sidebar-actions").is_some());
+
+        // Scoped shortcut R opens rename input without modifiers while menu is open.
+        key(&mut rt, Key::Text("r".into()));
+        assert!(rt.presented("sidebar-rename").is_some(), "pressing R while menu is open must enter rename mode");
+        // While renaming, pressing A must not trigger archive shortcut.
+        key(&mut rt, Key::Text("a".into()));
+        assert!(rt.presented("sidebar-rename").is_some());
+        key(&mut rt, Key::Escape);
+        settle(&mut rt);
+
+        // Clicking 重命名 also switches into rename input mode.
+        rt.pointer_move(row_rect[0] + 20.0, row_rect[1] + row_rect[3] / 2.0);
+        settle(&mut rt);
+        rt.click(&format!("会话-actions-{chat_id}"));
+        settle(&mut rt);
+        rt.click("sidebar-rename-action");
+        settle(&mut rt);
+        reachable(&rt, "sidebar-rename");
+        key(&mut rt, Key::Escape);
+        settle(&mut rt);
+
+        // Delete confirm state blocks scoped R/P/A shortcuts.
+        rt.pointer_move(row_rect[0] + 20.0, row_rect[1] + row_rect[3] / 2.0);
+        settle(&mut rt);
+        rt.click(&format!("会话-actions-{chat_id}"));
+        settle(&mut rt);
+        rt.click("sidebar-delete");
+        settle(&mut rt);
+        assert!(rt.presented("sidebar-delete-confirm").is_some());
+        key(&mut rt, Key::Text("r".into()));
+        assert!(rt.presented("sidebar-rename").is_none());
+        key(&mut rt, Key::Escape);
+        settle(&mut rt);
+
+        // Temporary chat menu (defensive guard if invoked directly) hides move-to-project and do-not-remember.
+        let mut temp_chat = rt.state.app.chats[0].clone();
+        temp_chat.id = "chat_tmp_menu_test".into();
+        temp_chat.temporary = true;
+        temp_chat.project_id = None;
+        temp_chat.do_not_remember = true;
+        rt.update(|root, _| {
+            root.app.chats.insert(0, temp_chat);
+            root.ui.sidebar_menu_chat = Some("chat_tmp_menu_test".into());
+        });
+        settle(&mut rt);
+        assert!(rt.presented("sidebar-actions").is_some());
+        assert!(rt.presented("sidebar-fork").is_some());
+        assert!(rt.presented("sidebar-open-window").is_some());
+        assert!(rt.presented("move-chat").is_none(), "temporary chat cannot move to project");
+        assert!(rt.presented("sidebar-do-not-remember").is_none(), "temporary chat cannot toggle do_not_remember");
+        key(&mut rt, Key::Escape);
+        settle(&mut rt);
+
+        // Project menu also renders as a root-level vertical menu without duplicate rename input.
+        let project_id = rt.state.app.projects[0].id.clone();
+        rt.update(move |root, _| {
+            root.ui.sidebar_menu_project = Some(project_id.clone());
+        });
+        settle(&mut rt);
+        assert!(rt.presented("sidebar-actions").is_some());
+        assert!(rt.presented("sidebar-rename").is_none());
+        assert!(rect(&rt, "sidebar-rename-action")[1] > rect(&rt, "sidebar-pin")[1]);
+        assert!(rect(&rt, "sidebar-delete")[1] > rect(&rt, "sidebar-archive")[1]);
+        key(&mut rt, Key::Text("r".into()));
+        assert!(rt.presented("sidebar-rename").is_some());
+        key(&mut rt, Key::Escape);
+        settle(&mut rt);
+
+        // Settings -> Memory: L-A2 shows search + refresh + delete, no create/edit form.
+        rt.update(|root, _| {
+            root.app.nav.screen = Screen::Settings;
+            root.app.nav.settings_tab = crate::app::state::SettingsTab::Memory;
+            root.app.memory.entries.push(crate::api::dto::MemoryEntry {
+                id: "mem_a2_1".into(),
+                chain_id: "ch_1".into(),
+                previous_version_id: None,
+                track: crate::api::dto::MemoryTrack::Active,
+                layer: crate::api::dto::MemoryLayer::LA2,
+                status: crate::api::dto::MemoryStatus::Active,
+                version: 1,
+                user_locked: false,
+                anchor_handle: "mem:a2_1".into(),
+                title: "t".into(),
+                summary_text: "用户偏好深入且有推理过程的中文回答。".into(),
+                detail_text: String::new(),
+                tags: Vec::new(),
+                source_chat_id: None,
+                source_node_range: None,
+                confidence_bps: 10_000,
+                salience_bps: 10_000,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                last_confirmed_at_ms: 1,
+            });
+            root.app.memory.entries.push(crate::api::dto::MemoryEntry {
+                id: "mem_a2_2".into(),
+                chain_id: "ch_2".into(),
+                previous_version_id: None,
+                track: crate::api::dto::MemoryTrack::Active,
+                layer: crate::api::dto::MemoryLayer::LA2,
+                status: crate::api::dto::MemoryStatus::Active,
+                version: 1,
+                user_locked: false,
+                anchor_handle: "mem:a2_2".into(),
+                title: "兜底标题".into(),
+                summary_text: "   ".into(),
+                detail_text: "回退到详情文本".into(),
+                tags: Vec::new(),
+                source_chat_id: None,
+                source_node_range: None,
+                confidence_bps: 10_000,
+                salience_bps: 10_000,
+                created_at_ms: 2,
+                updated_at_ms: 2,
+                last_confirmed_at_ms: 2,
+            });
+        });
+        settle(&mut rt);
+        reachable(&rt, "memory-search-input");
+        reachable(&rt, "memory-refresh");
+        reachable(&rt, "memory-delete-mem_a2_1");
+        reachable(&rt, "memory-delete-mem_a2_2");
+        assert!(rt.find_all_by_role("button", "添加希望 Agent 记住的").is_empty());
+        assert!(rt.find_all_by_role("button", "编辑记忆").is_empty());
+        rt.update(|root, _| {
+            root.ui.memory_query = rune::TextEdit::new("详情文本");
+        });
+        settle(&mut rt);
+        assert!(rt.presented("memory-entry-mem_a2_1").is_none());
+        assert!(rt.presented("memory-entry-mem_a2_2").is_some());
     });
 }

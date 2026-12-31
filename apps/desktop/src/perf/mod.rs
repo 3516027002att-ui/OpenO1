@@ -105,9 +105,12 @@ pub(crate) fn record_view(root: &Root, panel_visible: bool) {
             Screen::Chat => "chat",
             Screen::Work => "work",
             Screen::Library => "library",
-            Screen::Memory => "memory",
-            Screen::Models => "models",
-            Screen::Settings => "settings",
+            Screen::Settings => match app.nav.settings_tab {
+                crate::app::state::SettingsTab::General => "settings",
+                crate::app::state::SettingsTab::Models => "models",
+                crate::app::state::SettingsTab::Memory => "memory",
+                crate::app::state::SettingsTab::Shortcuts => "shortcuts",
+            },
         },
         panel: if !panel_visible {
             "closed"

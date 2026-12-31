@@ -1,32 +1,43 @@
-//! Model pool: providers (write-only keys) and role bindings.
+//! Model pool: providers (write-only keys) and simplified Chat / Work bindings.
 
-use openo1_protocol::reasoning::SamplingControl;
 use rune::{El, TextEdit, col, el, row, text, text_input};
 
 use crate::api::dto::{
-    ModelProviderKind, ModelProviderView, PutModelBindingsRequest, ReasoningEffort,
-    StoredProviderDialect, UpsertModelBinding, UpsertModelProvider,
+    AuthMode, BindingSource, ModelProviderKind, ModelProviderView, PutModelBindingsRequest,
+    ReasoningEffort, StoredProviderDialect, UpsertModelBinding, UpsertModelProvider,
 };
 use crate::app::panels::{PanelRead, PanelWrite};
-use crate::app::model_choice::{capabilities, model_ids};
-use crate::app::{Command, ConnPhase, Screen, ToastKind};
+use crate::app::model_choice::{capabilities, effective_enabled, model_ids};
+use crate::app::{Command, ConnPhase, ToastKind};
 use crate::ui::Root;
 use crate::ui::state::{KeyRemoval, ProviderForm};
 use crate::ui::{adapter, icons, shell, tokens, widgets};
 
 use crate::ui::settings_view::{
-    actions, connection_note, error_note, field, hint, page, ready, section,
+    actions, connection_note, error_note, field, hint, ready, section,
 };
 use crate::ui::widgets::{Tone, button, chip};
 
+mod profiles;
 mod provider;
 use provider::{custom_search, provider_credentials, provider_problem};
 
-/// Enter settings through normal history. Returning restores the originating
-/// editor and never submits a draft on the user's behalf.
+pub(super) fn profile_saved(root: &mut Root, provider_id: &str, model_id: &str) {
+    if root
+        .ui
+        .model_profile_form
+        .as_ref()
+        .is_some_and(|f| f.provider_id == provider_id && f.model_id == model_id)
+    {
+        profiles::close_profile_editor(root);
+    }
+}
+
+/// Enter settings -> Models through normal history. Returning restores the
+/// originating editor and never submits a draft on the user's behalf.
 pub(super) fn setup_button() -> El {
     widgets::button_tx("设置模型", Tone::Secondary, |root, tx| {
-        shell::go(root, Screen::Models, tx);
+        shell::go_settings(root, crate::app::state::SettingsTab::Models, tx);
     })
     .key("setup-model")
     .help("还没有启用语言模型，设置期间会保留草稿")
@@ -35,7 +46,7 @@ pub(super) fn setup_button() -> El {
     .radius(tokens::RADIUS_PILL)
 }
 
-pub fn view(root: &Root) -> El {
+pub fn content(root: &Root) -> El {
     let models = &root.app.models;
     let mut body = col().key("model-settings").gap(tokens::S6);
     if !ready(root) {
@@ -100,6 +111,51 @@ pub fn view(root: &Root) -> El {
         providers = providers.child(provider_row(root, p));
     }
     body = body.child(providers);
+    let public_search_enabled = root
+        .app
+        .models
+        .settings
+        .get("search_allow_public_fallback")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let search_toggle = col()
+        .key("search-public-fallback")
+        .w_full()
+        .gap(tokens::S1)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(tokens::S2)
+                .child(section("联网搜索兜底"))
+                .child(el().grow(1.0))
+                .child(
+                    chip(
+                        if public_search_enabled {
+                            "允许免 Key 公共搜索兜底：开"
+                        } else {
+                            "允许免 Key 公共搜索兜底：关"
+                        },
+                        public_search_enabled,
+                        move |r| {
+                            if ready(r) {
+                                adapter::dispatch(
+                                    r,
+                                    Command::SetSearchPublicFallback {
+                                        enabled: !public_search_enabled,
+                                    },
+                                );
+                            }
+                        },
+                    )
+                    .key("search-public-fallback-toggle")
+                    .disabled(!ready(root)),
+                ),
+        )
+        .child(hint(
+            "未配置搜索 API Key 或付费源限流时，按 Keenable Public → Exa Hosted MCP → DuckDuckGo HTML 顺序兜底。注意：Keenable Public 与 Exa Hosted MCP 均无零数据留存（ZDR）保证，且会按 IP 记录或限流查询词；关闭后仅使用已配置的搜索供应商或环境变量源。",
+        ));
+    body = body.child(widgets::divider()).child(search_toggle);
     if ready(root) && !models.bindings_ready {
         if root.app.panel_read_pending(&PanelRead::Bindings) {
             body = body.child(
@@ -118,17 +174,16 @@ pub fn view(root: &Root) -> El {
     } else if !models.providers.is_empty() || !models.bindings.is_empty() {
         body = body
             .child(widgets::divider())
-            .child(default_model(root))
-            .child(widgets::divider())
-            .child(advanced(root));
+            .child(role_settings(root));
     }
-    page("models", body)
+    body
 }
 
 fn refresh(r: &mut Root) {
     if ready(r) {
         adapter::dispatch(r, Command::LoadProviders);
         adapter::dispatch(r, Command::LoadBindings);
+        adapter::dispatch(r, Command::LoadSettings);
     }
 }
 
@@ -272,6 +327,9 @@ fn provider_row(root: &Root, p: &ModelProviderView) -> El {
                 .color(if result.ok { t.success } else { t.warn }),
         );
     }
+    if p.kind == ModelProviderKind::Llm && !editing && !confirm {
+        block = block.child(profiles::model_rows_for_provider(root, p));
+    }
     block
 }
 
@@ -378,6 +436,26 @@ fn provider_form(root: &Root) -> El {
             |f| &mut f.base_url,
         ))
         .child(provider_credentials(form, generation));
+    if form.kind == ModelProviderKind::Llm {
+        let mut auths = actions().role("radiogroup").label("鉴权方式");
+        for (label, mode) in [
+            ("Bearer", AuthMode::Bearer),
+            ("x-api-key", AuthMode::XApiKey),
+            ("api-key", AuthMode::ApiKeyHeader),
+            ("Query", AuthMode::QueryParam),
+            ("无鉴权", AuthMode::None),
+        ] {
+            auths = auths.child(
+                chip(label, form.auth_mode == mode, move |r| {
+                    if let Some(f) = active_form(r, generation) {
+                        f.auth_mode = mode;
+                    }
+                })
+                .role("radio"),
+            );
+        }
+        panel = panel.child(auths);
+    }
     if form.kind != ModelProviderKind::Search {
         panel = panel.child(provider_field(
             generation,
@@ -513,104 +591,29 @@ fn may_bind(r: &Root) -> bool {
         && r.app.models.error.is_none()
 }
 
-fn default_model(root: &Root) -> El {
-    let current = root.app.models.chat_choice();
-    let label = current
-        .map(|b| {
-            let prefix = if b.binding.is_some_and(|v| v.role == "chat") { "" } else { "自动 · " };
-            format!("{prefix}{} · {}", b.provider.name, b.id)
-        })
-        .unwrap_or_else(|| "自动选择可用模型".to_owned());
-    let open = root.ui.settings.model_picker;
-    let choices = root
-        .app
-        .models
-        .providers
-        .iter()
-        .filter(|p| p.enabled && p.kind == ModelProviderKind::Llm);
-    let available = choices.clone().any(|p| model_ids(p).next().is_some());
-    let mut block = col().w_full().gap(tokens::S3).child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(tokens::S3)
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(tokens::S1)
-                    .child(section("Chat 默认模型"))
-                    .child(hint(&label)),
-            )
-            .child(
-                button(
-                    if open { "收起" } else { "选择模型" },
-                    Tone::Secondary,
-                    |r| {
-                        r.ui.settings.model_picker = !r.ui.settings.model_picker;
-                    },
-                )
-                .disabled(!available || !may_bind(root) || root.ui.settings.advanced),
-            ),
-    );
-    if !available {
-        return block.child(hint("请启用至少一个已配置模型 ID 的语言模型供应商。"));
-    }
-    if open {
-        for p in choices {
-            if model_ids(p).next().is_none() {
-                continue;
-            }
-            let mut options = actions().child(hint(&p.name));
-            for model in model_ids(p) {
-                let selected =
-                    current.is_some_and(|b| b.provider.id == p.id && b.id == model);
-                let pid = p.id.clone();
-                let mid = model.to_owned();
-                options = options.child(
-                    chip(model, selected, move |r| {
-                        if may_bind(r)
-                            && r.ui.settings.model_picker
-                            && !r.ui.settings.advanced
-                        {
-                            match r.app.models.rebind_chat(&pid, &mid) {
-                                Ok(binding) => {
-                                    r.ui.settings.model_picker = false;
-                                    put_binding(r, binding);
-                                }
-                                Err(issue) => r.app.toast(ToastKind::Warning, issue),
-                            }
-                        }
-                    })
-                    .disabled(!may_bind(root) || selected),
-                );
-            }
-            block = block.child(options);
-        }
-    }
-    block
-}
-
 const ROLES: &[(&str, &str)] = &[
     ("chat", "Chat"),
-    ("work_standard", "Work 标准"),
-    ("boost_default", "Boost 默认"),
-    ("boost_planner", "规划"),
-    ("boost_investigator", "调查"),
-    ("boost_implementer", "实现"),
-    ("boost_verifier", "验证"),
-    ("boost_adversarial_critic", "对抗评审"),
-    ("boost_math_prover", "数学证明"),
-    ("boost_synthesizer", "综合"),
-    ("dream", "记忆整理"),
-    ("vision", "视觉"),
-    ("search", "搜索"),
+    ("work_standard", "Work"),
 ];
 
+fn active_role(root: &Root) -> &'static str {
+    if root.ui.binding_role.text.trim() == "work_standard" {
+        "work_standard"
+    } else {
+        "chat"
+    }
+}
+
 fn select_role(r: &mut Root, role: &str) {
+    let role = if role == "work_standard" {
+        "work_standard"
+    } else {
+        "chat"
+    };
     let old = r.app.models.bindings.iter().find(|b| b.role == role);
     let ui = &mut r.ui;
     ui.settings.binding_delete = None;
+    ui.model_manual_id = false;
     ui.binding_role = TextEdit::new(role);
     ui.binding_provider = TextEdit::new(old.map(|b| b.provider_id.clone()).unwrap_or_default());
     ui.binding_model = TextEdit::new(old.map(|b| b.model_id.clone()).unwrap_or_default());
@@ -628,54 +631,153 @@ fn select_role(r: &mut Root, role: &str) {
     ui.binding_params_explicit = Some(role.to_owned());
 }
 
-fn kind_for(role: &str) -> ModelProviderKind {
-    match role {
-        "search" => ModelProviderKind::Search,
-        "image_gen" => ModelProviderKind::ImageGen,
-        _ => ModelProviderKind::Llm,
+fn skip_reason_label(reason: Option<&str>) -> Option<&'static str> {
+    match reason {
+        Some("binding_provider_disabled") => Some("原绑定的供应商已停用"),
+        Some("binding_provider_missing") => Some("原绑定的供应商已不存在"),
+        Some("binding_provider_wrong_kind") => Some("原绑定的供应商类型不匹配"),
+        Some("binding_provider_no_enabled_model") => Some("原绑定的供应商没有可用模型"),
+        Some("model_profile_disabled") => Some("原绑定的模型已在独立配置中停用"),
+        _ => None,
     }
 }
 
-fn advanced(root: &Root) -> El {
-    let ui = &root.ui;
-    let expanded = ui.settings.advanced;
-    let mut body = col().w_full().gap(tokens::S3).child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(tokens::S2)
-            .child(section("高级设置"))
-            .child(el().grow(1.0))
-            .child(
-                button(
-                    if expanded {
-                        "收起"
-                    } else {
-                        "角色与参数"
-                    },
-                    Tone::Ghost,
-                    |r| {
-                        if !may_bind(r) {
-                            return;
-                        }
-                        r.ui.settings.advanced = !r.ui.settings.advanced;
-                        r.ui.settings.model_picker = false;
-                        if r.ui.settings.advanced {
-                            select_role(r, "chat");
-                        }
-                    },
-                )
-                .disabled(!may_bind(root)),
+fn resolved_summary(root: &Root, role: &str) -> (String, bool) {
+    let role_name = |r: &str| if r == "work_standard" { "Work" } else { "Chat" };
+    if let Some(info) = root.app.models.resolved_info_for(role) {
+        let model_pair = match (&info.provider_name, &info.model_id) {
+            (Some(p), Some(m)) => format!("{p} · {m}"),
+            (None, Some(m)) => m.clone(),
+            _ => "未解析".to_owned(),
+        };
+        return match info.source {
+            BindingSource::Explicit => (format!("当前使用 {model_pair}"), false),
+            BindingSource::FallbackRole => {
+                let target = info
+                    .resolved_role
+                    .as_deref()
+                    .map_or("默认绑定", role_name);
+                if let Some(skip) = skip_reason_label(info.reason.as_deref()) {
+                    (format!("{skip}，已自动回退至 {target}：{model_pair}"), true)
+                } else {
+                    (format!("未单独指定，已自动沿用 {target}：{model_pair}"), false)
+                }
+            }
+            BindingSource::AutoProvider => {
+                if let Some(skip) = skip_reason_label(info.reason.as_deref()) {
+                    (format!("{skip}，已自动选择可用模型：{model_pair}"), true)
+                } else {
+                    (format!("自动选择可用模型：{model_pair}"), false)
+                }
+            }
+            BindingSource::Unavailable => (
+                skip_reason_label(info.reason.as_deref())
+                    .map(|s| format!("{s}，且当前没有其他可用的语言模型。"))
+                    .unwrap_or_else(|| "当前没有可用的语言模型，请先添加或启用供应商。".to_owned()),
+                true,
             ),
-    );
+        };
+    }
+
+    // Offline / pre-metadata fallback: derive locally from loaded providers & bindings.
+    let order = if role == "work_standard" {
+        ["work_standard", "chat"]
+    } else {
+        ["chat", "work_standard"]
+    };
+    let explicit = root.app.models.bindings.iter().find(|b| b.role == role);
+    if let Some(b) = explicit {
+        if let Some(p) = provider_by_id(root, &b.provider_id) {
+            if !p.enabled {
+                let fallback = root
+                    .app
+                    .models
+                    .providers
+                    .iter()
+                    .find(|cand| cand.enabled && cand.kind == ModelProviderKind::Llm)
+                    .and_then(|cand| {
+                        let m = model_ids(cand).find(|id| effective_enabled(cand, id))?;
+                        Some(format!("{} · {m}", cand.name))
+                    });
+                return match fallback {
+                    Some(pair) => (format!("原绑定的供应商已停用，将自动回退至：{pair}"), true),
+                    None => ("原绑定的供应商已停用，且当前没有可用模型。".to_owned(), true),
+                };
+            }
+            if !b.model_id.trim().is_empty() && !effective_enabled(p, &b.model_id) {
+                return ("原绑定的模型已在独立配置中停用，服务将尝试自动回退。".to_owned(), true);
+            }
+            let shown_model = if b.model_id.trim().is_empty() {
+                model_ids(p).next().unwrap_or("默认")
+            } else {
+                b.model_id.as_str()
+            };
+            return (format!("当前使用 {} · {shown_model}", p.name), false);
+        }
+        return ("原绑定的供应商已不存在，服务将尝试自动回退。".to_owned(), true);
+    }
+    for candidate in order.iter().skip(1) {
+        if let Some(b) = root.app.models.bindings.iter().find(|b| b.role == *candidate)
+            && let Some(p) = provider_by_id(root, &b.provider_id)
+            && p.enabled
+            && p.kind == ModelProviderKind::Llm
+        {
+            let resolved_model = if b.model_id.trim().is_empty() {
+                model_ids(p).find(|id| effective_enabled(p, id))
+            } else {
+                effective_enabled(p, &b.model_id).then_some(b.model_id.as_str())
+            };
+            let Some(mid) = resolved_model else {
+                continue;
+            };
+            return (
+                format!(
+                    "未单独指定，将自动沿用 {}：{} · {}",
+                    role_name(candidate),
+                    p.name,
+                    mid
+                ),
+                false,
+            );
+        }
+    }
+    if let Some(p) = root
+        .app
+        .models
+        .providers
+        .iter()
+        .find(|p| p.enabled && p.kind == ModelProviderKind::Llm)
+        && let Some(mid) = model_ids(p).find(|id| effective_enabled(p, id))
+    {
+        return (format!("自动选择可用模型：{} · {mid}", p.name), false);
+    }
+    ("当前没有可用的语言模型，请先添加或启用供应商。".to_owned(), true)
+}
+
+fn role_settings(root: &Root) -> El {
+    let ui = &root.ui;
+    let role = active_role(root);
+    let mut body = col()
+        .key("role-settings")
+        .w_full()
+        .gap(tokens::S3)
+        .child(section("默认模型与参数"));
+
+    let legacy_count = root.app.models.legacy_binding_count();
+    if legacy_count > 0 {
+        body = body.child(
+            hint(&format!(
+                "检测到 {legacy_count} 条旧版细分角色绑定仍在库中保留（后台兼容回退继续生效，界面已精简为 Chat 与 Work）。"
+            ))
+            .key("legacy-bindings-note"),
+        );
+    }
+
     if writing_binding(root) {
-        return body.child(hint("正在保存模型设置…").role("status"));
+        return body.child(hint("正在保存模型设置…").key("binding-saving").role("status"));
     }
-    if !expanded || !may_bind(root) {
-        return body;
-    }
-    let role = ui.binding_role.text.trim();
-    let mut roles = actions().role("radiogroup").label("模型角色");
+
+    let mut roles = actions().key("binding-roles").role("radiogroup").label("模型配置");
     for &(name, label) in ROLES {
         roles = roles.child(
             chip(label, role == name, move |r| {
@@ -686,19 +788,27 @@ fn advanced(root: &Root) -> El {
                     select_role(r, name);
                 }
             })
+            .key(format!("binding-role-{name}"))
             .role("radio"),
         );
     }
     body = body.child(roles);
+
+    let (summary, warn) = resolved_summary(root, role);
     let previous = root.app.models.bindings.iter().find(|b| b.role == role);
+    let summary_el = hint(&summary).color(if warn {
+        tokens::tokens().warn
+    } else {
+        tokens::tokens().text_secondary
+    });
+
     if let Some(b) = previous {
-        let provider =
-            provider_by_id(root, &b.provider_id).map_or("供应商不可用", |p| p.name.as_str());
         let target = b.role.clone();
         if ui.settings.binding_delete.as_deref() == Some(role) {
             body = body.child(
                 actions()
-                    .child(hint("移除该角色的指定模型并恢复自动选择？"))
+                    .key("binding-confirm-delete")
+                    .child(hint("移除该指定模型并恢复自动选择？"))
                     .child(button("取消", Tone::Ghost, |r| {
                         r.ui.settings.binding_delete = None
                     }))
@@ -707,7 +817,6 @@ fn advanced(root: &Root) -> El {
                             && r.ui.settings.binding_delete.as_deref() == Some(target.as_str())
                         {
                             r.ui.settings.binding_delete = None;
-                            r.ui.settings.advanced = false;
                             adapter::dispatch(
                                 r,
                                 Command::DeleteBinding {
@@ -720,176 +829,226 @@ fn advanced(root: &Root) -> El {
         } else {
             body = body.child(
                 actions()
-                    .child(hint(&if role == "search" {
-                        format!("当前使用 {provider}")
-                    } else {
-                        format!("当前使用 {provider} · {}", b.model_id)
-                    }))
+                    .key("binding-current")
+                    .child(summary_el)
                     .child(button("恢复自动选择", Tone::Ghost, move |r| {
                         r.ui.settings.binding_delete = Some(target.clone())
                     })),
             );
         }
     } else {
-        body = body.child(hint("此角色当前由服务自动选择模型。"));
+        body = body.child(summary_el.key("binding-auto"));
     }
-    if ui.binding_params_explicit.is_none() && previous.is_some() {
-        // The adapter clears completed writes. Reopen from the saved DTO so
-        // a second edit always starts from its actual nullable parameters.
+
+    if !may_bind(root) {
+        return body;
+    }
+
+    body = body.child(
+        hint(match role {
+            "work_standard" => "用于 Work 后台任务。未单独指定时自动沿用 Chat。",
+            _ => "对所有 Chat 生效，会话内已选的思考强度优先于这里的默认值。",
+        })
+        .key("binding-description"),
+    );
+
+    if ui.binding_params_explicit.as_deref() != Some(role) && previous.is_some() {
         return body.child(
-            actions().child(button("编辑角色设置", Tone::Secondary, |r| {
+            actions().key("binding-edit").child(button("修改参数", Tone::Secondary, move |r| {
                 if may_bind(r) {
-                    let current = r.ui.binding_role.text.trim().to_owned();
-                    select_role(r, &current);
+                    select_role(r, role);
                 }
             })),
         );
     }
-    let kind = kind_for(role);
-    body = body.child(hint(match role {
-        "search" => "优先使用选中的搜索服务，失败时会尝试其他已启用的搜索服务。",
-        "vision" => "为记忆整理生成图片描述，每张最多 160 个 token。需要供应商支持图像输入。",
-        "dream" => "后台整理记忆，默认最多输出 2048 个 token，实际还受每日额度限制。",
-        "work_standard" => "Standard 和 Boost 的直接处理模式优先使用此模型，未指定时沿用 Chat。",
-        "chat" => "对所有 Chat 生效。会话中已选的强度优先于这里的默认值。",
-        "boost_default" => "Boost 未单独指定模型的角色优先使用此设置。",
-        "boost_planner" | "boost_adversarial_critic" => "此角色供指定该分工的工作流使用。Boost 不调用此角色。",
-        _ => "未指定时优先沿用 Boost 默认模型。",
-    }));
-    let mut providers = actions().child(hint("供应商"));
+
+    let mut providers = actions().key("binding-providers").child(hint("供应商"));
     let mut found = false;
     for p in root
         .app
         .models
         .providers
         .iter()
-        .filter(|p| p.enabled && p.kind == kind && (role != "vision" || p.supports_vision))
+        .filter(|p| p.enabled && p.kind == ModelProviderKind::Llm)
     {
         found = true;
         let id = p.id.clone();
-        let default = if kind == ModelProviderKind::Search {
-            String::new()
-        } else {
-            model_ids(p).next().unwrap_or_default().to_owned()
-        };
-        providers = providers.child(chip(&p.name, ui.binding_provider.text == id, move |r| {
-            if may_bind(r) && r.ui.binding_provider.text != id {
-                r.ui.binding_provider = TextEdit::new(id.clone());
-                r.ui.binding_model = TextEdit::new(default.clone());
-            }
-        }));
-    }
-    if !found {
-        return body.child(hint("尚未接入适用于此角色的供应商。"));
-    }
-    body = body.child(providers);
-    let selected =
-        provider_by_id(root, &ui.binding_provider.text)
-            .filter(|p| p.enabled && p.kind == kind && (role != "vision" || p.supports_vision));
-    if let Some(p) = selected && kind == ModelProviderKind::Llm {
-        let mut options = actions();
-        for id in model_ids(p) {
-            let value = id.to_owned();
-            options = options.child(chip(id, ui.binding_model.text == id, move |r| {
-                r.ui.binding_model = TextEdit::new(value.clone())
-            }));
-        }
-        if model_ids(p).next().is_some() {
-            body = body.child(options);
-        }
-        body = body.child(field(
-            "binding-model", "模型 ID", &ui.binding_model,
-            "模型 ID 或网关别名", |r| &mut r.ui.binding_model,
-        ));
-        if role != "vision" && !ui.binding_model.text.trim().is_empty() {
-            body = generation_controls(root, body, p, role);
-        }
-    }
-    body.child(
-        actions().w_full().child(el().grow(1.0)).child(
-            button("保存角色设置", Tone::Primary, |r| {
-                if !may_bind(r) {
-                    return;
-                }
-                match parse_binding(r) {
-                    Ok(binding) => {
-                        if !provider_by_id(r, &binding.provider_id)
-                            .is_some_and(|p| p.enabled && p.kind == kind_for(&binding.role))
-                        {
-                            r.app.toast(ToastKind::Warning, "请重新选择可用的供应商");
-                            return;
-                        }
-                        put_binding(r, binding);
-                    }
-                    Err(message) => r.app.toast(ToastKind::Warning, message),
+        let default = model_ids(p)
+            .find(|mid| effective_enabled(p, mid))
+            .unwrap_or_default()
+            .to_owned();
+        providers = providers.child(
+            chip(&p.name, ui.binding_provider.text == id, move |r| {
+                if may_bind(r) && r.ui.binding_provider.text != id {
+                    r.ui.binding_provider = TextEdit::new(id.clone());
+                    r.ui.binding_model = TextEdit::new(default.clone());
+                    r.ui.model_manual_id = false;
+                    r.ui.binding_params_explicit = Some(active_role(r).to_owned());
                 }
             })
-            .disabled(selected.is_none() || (kind != ModelProviderKind::Search && ui.binding_model.text.trim().is_empty())),
-        ),
+            .key(format!("binding-provider-{}", p.id)),
+        );
+    }
+    if !found {
+        return body.child(hint("尚未接入已启用的语言模型供应商。").key("binding-unavailable"));
+    }
+    body = body.child(providers);
+
+    let selected = provider_by_id(root, &ui.binding_provider.text)
+        .filter(|p| p.enabled && p.kind == ModelProviderKind::Llm);
+    if let Some(p) = selected {
+        let listed: Vec<&str> = model_ids(p)
+            .filter(|mid| effective_enabled(p, mid))
+            .collect();
+        let current_model = ui.binding_model.text.trim();
+        let in_listed = !current_model.is_empty() && listed.iter().any(|id| *id == current_model);
+        if !listed.is_empty() {
+            let mut options = actions().key("binding-options");
+            for (index, id) in listed.iter().copied().enumerate() {
+                let value = id.to_owned();
+                options = options.child(
+                    chip(id, current_model == id, move |r| {
+                        r.ui.binding_model = TextEdit::new(value.clone());
+                        r.ui.model_manual_id = false;
+                        r.ui.binding_params_explicit = Some(active_role(r).to_owned());
+                    })
+                    .key(format!("binding-option-{index}-{id}")),
+                );
+            }
+            options = options.child(
+                button(
+                    if ui.model_manual_id {
+                        "收起手动输入"
+                    } else {
+                        "手动输入模型 ID"
+                    },
+                    Tone::Ghost,
+                    |r| r.ui.model_manual_id = !r.ui.model_manual_id,
+                )
+                .key("binding-toggle-manual-model"),
+            );
+            body = body.child(options);
+        }
+        if listed.is_empty() || ui.model_manual_id || (!current_model.is_empty() && !in_listed) {
+            body = body.child(field(
+                "binding-model",
+                "模型 ID",
+                &ui.binding_model,
+                "模型 ID 或网关别名",
+                |r| &mut r.ui.binding_model,
+            ));
+        }
+        if !current_model.is_empty() {
+            let pid = p.id.clone();
+            let mid = current_model.to_owned();
+            body = body.child(
+                actions().child(
+                    button("为此模型独立配置", Tone::Ghost, move |r| {
+                        profiles::open_profile_editor(r, &pid, &mid);
+                    })
+                    .key("binding-configure-model"),
+                ),
+            );
+            if let Some(form) = root
+                .ui
+                .model_profile_form
+                .as_ref()
+                .filter(|f| f.provider_id == p.id && f.model_id == current_model)
+            {
+                body = body.child(profiles::profile_editor_with_prefix(
+                    root,
+                    form,
+                    "binding-profile",
+                ));
+            }
+            body = generation_controls(root, body, p);
+        }
+    }
+
+    body.child(
+        actions()
+            .key("binding-submit")
+            .w_full()
+            .child(el().grow(1.0))
+            .child(
+                button("保存设置", Tone::Primary, |r| {
+                    if !may_bind(r) {
+                        return;
+                    }
+                    match parse_binding(r) {
+                        Ok(binding) => {
+                            if !provider_by_id(r, &binding.provider_id)
+                                .is_some_and(|p| p.enabled && p.kind == ModelProviderKind::Llm)
+                            {
+                                r.app.toast(ToastKind::Warning, "请重新选择可用的供应商");
+                                return;
+                            }
+                            put_binding(r, binding);
+                        }
+                        Err(message) => r.app.toast(ToastKind::Warning, message),
+                    }
+                })
+                .disabled(selected.is_none() || ui.binding_model.text.trim().is_empty()),
+            ),
     )
 }
 
-fn generation_controls(root: &Root, mut body: El, p: &ModelProviderView, role: &str) -> El {
+fn generation_controls(root: &Root, mut body: El, p: &ModelProviderView) -> El {
     let ui = &root.ui;
     let caps = capabilities(p, &ui.binding_model.text);
-    let value = if role == "dream" { None } else { caps.normalize(ui.binding_effort) };
-    if role != "dream" {
-        if caps.efforts.is_empty() {
-            body = body.child(hint(if p.supports_reasoning {
+    let value = caps.normalize(ui.binding_effort);
+    if caps.efforts.is_empty() {
+        body = body.child(
+            hint(if p.supports_reasoning {
                 "当前接口没有可调的思考强度。"
             } else {
                 "此供应商未启用「允许指定思考强度」，将使用模型默认值。"
-            }));
-        } else {
-            let mut effort = actions().child(hint("思考强度"));
-            for level in std::iter::once(None).chain(caps.efforts.iter().copied().map(Some)) {
-                let name = level.map_or("默认", super::composer::effort_name);
-                let option = chip(name, value == level, move |r| {
-                    r.ui.binding_params_explicit = Some(r.ui.binding_role.text.trim().to_owned());
-                    r.ui.binding_effort = level;
-                }).key(format!("binding-effort-{}", level.map_or("default", ReasoningEffort::as_str)));
-                effort = effort.child(if let Some(v) = level { option.help(v.as_str()) } else {
-                    option.help("不指定强度，使用模型默认值")
-                });
-            }
-            body = body.child(effort);
-        }
-    }
-    let automatic = match role {
-        "boost_default" | "boost_investigator" | "boost_implementer" | "boost_math_prover" => {
-            caps.sampling_control(value)
-        }
-        _ => None,
-    };
-    if caps.allows_temperature(value) {
-        body = body.child(hint("温度")).child(field(
-            "temperature", "温度", &ui.binding_temp_bps,
-            if automatic.is_some() { "0 到 2，例如 0.7" } else { "0 到 2，例如 0.7，留空使用默认值" },
-            |r| &mut r.ui.binding_temp_bps,
-        ));
+            })
+            .key("binding-no-effort"),
+        );
     } else {
-        body = body.child(hint("当前模型或思考模式下不发送温度参数。"));
+        let mut effort = actions().key("binding-efforts").child(hint("思考强度"));
+        for level in std::iter::once(None).chain(caps.efforts.iter().copied().map(Some)) {
+            let name = level.map_or("默认", super::composer::effort_name);
+            let option = chip(name, value == level, move |r| {
+                r.ui.binding_params_explicit = Some(active_role(r).to_owned());
+                r.ui.binding_effort = level;
+            })
+            .key(format!(
+                "binding-effort-{}",
+                level.map_or("default", ReasoningEffort::as_str)
+            ));
+            effort = effort.child(if let Some(v) = level {
+                option.help(v.as_str())
+            } else {
+                option.help("不指定强度，使用模型默认值")
+            });
+        }
+        body = body.child(effort);
     }
-    match automatic {
-        Some(SamplingControl::Temperature) => {
-            body = body.child(hint("留空时，Boost 专员按任务类型和返修轮次自动调温。填写数值后使用指定温度。"));
-        }
-        Some(SamplingControl::TemperatureAndTopK { minimum_temperature }) => {
-            body = body.child(hint("留空时，Boost 专员按任务和轮次调整温度与 Top-K。手动填写温度后，两项都停止自动调整。"));
-            if minimum_temperature > 0.0 {
-                body = body.child(hint(&format!("当前思考模式下，自动温度最低为 {minimum_temperature}。")));
-            }
-        }
-        Some(SamplingControl::TopP) => {
-            body = body.child(hint("当前思考模式下，Boost 专员按任务类型和返修轮次自动调整 Top-P。"));
-        }
-        None => {}
+    if caps.allows_temperature(value) {
+        body = body
+            .child(hint("温度").key("binding-temperature-label"))
+            .child(field(
+                "temperature",
+                "温度",
+                &ui.binding_temp_bps,
+                "0 到 2，例如 0.7，留空使用默认值",
+                |r| &mut r.ui.binding_temp_bps,
+            ));
+    } else {
+        body = body.child(
+            hint("当前模型或思考模式下不发送温度参数。").key("binding-no-temperature"),
+        );
     }
-    body.child(hint("单次最大输出（含推理消耗）")).child(field(
-        "max-tokens", "最大输出 Token", &ui.binding_max_tokens,
-        if role == "dream" { "1 到 4096，留空使用默认值" } else { "Token 数，留空使用模型默认值" },
-        |r| &mut r.ui.binding_max_tokens,
-    ))
+    body.child(hint("单次最大输出（含推理消耗）").key("binding-token-label"))
+        .child(field(
+            "max-tokens",
+            "最大输出 Token",
+            &ui.binding_max_tokens,
+            "Token 数，留空使用模型默认值",
+            |r| &mut r.ui.binding_max_tokens,
+        ))
 }
 
 fn put_binding(root: &mut Root, binding: UpsertModelBinding) {
@@ -945,6 +1104,7 @@ fn edit_provider(root: &mut Root, generation: u64, id: &str, updated_at_ms: u64)
             .and_then(serde_json::Value::as_str).unwrap_or("results")),
         kind: record.kind,
         dialect: record.dialect.clone(),
+        auth_mode: record.auth_mode,
         supports_vision: record.supports_vision,
         supports_reasoning: record.supports_reasoning,
         enabled: record.enabled,
@@ -1067,6 +1227,7 @@ fn prepare_provider(root: &mut Root, generation: u64) -> Option<UpsertModelProvi
         name,
         kind: form.kind,
         dialect: form.dialect.clone(),
+        auth_mode: form.auth_mode,
         base_url,
         default_model,
         models,
@@ -1163,32 +1324,26 @@ fn parse_binding(root: &Root) -> Result<UpsertModelBinding, &'static str> {
         return Err("请先确认输入法中的文字");
     }
     let role = ui.binding_role.text.trim();
+    if role != "chat" && role != "work_standard" {
+        return Err("仅支持配置 Chat 与 Work 默认模型");
+    }
     let provider_id = ui.binding_provider.text.trim();
-    let model_id = if role == "search" { "" } else { ui.binding_model.text.trim() };
-    if role.is_empty() || provider_id.is_empty() || (role != "search" && model_id.is_empty()) {
-        return Err("角色、供应商和模型均不能为空");
+    let model_id = ui.binding_model.text.trim();
+    if provider_id.is_empty() || model_id.is_empty() {
+        return Err("供应商和模型均不能为空");
     }
     let provider = provider_by_id(root, provider_id)
-        .filter(|p| p.enabled && p.kind == kind_for(role))
+        .filter(|p| p.enabled && p.kind == ModelProviderKind::Llm)
         .ok_or("请重新选择可用的供应商")?;
-    if role == "vision" && !provider.supports_vision {
-        return Err("请选择支持图像输入的供应商");
-    }
     let caps = capabilities(provider, model_id);
-    let generation = provider.kind == ModelProviderKind::Llm && role != "vision";
     let explicit = ui.binding_params_explicit.as_deref() == Some(role);
-    // Preserve previous nullable parameters only for quick rebinding when the
-    // user has not explicitly opened or edited parameters for this role.
     let previous = (!explicit)
         .then(|| root.app.models.bindings.iter().find(|b| b.role == role))
         .flatten();
-    let reasoning_effort = if generation && role != "dream" {
-        caps.normalize(ui.binding_effort.or_else(|| previous.and_then(|b| b.reasoning_effort)))
-    } else {
-        None
-    };
+    let reasoning_effort =
+        caps.normalize(ui.binding_effort.or_else(|| previous.and_then(|b| b.reasoning_effort)));
     let temp = ui.binding_temp_bps.text.trim();
-    let temperature_bps = if !generation || !caps.allows_temperature(reasoning_effort) {
+    let temperature_bps = if !caps.allows_temperature(reasoning_effort) {
         None
     } else if temp.is_empty() {
         previous.and_then(|b| b.temperature_bps)
@@ -1196,9 +1351,7 @@ fn parse_binding(root: &Root) -> Result<UpsertModelBinding, &'static str> {
         Some(temperature_bps(temp)?)
     };
     let max_tok = ui.binding_max_tokens.text.trim();
-    let max_output_tokens = if !generation {
-        None
-    } else if max_tok.is_empty() {
+    let max_output_tokens = if max_tok.is_empty() {
         previous.and_then(|b| b.max_output_tokens)
     } else {
         let v = max_tok
@@ -1206,9 +1359,6 @@ fn parse_binding(root: &Root) -> Result<UpsertModelBinding, &'static str> {
             .map_err(|_| "最大输出 Token 须为 1 到 4294967295 的整数")?;
         if v == 0 {
             return Err("最大输出 Token 须为正整数");
-        }
-        if role == "dream" && v > 4096 {
-            return Err("记忆整理单次最多输出 4096 个 token");
         }
         Some(u64::from(v))
     };
@@ -1233,6 +1383,7 @@ mod tests {
             name: "同名供应商".into(),
             kind: ModelProviderKind::Search,
             dialect: StoredProviderDialect::Brave,
+            auth_mode: AuthMode::Bearer,
             base_url: format!("https://{id}.example.org"),
             default_model: "second".into(),
             models: vec!["first".into(), "second".into()],
@@ -1243,6 +1394,7 @@ mod tests {
             api_key_hint: Some("••••hint".into()),
             extra_headers: [("X-Region".into(), "west".into())].into_iter().collect(),
             search_config: serde_json::json!({"region": "west"}),
+            model_profiles: Vec::new(),
             enabled: false,
             created_at_ms: 1,
             updated_at_ms: 2,
@@ -1290,11 +1442,16 @@ mod tests {
         assert_eq!(binding.reasoning_effort, Some(ReasoningEffort::High));
         assert_eq!(binding.temperature_bps, Some(0));
         assert_eq!(binding.max_output_tokens, Some(512));
-        root.ui.binding_role = TextEdit::new("vision");
+        root.ui.binding_role = TextEdit::new("work_standard");
         let binding = prepare_binding(&root).unwrap();
         assert!(binding.reasoning_effort.is_none());
         assert!(binding.temperature_bps.is_none());
         assert!(binding.max_output_tokens.is_none());
+        for removed in ["dream", "vision", "search", "boost_default"] {
+            root.ui.binding_role = TextEdit::new(removed);
+            assert!(prepare_binding(&root).is_none());
+        }
+        root.ui.binding_role = TextEdit::new("chat");
         for index in 0..3 {
             let editing = match index {
                 0 => &mut root.ui.binding_role,
@@ -1368,11 +1525,14 @@ mod tests {
         });
         assert_eq!(models.chat_choice().unwrap().id, "custom");
         assert_eq!(models.chat_effort(Some(ReasoningEffort::Medium)), Some(ReasoningEffort::Medium));
-        models.providers[0].enabled = true;
-        select_role(&mut root, "search");
-        root.ui.binding_provider = TextEdit::new("a");
-        let search = parse_binding(&root).unwrap();
-        assert!(search.model_id.is_empty() && search.reasoning_effort.is_none());
+        models.bindings.push(crate::api::dto::ModelBinding {
+            role: "dream".into(), provider_id: "b".into(), model_id: "custom".into(),
+            reasoning_effort: None, temperature_bps: None,
+            max_output_tokens: None, updated_at_ms: 1,
+        });
+        assert_eq!(models.legacy_binding_count(), 1);
+        let (summary, _) = resolved_summary(&root, "chat");
+        assert!(summary.contains("Work") && summary.contains("custom"));
     }
 
     #[test]
@@ -1563,5 +1723,59 @@ mod tests {
             assert!(root.ui.provider_form.original.is_none());
             assert!(root.ui.provider_form.key.text.is_empty());
         }
+    }
+
+    #[test]
+    fn model_profile_url_change_guards_secrets_and_vision_uses_profile_override() {
+        let mut p = provider("a");
+        p.supports_vision = true;
+        p.models = vec!["text-only".into(), "vision-ok".into()];
+        let pf = crate::api::dto::ModelProfileView {
+            provider_id: "a".into(),
+            model_id: "text-only".into(),
+            display_name: None,
+            override_base_url: Some("https://old.example.org/v1".into()),
+            has_override_api_key: true,
+            override_api_key_hint: Some("sk-...99".into()),
+            override_extra_headers: Some(std::collections::BTreeMap::from([(
+                "x-custom".into(),
+                "1".into(),
+            )])),
+            auth_mode: None,
+            dialect_override: None,
+            reasoning_replay_mode: crate::api::dto::ReasoningReplayMode::Auto,
+            temperature_policy: crate::api::dto::TemperaturePolicy::Auto,
+            output_token_field: crate::api::dto::OutputTokenField::Auto,
+            supports_vision: Some(false),
+            supports_documents: None,
+            supports_reasoning: None,
+            supports_tool_role_images: None,
+            enabled: true,
+            updated_at_ms: 1,
+        };
+        p.model_profiles.push(pf.clone());
+        assert!(!crate::app::model_choice::effective_supports_vision(&p, "text-only"));
+        assert!(crate::app::model_choice::effective_supports_vision(&p, "vision-ok"));
+
+        let mut form =
+            crate::ui::state::ModelProfileForm::from_existing("a".into(), "text-only".into(), Some(&pf));
+        assert!(profiles::profile_problem(&form).is_none());
+        form.override_base_url = TextEdit::new("https://new.example.org/v1");
+        assert!(profiles::profile_problem(&form).is_some());
+        form.key_removal = KeyRemoval::Clear;
+        assert!(profiles::profile_problem(&form).is_some());
+        form.clear_headers_override = true;
+        assert!(profiles::profile_problem(&form).is_none());
+
+        // Malformed header lines fail explicitly; valid re-entered headers satisfy the URL-change guard.
+        form.clear_headers_override = false;
+        form.override_extra_headers = TextEdit::new("not-a-header");
+        assert!(profiles::profile_problem(&form).is_some());
+        form.override_extra_headers = TextEdit::new("x-new: ok");
+        assert!(profiles::profile_problem(&form).is_none());
+        assert_eq!(
+            profiles::parse_extra_headers("x-new: ok\n\nx-other: v2").unwrap()["x-other"],
+            "v2"
+        );
     }
 }

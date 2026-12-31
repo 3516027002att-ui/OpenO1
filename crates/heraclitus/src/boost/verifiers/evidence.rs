@@ -1,5 +1,4 @@
-//! Ordinary Boost only. Receipts are scoped to a dispatch, never to a
-//! persistent worker ID (the same specialist can run several repair rounds).
+//! Receipts are scoped to a dispatch, never to a persistent worker ID.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
@@ -23,13 +22,13 @@ pub(in crate::boost) fn enforce_boost_evidence(
     result: &mut ModuleResult,
     verifier_receipt_ids: &[String],
 ) {
-    if !state.is_boost() {
+    if !state.is_boost() && !state.is_swarm() {
         return;
     }
     let reports = citation_reports(state, &state.active_route_id).unwrap_or_default();
     let mut issues = Vec::new();
     let inputs = CitationInputs::for_reports(state, &state.active_route_id, &reports, &mut issues);
-    if let [report] = reports.as_slice() {
+    for report in &reports {
         for gap in &report.remaining_gaps {
             issues.push(if gap.trim().is_empty() {
                 "专员提交了空白缺口，请说明未完成项，或在全部完成时提交空数组。".into()
@@ -40,7 +39,8 @@ pub(in crate::boost) fn enforce_boost_evidence(
         for blocker in report.blockers.iter().filter(|b| !b.resolved) {
             issues.push(format!("专员报告阻塞，{}", blocker.description));
         }
-    } else if !reports.is_empty() {
+    }
+    if state.is_boost() && reports.len() > 1 {
         issues.push("本轮须有一份完整的专员报告。".into());
     }
 
@@ -159,8 +159,8 @@ pub(in crate::boost) fn enforce_boost_evidence(
                     })
                 }) || verdict.receipt_ids.iter().any(|id| {
                     reports
-                        .first()
-                        .is_some_and(|report| report.receipt_ids.contains(id))
+                        .iter()
+                        .any(|report| report.receipt_ids.contains(id))
                         && inputs
                             .receipts
                             .get(id.as_str())
@@ -700,14 +700,14 @@ impl<'a> EvidenceBrief<'a> {
     /// opening an artifact. Never scan uncited tools or the historical ledger.
     pub(super) fn collect(
         &mut self,
-        report: &'a WorkerReport,
+        reports: &[&'a WorkerReport],
         inputs: &CitationInputs<'a>,
         artifacts: Option<&ArtifactStore>,
         workspace_root: Option<&Path>,
         issues: &mut Vec<String>,
     ) -> Vec<String> {
         let mut references = BTreeMap::<&str, Vec<&EvidenceItem>>::new();
-        for id in &report.receipt_ids {
+        for id in reports.iter().flat_map(|report| &report.receipt_ids) {
             if inputs
                 .receipts
                 .get(id.as_str())
@@ -768,11 +768,11 @@ pub(crate) fn boost_evidence_brief(
     state: &SharedState,
     artifacts: Option<&ArtifactStore>,
 ) -> (String, Vec<String>) {
-    let Some(report) = state.specialist_report().filter(|_| state.is_boost()) else {
+    let Some(reports) = citation_reports(state, &state.active_route_id) else {
         return Default::default();
     };
     let mut issues = Vec::new();
-    let inputs = CitationInputs::for_reports(state, &state.active_route_id, &[report], &mut issues);
+    let inputs = CitationInputs::for_reports(state, &state.active_route_id, &reports, &mut issues);
     if !issues.is_empty() {
         return (
             "\nCurrent source references failed provenance checks.".into(),
@@ -780,6 +780,6 @@ pub(crate) fn boost_evidence_brief(
         );
     }
     let mut brief = EvidenceBrief::default();
-    brief.collect(report, &inputs, artifacts, None, &mut issues);
+    brief.collect(&reports, &inputs, artifacts, None, &mut issues);
     brief.finish()
 }

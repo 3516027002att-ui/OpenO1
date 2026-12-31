@@ -92,7 +92,7 @@ impl<'a> CitationInputs<'a> {
                     ));
                 }
             }
-            let cited = state.is_boost().then(|| {
+            let cited = (state.is_boost() || state.is_swarm()).then(|| {
                 report
                     .evidence_ids
                     .iter()
@@ -155,7 +155,7 @@ fn deterministic_criteria(state: &SharedState, passed: bool) -> (Vec<String>, Ve
     if !passed {
         return (Vec::new(), criteria);
     }
-    if state.is_boost() {
+    if state.is_boost() || state.is_swarm() {
         criteria.retain(|id| id == "explicit_primary_goal");
     }
     (criteria, Vec::new())
@@ -220,7 +220,7 @@ impl InvestigationCitationVerifier {
         let mut inputs = reports
             .as_deref()
             .map(|reports| CitationInputs::for_reports(state, route_id, reports, &mut issues));
-        let boost = state.is_boost();
+        let boost = state.is_boost() || state.is_swarm();
         if boost && inputs.is_none() {
             issues.push("缺少本轮专员报告，无法核对调查来源。".into());
             inputs = Some(CitationInputs::default());
@@ -237,9 +237,9 @@ impl InvestigationCitationVerifier {
         let mut verified_evidence_ids = Vec::new();
         let mut brief = evidence::EvidenceBrief::default();
         let mut checked_receipt_ids = if boost
-            && let (Some(report), Some(inputs)) = (state.specialist_report(), inputs.as_ref())
+            && let (Some(reports), Some(inputs)) = (reports.as_deref(), inputs.as_ref())
         {
-            brief.collect(report, inputs, artifacts, Some(workspace_root), &mut issues)
+            brief.collect(reports, inputs, artifacts, Some(workspace_root), &mut issues)
         } else {
             Vec::new()
         };

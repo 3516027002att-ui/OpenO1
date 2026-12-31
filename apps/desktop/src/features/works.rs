@@ -159,6 +159,66 @@ fn valid_history_event(e: &WorkHistoryEvent, before: Option<u64>) -> bool {
     }
 }
 
+pub(crate) const SWARM_PAGE: usize = 200;
+
+pub(crate) fn swarm(client: &Client, work_id: &str, before: Option<u64>) -> Result<openo1_protocol::SwarmBoard, ApiError> {
+    let mut query = vec![("limit", SWARM_PAGE.to_string())];
+    if let Some(seq) = before {
+        query.push(("before", seq.to_string()));
+    }
+    let board = client.get(&format!("/v1/works/{work_id}/swarm"), &query)?;
+    if !valid_board(&board, work_id, before) {
+        return Err(ApiError::Invalid("团队记录与当前任务或分页位置不一致。".into()));
+    }
+    Ok(board)
+}
+
+pub(crate) fn valid_board(board: &openo1_protocol::SwarmBoard, work_id: &str, before: Option<u64>) -> bool {
+    use openo1_protocol::{SWARM_MAX_MEMBERS, SWARM_MAX_POST_BYTES, SWARM_MAX_POSTS};
+    let state = &board.state;
+    if state.work_id != work_id || state.head_seq > SWARM_MAX_POSTS as u64
+        || state.members.len() > SWARM_MAX_MEMBERS
+        || state.edges.len() > SWARM_MAX_MEMBERS * SWARM_MAX_MEMBERS
+    {
+        return false;
+    }
+    let mut members = std::collections::HashMap::with_capacity(state.members.len());
+    for (i, member) in state.members.iter().enumerate() {
+        if member.validate_at(state.head_seq).is_err() || members.insert(member.name.as_str(), i).is_some() {
+            return false;
+        }
+    }
+    if (!members.is_empty() && !members.contains_key("coordinator"))
+        || state.summary.as_deref().is_some_and(|s| s.len() > SWARM_MAX_POST_BYTES)
+    {
+        return false;
+    }
+    let mut edges = std::collections::HashSet::with_capacity(state.edges.len());
+    if state.edges.iter().any(|edge| {
+        edge.count == 0 || edge.from == edge.to || edge.count > state.head_seq
+            || !members.contains_key(edge.from.as_str()) || !members.contains_key(edge.to.as_str())
+            || !edges.insert((&edge.from, &edge.to))
+    }) {
+        return false;
+    }
+    let last = state.head_seq.min(before.unwrap_or(u64::MAX).saturating_sub(1));
+    let count = last.min(SWARM_PAGE as u64);
+    let first = last + 1 - count;
+    let mut last_recipient = [0_u64; SWARM_MAX_MEMBERS];
+    board.posts.len() == count as usize
+        && board.next_before == (first > 1).then_some(first)
+        && board.posts.iter().enumerate().all(|(i, p)| {
+            p.seq == first + i as u64 && members.contains_key(p.sender.as_str())
+                && p.recipients.len() <= SWARM_MAX_MEMBERS
+                && p.recipients.iter().all(|id| {
+                    let Some(&index) = members.get(id.as_str()) else { return false; };
+                    id != &p.sender && std::mem::replace(&mut last_recipient[index], p.seq) != p.seq
+                })
+                && p.reply_to.is_none_or(|seq| seq > 0 && seq < p.seq)
+                && !p.body.trim().is_empty() && p.body.len() <= SWARM_MAX_POST_BYTES
+        })
+}
+
 /// A REST cursor identifies a durable event. Never substitute an SSE cursor.
 pub fn commands(client: &Client, work_id: &str, before: Option<u64>) -> Result<openo1_protocol::WorkCommandPage, ApiError> {
     let limit = crate::app::work::COMMAND_PAGE;
@@ -183,7 +243,7 @@ pub fn start(
     idem: &str,
 ) -> Result<WorkResponse, ApiError> {
     if req.execution_tier == Some(crate::api::dto::OrchestrationProfileKind::Pro) {
-        return Err(ApiError::Invalid("Pro 已锁定，请选择 Standard、Boost 或 Dynamic Workflow。".into()));
+        return Err(ApiError::Invalid("Pro 已锁定，请选择 Standard、Boost、Dynamic Workflow 或 Swarm。".into()));
     }
     client.post_json("/v1/works", &[], req, Some(idem))
 }

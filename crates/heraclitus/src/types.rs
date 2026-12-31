@@ -184,6 +184,17 @@ impl OrchestrationProfile {
                 default_worker_step_limit: 24,
                 stagnation_window: 3,
             },
+            OrchestrationProfileKind::Swarm => Self {
+                kind,
+                allow_fast_path_for_trivial: false,
+                branching_threshold_bps: 0,
+                verifier_reserve_bps: 2500,
+                max_parallel_workers: crate::dynamic_workflow::default_max_concurrent_agents(),
+                max_reorg_rounds: 3,
+                max_route_forks: 1,
+                default_worker_step_limit: 24,
+                stagnation_window: 2,
+            },
             OrchestrationProfileKind::Pro => Self {
                 kind,
                 allow_fast_path_for_trivial: false,
@@ -291,6 +302,7 @@ pub enum WorkExecutionTier {
     Standard,
     /// Explicit Boost report-style coordinator + one specialist path.
     Boost,
+    Swarm,
     /// Explicit Pro multi-agent / Heraclitus Runtime Gates orchestration.
     Pro,
 }

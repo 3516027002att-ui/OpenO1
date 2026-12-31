@@ -261,9 +261,14 @@ mod tests {
     #[test]
     fn real_png_is_scaled_and_corrupt_data_releases_its_slot() {
         let mut ui = UiState::new();
-        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let (wake, ready) = std::sync::mpsc::channel();
+        let cache = rune::ImageCache::new(Arc::new(move || { let _ = wake.send(()); }));
         for (key, bytes) in [("ok", image_bytes()), ("bad", vec![1,2,3])] {
             let handle = cache.load_scaled_with_limits(bytes, SIDE as f32 / 2.0, 2.0, limits());
+            // Without a GPU uploader wait() can return before Rune publishes is_ready().
+            while !handle.is_ready() && handle.error().is_none() {
+                ready.recv_timeout(Duration::from_secs(5)).expect("thumbnail decode wake");
+            }
             if key == "ok" {
                 assert_eq!(handle.wait().unwrap(), [384, 192]);
             } else {

@@ -1401,6 +1401,7 @@ mod tests {
             success: true,
             duration_ms: 20,
             output_preview: "private output".into(),
+            display_meta: None,
         };
         for (id, msg) in [
             (work.id.clone(), EventMsg::AgentReasoningDelta { delta: "private".into() }),

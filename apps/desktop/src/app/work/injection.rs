@@ -29,8 +29,15 @@ pub struct Attempt {
     pub key: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recipient {
+    pub id: String,
+    pub round: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
+    pub recipient: Option<Recipient>,
     pub annotations: Vec<crate::api::dto::InlineAnnotation>,
     // Dropping a file makes it available to this Work only. Sending its
     // complete contents still requires an explicit selection in `files`.
@@ -41,6 +48,10 @@ pub struct Draft {
 }
 
 impl Draft {
+    pub fn target(&self) -> Option<&str> {
+        self.recipient.as_ref().map(|target| target.id.as_str())
+    }
+
     pub fn interrupt(&mut self) {
         if self.pending.take().is_some() && self.error.is_none() {
             self.error = Some("上次纠偏结果未确认，请核对后再重试".into());
@@ -59,7 +70,7 @@ impl Draft {
         Some(WorkInjection {
             message: openo1_protocol::annotated_text(message, &self.annotations).into_owned(),
             artifact_ids: self.files.iter().map(|f| f.artifact_id.clone()).collect(),
-            target_worker_id: None,
+            target_worker_id: self.target().map(str::to_owned),
         })
     }
 }
@@ -103,6 +114,14 @@ impl Drafts {
 
     pub(crate) fn uploads_mut(&mut self) -> impl Iterator<Item = &mut AttachmentDraft> {
         self.drafts_mut().flat_map(|draft| draft.uploads.iter_mut())
+    }
+
+    pub(crate) fn upload_owner(&self, id: u64) -> Option<&Owner> {
+        let owns = |draft: &Draft| draft.uploads.iter().any(|file| file.draft_id == id);
+        if owns(&self.active) {
+            return self.owner.as_ref();
+        }
+        self.parked.iter().find_map(|(owner, (_, draft))| owns(draft).then_some(owner))
     }
 
     pub(crate) fn uploads(&self) -> impl Iterator<Item = &AttachmentDraft> {
@@ -293,7 +312,7 @@ impl AppState {
         }
         let draft = &self.works.injections.active;
         let previous = self.works.injections.retry(self.selected_work()?)?;
-        if previous.request.target_worker_id.is_some()
+        if previous.request.target_worker_id.as_deref() != draft.target()
             || openo1_protocol::annotated_text(text.trim(), &draft.annotations) != previous.request.message
             || !previous
                 .request

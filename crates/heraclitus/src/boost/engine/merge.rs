@@ -310,7 +310,7 @@ impl RoundReports {
         {
             return Err(format!("执行者 {id} 的报告与派发身份不符或摘要为空。"));
         }
-        if state.is_boost() {
+        if state.is_boost() || state.is_swarm() {
             let mut blockers = BTreeSet::new();
             for blocker in &mut report.blockers {
                 let key = blocker.blocker_id.as_str();
@@ -536,6 +536,12 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
             if result.is_err() {
                 break;
             }
+            if let Some(team) = &self.supervisor.swarm
+                && let Err(error) = team.dispatch(group_nodes, self.state.current_round).await
+            {
+                result = Err(rejected(error));
+                break;
+            }
             for (pkt, lease) in packets
                 .by_ref()
                 .take(group.len())
@@ -550,6 +556,11 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
                     self.recorder.cloned(),
                     self.artifacts.cloned(),
                 );
+                if let Some(swarm) = &mut self.state.swarm
+                    && let Some(name) = crate::swarm::branch_name(&spec.packet.node_id)
+                {
+                    spec.initial_history = swarm.histories.remove(name).map(ContextSnapshot::into_manager);
+                }
                 if let Some(session) = &mut self.state.boost {
                     spec.initial_history = Some(std::mem::take(&mut session.history).into_manager());
                     self.supervisor.dispatch_specialist(spec, session.goal_plan.take());
@@ -585,6 +596,13 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
                     self.started,
                 );
                 self.supervisor.reclaim_resources(&lease.worker_id).await;
+                if let Some(swarm) = &mut self.state.swarm
+                    && let Some(snapshot) = self.supervisor.inspect(&lease.worker_id)
+                    && let Some(name) = crate::swarm::branch_name(&snapshot.node_id)
+                    && let Some((history, _)) = self.supervisor.take_specialist_snapshot(&lease.worker_id).await
+                {
+                    swarm.histories.insert(name.to_owned(), history);
+                }
                 if let Some(session) = &mut self.state.boost {
                     if let Some((snapshot, plan)) = self
                         .supervisor
@@ -701,6 +719,7 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
         }
         let mut proposals = Vec::with_capacity(leases.len());
         let mut results = Vec::with_capacity(leases.len());
+        let mut evidence_ids = BTreeSet::new();
         for (lease, node) in leases.iter().zip(nodes.iter_mut()) {
             let id = &lease.worker_id;
             if self
@@ -728,6 +747,11 @@ impl<F: Fn(EventMsg)> ExecutionRound<'_, F> {
                         message,
                     )
                 })?;
+            if self.state.is_swarm()
+                && result.evidence.iter().any(|ev| !evidence_ids.insert(ev.evidence_id.clone()))
+            {
+                return Err(rejected("Swarm 成员提交了重复的证据编号。"));
+            }
             proposals.push((lease, node));
             results.push(result);
         }

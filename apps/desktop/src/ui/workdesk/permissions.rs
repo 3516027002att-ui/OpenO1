@@ -62,21 +62,20 @@ pub(super) fn issue(root: &Root) -> Option<&'static str> {
         .then_some("无法确认项目权限，请刷新项目列表。")
 }
 
-pub(super) fn extra_width(width: f32) -> f32 {
-    if width >= 524.0 { 98.0 } else { 32.0 }
-}
+pub(super) const TRIGGER_WIDTH: f32 = 94.0;
 
-pub(super) fn trigger(root: &Root, width: f32) -> El {
+pub(super) fn trigger(root: &Root) -> El {
     let title = requested(root).map_or("任务权限", label);
     picker::trigger(
         "work-permission",
-        (width >= 524.0).then_some(title),
+        Some(title),
         "verify",
         format!("任务权限 · {title}"),
-        94.0,
+        TRIGGER_WIDTH,
         (root.ui.workspace.menu == Some(Menu::Permission)).then_some("work-permission-menu"),
         |root| root.ui.workspace.toggle(Menu::Permission),
     )
+    .min_w(26.0 + title.chars().count() as f32 * 13.0)
 }
 
 fn remember(root: &mut Root, tier: Tier, operation: u64) {
@@ -326,16 +325,10 @@ pub(in crate::ui) fn chat_control(root: &Root, id: &str) -> Option<El> {
     if row.is_some_and(|w| !active(w) || w.parent_chat_id.as_deref() != Some(chat)) {
         return None;
     }
-    Some(control(
-        root,
-        id,
-        row.and_then(|w| w.permission_tier),
-        true,
-        true,
-    ))
+    Some(control(root, id, row.and_then(|w| w.permission_tier), true))
 }
 
-pub(in crate::ui) fn task_control(root: &Root, work: &WorkRecord, width: f32) -> Option<El> {
+pub(in crate::ui) fn task_control(root: &Root, work: &WorkRecord) -> Option<El> {
     if !supported(root)
         || !active(work)
         || work.permission_revision.is_none()
@@ -344,16 +337,10 @@ pub(in crate::ui) fn task_control(root: &Root, work: &WorkRecord, width: f32) ->
     {
         return None;
     }
-    Some(control(
-        root,
-        &work.id,
-        work.permission_tier,
-        false,
-        width < 416.0,
-    ))
+    Some(control(root, &work.id, work.permission_tier, false))
 }
 
-fn control(root: &Root, id: &str, tier: Option<Tier>, chat: bool, compact: bool) -> El {
+fn control(root: &Root, id: &str, tier: Option<Tier>, chat: bool) -> El {
     let t = tokens::tokens();
     let open = root
         .ui
@@ -399,7 +386,7 @@ fn control(root: &Root, id: &str, tier: Option<Tier>, chat: bool, compact: bool)
     if open {
         button = button.controls(MENU).fill(t.sidebar_bg);
     }
-    if !compact {
+    if !chat {
         button = button
             .child(text(title).font(tokens::caption()).color(t.text_secondary))
             .child(icons::icon("chevron-down", 11.0, t.text_tertiary));

@@ -36,6 +36,8 @@ pub(in crate::ui) fn role_label(route: &str) -> &str {
         "verifier" => "核验者",
         "synthesizer" => "综合者",
         "adversarial_critic" => "对抗评审",
+        "coordinator" => "协调者",
+        other if other.is_ascii() => "执行者",
         other => other,
     }
 }

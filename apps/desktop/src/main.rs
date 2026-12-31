@@ -36,10 +36,10 @@ fn on_screenshot(root: &mut Root, _tx: &mut Tx) {
     ui::adapter::dispatch(root, Command::CaptureScreen);
 }
 
-fn on_key(root: &mut Root, event: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+fn on_key(root: &mut Root, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     match &event.key {
-        Key::Text(text) if text == "?" => {
-            root.ui.shortcuts_open = !root.ui.shortcuts_open;
+        Key::Text(text) if text == "?" && event.mods == rune::Mods::NONE => {
+            ui::shell::go_settings(root, app::state::SettingsTab::Shortcuts, tx);
             true
         }
         _ => false,

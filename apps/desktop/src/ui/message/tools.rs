@@ -11,6 +11,60 @@ use std::collections::HashSet;
 
 const PAGE: usize = 8;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn attachment_summary_separates_pages_objects_and_failures() {
+        let root = Root::new();
+        let read = |id, offset, success| json!({
+            "tool_name": "read_attachment", "success": success,
+            "display_meta": {"ref_id": id, "name": "同名.txt", "byte_offset": offset,
+                             "next_byte_offset": offset + 16, "byte_len": 32}
+        });
+        let a = read("xref_a", 0, true);
+        let b = read("xref_a", 16, true);
+        let c = read("xref_b", 0, true);
+        let failed = read("xref_c", 0, false);
+        let legacy = json!({"tool_name":"read_attachment", "success":true});
+        let calls = [&a, &b, &failed, &c, &legacy].map(Receipt::Saved);
+        let two_pages = Summary::read(&root, &calls[..3]);
+        assert_eq!(two_pages.failures, 1);
+        assert_eq!(two_pages.label(Kind::ReadAttachment), "读取 1 个附件 · 2 次");
+        assert_eq!(Summary::read(&root, &calls[..4]).label(Kind::ReadAttachment), "读取 2 个附件 · 3 次");
+        assert_eq!(Summary::read(&root, &calls).label(Kind::ReadAttachment), "读取附件 4 次");
+        assert_eq!(attachment_detail(calls[0], Kind::ReadAttachment).as_deref(), Some("同名.txt  0–15 B"));
+        assert_eq!(attachment_detail(calls[1], Kind::ReadAttachment).as_deref(), Some("同名.txt  16–31 B"));
+        assert_eq!(attachment_detail(calls[2], Kind::ReadAttachment).as_deref(), Some("同名.txt"));
+        assert!(attachment_detail(calls[4], Kind::ReadAttachment).is_none());
+        let streamed = ToolCallView {
+            tool_name: "read_attachment".into(), success: Some(true),
+            display_meta: Some(Box::new(b["display_meta"].clone())),
+            ..Default::default()
+        };
+        let mixed = [calls[0], Receipt::Stream(&streamed, true)];
+        assert_eq!(Summary::read(&root, &mixed).label(Kind::ReadAttachment), "读取 1 个附件 · 2 次");
+        assert_eq!(attachment_detail(mixed[1], Kind::ReadAttachment).as_deref(), Some("同名.txt  16–31 B"));
+    }
+
+    #[test]
+    fn successful_noop_is_not_reported_as_a_write() {
+        let root = Root::new();
+        let noop = json!({"tool_name":"write_attachment","success":true,
+                          "display_meta":{"ref_id":"xref_a","changed":false}});
+        let summary = Summary::read(&root, &[Receipt::Saved(&noop)]);
+        assert!(summary.label(Kind::WriteAttachment).contains("无变化"));
+        let write = json!({"tool_name":"write_attachment", "success":true,
+                           "display_meta":{"ref_id":"xref_b","name":"计划.txt","changed":true,"byte_len":20}});
+        let calls = [&write, &noop, &write].map(Receipt::Saved);
+        let summary = Summary::read(&root, &calls);
+        assert_eq!(summary.label(Kind::WriteAttachment), "写入 1 个附件 · 2 次 · 无变化 1 次");
+        assert_eq!(attachment_detail(calls[0], Kind::WriteAttachment).as_deref(), Some("计划.txt  20 B"));
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Calls<'a> {
     Saved(&'a [Value]),
@@ -79,7 +133,7 @@ impl<'a> Receipt<'a> {
     fn display_meta(self) -> Option<&'a Value> {
         match self {
             Self::Saved(v) => v.get("display_meta").filter(|m| m.is_object()),
-            Self::Stream(_, _) => None,
+            Self::Stream(v, _) => v.display_meta.as_deref().filter(|m| m.is_object()),
         }
     }
 
@@ -171,8 +225,11 @@ enum Kind {
     Cancel,
     Shell,
     Read,
+    ReadAttachment,
+    WriteAttachment,
     ReadFull,
-    Search,
+    List,
+    Grep,
     Edit,
     WebSearch,
     WebFetch,
@@ -181,6 +238,7 @@ enum Kind {
     Recall,
     Save,
     Plan,
+    Milestone,
     Math,
     React,
     Loop,
@@ -198,8 +256,11 @@ impl Kind {
             "cancel_work" => Self::Cancel,
             n if is_shell(n) => Self::Shell,
             "read_tool_output" => Self::ReadFull,
+            "read_attachment" => Self::ReadAttachment,
+            "write_attachment" => Self::WriteAttachment,
             "read_file" => Self::Read,
-            "list_dir" | "grep_files" => Self::Search,
+            "list_dir" => Self::List,
+            "grep_files" => Self::Grep,
             "apply_patch" => Self::Edit,
             "web_search" => Self::WebSearch,
             "web_fetch" => Self::WebFetch,
@@ -208,6 +269,7 @@ impl Kind {
             "memory_recall" => Self::Recall,
             "save_explicit_memory" => Self::Save,
             "update_plan" => Self::Plan,
+            "emit_milestone" => Self::Milestone,
             "math_eval" => Self::Math,
             "react_to_message" => Self::React,
             "loop" => Self::Loop,
@@ -218,12 +280,13 @@ impl Kind {
     fn icon(self) -> &'static str {
         match self {
             Self::Spawn | Self::Steer | Self::Cancel => "work",
-            Self::Permission => "verify",
+            Self::Permission | Self::Milestone => "verify",
             Self::Shell => "terminal",
-            Self::Inspect | Self::Search | Self::WebSearch => "search",
+            Self::Inspect | Self::Grep | Self::WebSearch => "search",
+            Self::List => "folder",
             Self::WebFetch => "globe",
-            Self::Read | Self::ReadFull => "file",
-            Self::Edit => "pencil",
+            Self::Read | Self::ReadAttachment | Self::ReadFull => "file",
+            Self::Edit | Self::WriteAttachment => "pencil",
             Self::Recall | Self::Save => "memory",
             Self::React | Self::Question => "chat",
             Self::Browser => "browser",
@@ -242,16 +305,20 @@ impl Kind {
             Self::Cancel => "取消任务",
             Self::Shell => "执行命令",
             Self::Read => "读取文件",
-            Self::ReadFull => "已读全文",
-            Self::Search => "查找文件",
-            Self::Edit => "修改文件",
-            Self::WebSearch => "搜索",
-            Self::WebFetch => "打开网页",
+            Self::ReadAttachment => "读取附件",
+            Self::WriteAttachment => "写入附件",
+            Self::ReadFull => "续读输出",
+            Self::List => "查看目录",
+            Self::Grep => "检索内容",
+            Self::Edit => "编辑文件",
+            Self::WebSearch => "搜索网页",
+            Self::WebFetch => "浏览网页",
             Self::Browser => "操作浏览器",
             Self::Desktop => "操作桌面",
             Self::Recall => "查阅记忆",
             Self::Save => "保存记忆",
             Self::Plan => "更新计划",
+            Self::Milestone => "记录进展",
             Self::Math => "计算表达式",
             Self::React => "回应消息",
             Self::Loop => "继续推敲",
@@ -259,19 +326,35 @@ impl Kind {
         }
     }
 
-    fn completed(self, n: usize, follows_spawn: bool, duplicate_queries: usize) -> String {
+    fn completed(self, n: usize, _follows_spawn: bool, duplicate_queries: usize) -> String {
         match self {
             Self::Spawn => format!("委派了 {n} 个任务"),
-            Self::Inspect if follows_spawn => format!("查询 {n} 次"),
+            Self::Inspect => format!("查询了 {n} 次任务"),
             Self::Shell => format!("执行了 {n} 条命令"),
+            Self::Read | Self::ReadAttachment | Self::WriteAttachment | Self::Edit | Self::List => {
+                format!("{} {n} 次", self.action())
+            }
+            Self::ReadFull if n == 1 => "读取了完整输出".to_owned(),
+            Self::ReadFull => format!("续读了 {n} 次输出"),
+            Self::Grep => format!("检索了 {n} 次内容"),
             Self::WebSearch if duplicate_queries > 0 && n > 1 => {
-                format!("搜索 {n} 次（含 {duplicate_queries} 次重复）")
+                format!("搜索了 {n} 次网页（含 {duplicate_queries} 次重复）")
             }
             Self::WebSearch if duplicate_queries > 0 => {
-                format!("搜索（含 {duplicate_queries} 次重复）")
+                format!("搜索了网页（含 {duplicate_queries} 次重复）")
             }
-            Self::ReadFull if n == 1 => "已读全文".to_owned(),
-            Self::ReadFull => format!("已读全文 {n} 次"),
+            Self::WebSearch => format!("搜索了 {n} 次网页"),
+            Self::WebFetch => format!("浏览网页 {n} 次"),
+            Self::Recall => format!("查阅了 {n} 次记忆"),
+            Self::Save => format!("保存了 {n} 条记忆"),
+            Self::Plan if n == 1 => "更新了计划".to_owned(),
+            Self::Plan => format!("更新了 {n} 次计划"),
+            Self::Milestone if n == 1 => "记录了进展".to_owned(),
+            Self::Milestone => format!("记录了 {n} 条进展"),
+            Self::Math => format!("计算了 {n} 次表达式"),
+            Self::React if n == 1 => "回应了消息".to_owned(),
+            Self::Loop if n == 1 => "继续推敲".to_owned(),
+            Self::Other => format!("调用了 {n} 次工具"),
             _ if n == 1 => self.action().to_owned(),
             _ => format!("{} {n} 次", self.action()),
         }
@@ -588,7 +671,52 @@ fn collect_page_cards(calls: &[Receipt<'_>]) -> Vec<PageCard> {
 }
 
 #[derive(Default)]
+struct Attachments<'a> {
+    refs: HashSet<&'a str>,
+    missing_ref: bool,
+    unchanged: usize,
+}
+
+impl<'a> Attachments<'a> {
+    fn record(&mut self, call: Receipt<'a>, kind: Kind) {
+        let meta = call.display_meta();
+        if kind == Kind::WriteAttachment
+            && meta.and_then(|m| m.get("changed")).and_then(Value::as_bool) == Some(false)
+        {
+            self.unchanged += 1;
+            return;
+        }
+        if let Some(id) = meta.and_then(|m| m.get("ref_id")).and_then(Value::as_str)
+            .filter(|id| openo1_protocol::event::is_attachment_ref(id))
+        {
+            self.refs.insert(id);
+        } else {
+            self.missing_ref = true;
+        }
+    }
+
+    fn label(&self, kind: Kind, calls: usize) -> String {
+        let count = calls - self.unchanged;
+        if count == 0 {
+            return format!("附件无变化 {} 次", self.unchanged);
+        }
+        let verb = if kind == Kind::ReadAttachment { "读取" } else { "写入" };
+        let mut result = if self.missing_ref {
+            format!("{verb}附件 {count} 次")
+        } else {
+            format!("{verb} {} 个附件 · {count} 次", self.refs.len())
+        };
+        if self.unchanged > 0 {
+            result.push_str(&format!(" · 无变化 {} 次", self.unchanged));
+        }
+        result
+    }
+}
+
+#[derive(Default)]
 struct Summary<'a> {
+    reads: Attachments<'a>,
+    writes: Attachments<'a>,
     counts: [Option<(Kind, usize)>; 2],
     others: usize,
     duplicate_queries: usize,
@@ -603,7 +731,7 @@ struct Summary<'a> {
 }
 
 impl<'a> Summary<'a> {
-    fn read(root: &'a Root, calls: &[Receipt<'_>]) -> Self {
+    fn read(root: &'a Root, calls: &[Receipt<'a>]) -> Self {
         let mut summary = Summary::default();
         for (index, &call) in calls.iter().enumerate() {
             match call.success() {
@@ -631,6 +759,11 @@ impl<'a> Summary<'a> {
                         .find(|entry| entry.is_none_or(|(k, _)| k == kind))
                     {
                         slot.get_or_insert((kind, 0)).1 += 1;
+                        match kind {
+                            Kind::ReadAttachment => summary.reads.record(call, kind),
+                            Kind::WriteAttachment => summary.writes.record(call, kind),
+                            _ => {}
+                        }
                     } else {
                         summary.others += 1;
                     }
@@ -658,7 +791,11 @@ impl<'a> Summary<'a> {
     fn label(&self, first: Kind) -> String {
         let mut parts = Vec::with_capacity(4);
         for (kind, n) in self.counts.iter().flatten() {
-            parts.push(kind.completed(*n, first == Kind::Spawn, self.duplicate_queries));
+            parts.push(match kind {
+                Kind::ReadAttachment => self.reads.label(*kind, *n),
+                Kind::WriteAttachment => self.writes.label(*kind, *n),
+                _ => kind.completed(*n, first == Kind::Spawn, self.duplicate_queries),
+            });
         }
         if self.others > 0 {
             parts.push(format!("另有 {} 次操作", self.others));
@@ -675,7 +812,16 @@ impl<'a> Summary<'a> {
 }
 
 pub(super) fn activity_name(name: &str) -> &'static str {
-    Kind::of(name).action()
+    match name {
+        "swarm_post" => "发送团队消息",
+        "swarm_read" => "查看团队消息",
+        "swarm_wait" => "等待成员回复",
+        "submit_problem_map" => "安排分工",
+        "submit_worker_report" => "汇报结果",
+        "submit_verification_verdict" => "提交核验结果",
+        "report_progress" => "更新进展",
+        _ => Kind::of(name).action(),
+    }
 }
 
 pub(super) fn live_status_capsule(key: String, label: &str) -> El {
@@ -706,6 +852,46 @@ pub(super) fn live_status_capsule(key: String, label: &str) -> El {
         ))
 }
 
+fn action_capsule(icon: &'static str, label: &str, expanded: bool) -> El {
+    let t = tokens::tokens();
+    row()
+        .role("button")
+        .label(label)
+        .expanded(expanded)
+        .focusable(true)
+        .items_center()
+        .min_w(0.0)
+        .shrink()
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .radius(tokens::RADIUS_PILL)
+        .fill(t.sidebar_bg)
+        .border(1.0, t.separator)
+        .hover(t.press_overlay)
+        .press(t.press_overlay)
+        .press_scale(motion::PRESS_SCALE)
+        .child(icons::icon(icon, 13.0, t.text_tertiary))
+        .child(
+            text(label)
+                .font(tokens::tabular(TextStyle::new(12.5, 450.0).lh(16.0)))
+                .color(t.text_secondary)
+                .min_w(0.0)
+                .shrink()
+                .truncate()
+                .help_when_truncated(label),
+        )
+        .child(icons::icon(
+            if expanded {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            },
+            12.0,
+            t.text_tertiary,
+        ))
+}
+
 pub(super) fn toggle(icon: &'static str, label: &str, expanded: bool) -> El {
     let t = tokens::tokens();
     row()
@@ -718,7 +904,7 @@ pub(super) fn toggle(icon: &'static str, label: &str, expanded: bool) -> El {
         .shrink()
         .h(26.0)
         .gap(6.0)
-        .radius(6.0)
+        .radius(tokens::RADIUS_SM)
         .hover(t.press_overlay)
         .press(t.press_overlay)
         .press_scale(motion::PRESS_SCALE)
@@ -753,7 +939,7 @@ fn control(label: &str, color: rune::Color, action: impl Fn(&mut Root, &mut Tx) 
         .items_center()
         .gap(3.0)
         .px(3.0)
-        .radius(5.0)
+        .radius(tokens::RADIUS_SM)
         .hover(t.press_overlay)
         .press(t.press_overlay)
         .child(
@@ -798,7 +984,7 @@ fn disclosure_id(group: &str, call: Receipt<'_>, index: usize) -> String {
 
 pub(super) fn group(root: &Root, turn: Option<&str>, calls: Calls<'_>) -> El {
     let items: Vec<Receipt<'_>> = (0..calls.len()).map(|i| calls.at(i)).collect();
-    episode(root, turn, 0, items, Vec::new())
+    episode(root, turn, 0, items)
 }
 
 pub(super) fn episode<'a>(
@@ -806,7 +992,6 @@ pub(super) fn episode<'a>(
     turn: Option<&str>,
     episode_idx: usize,
     calls: Vec<Receipt<'a>>,
-    notes: Vec<&'a str>,
 ) -> El {
     debug_assert!(!calls.is_empty());
     let t = tokens::tokens();
@@ -823,7 +1008,7 @@ pub(super) fn episode<'a>(
     let label = summary.label(first);
     let id = key.clone();
     let mut head = row().w_full().min_w(0.0).gap(6.0).items_center().flex_wrap().child(
-        toggle(summary.running.unwrap_or(first).icon(), &label, expanded)
+        action_capsule(summary.running.unwrap_or(first).icon(), &label, expanded)
             .key(format!("{key}/toggle"))
             .on_press(move |root: &mut Root| flip(root, generation, &id)),
     );
@@ -896,7 +1081,7 @@ pub(super) fn episode<'a>(
         .min_w(0.0)
         .items_center()
         .gap(8.0)
-        .pl(20.0)
+        .pl(12.0)
         .child(
             widgets::caption(&format!("共 {} 次调用", calls.len()))
                 .font(tokens::tabular(tokens::caption())),
@@ -915,19 +1100,49 @@ pub(super) fn episode<'a>(
     let panel = if show_raw {
         raw_calls_view(root, &key, generation, &calls, summary.spawned > 1)
     } else {
-        evidence_view(root, &key, &calls, &notes, summary.spawned > 1)
+        evidence_view(root, &key, &calls, summary.spawned > 1)
     };
 
     body.child(motion::accordion_body(
-        col().w_full().min_w(0.0).gap(4.0).child(toolbar).child(panel),
+        col().w_full().min_w(0.0).gap(6.0).child(toolbar).child(panel),
     ))
+}
+
+// Only structured handler metadata can describe an attachment. Legacy raw
+// previews may be truncated, untrusted or missing the final page boundary.
+fn attachment_detail(call: Receipt<'_>, kind: Kind) -> Option<String> {
+    let meta = call.display_meta()?;
+    let mut parts = Vec::with_capacity(2);
+    if let Some(name) = meta.get("name").and_then(Value::as_str)
+        .and_then(|s| s.rsplit(['/', '\\']).next())
+        .filter(|s| !s.trim().is_empty())
+    {
+        parts.push(name.chars().filter(|c| !c.is_control()).take(240).collect::<String>());
+    }
+    if call.success() == Some(true) {
+        let len = meta.get("byte_len").and_then(Value::as_u64);
+        if kind == Kind::ReadAttachment {
+            if let (Some(start), Some(end)) = (
+                meta.get("byte_offset").and_then(Value::as_u64),
+                meta.get("next_byte_offset").and_then(Value::as_u64),
+            ) {
+                if end > start && len.is_none_or(|total| end <= total) {
+                    parts.push(format!("{start}–{} B", end - 1));
+                } else if end == start {
+                    parts.push("0 B".to_owned());
+                }
+            }
+        } else if let Some(len) = len {
+            parts.push(format!("{len} B"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("  "))
 }
 
 fn evidence_view(
     root: &Root,
     key: &str,
     calls: &[Receipt<'_>],
-    notes: &[&str],
     multiple_work: bool,
 ) -> El {
     let t = tokens::tokens();
@@ -935,27 +1150,9 @@ fn evidence_view(
         .key(format!("{key}/evidence"))
         .w_full()
         .min_w(0.0)
-        .max_h(320.0)
         .gap(8.0)
-        .pl(20.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-
-    // 1. Deduplicated grey interim notes folded from this episode.
-    if !notes.is_empty() {
-        let mut note_col = col().w_full().min_w(0.0).gap(2.0);
-        for (idx, note) in notes.iter().enumerate() {
-            note_col = note_col.child(
-                text((*note).to_owned())
-                    .key(format!("{key}/note-{idx}"))
-                    .font(tokens::caption())
-                    .color(t.text_tertiary)
-                    .wrap_anywhere(),
-            );
-        }
-        wrap = wrap.child(note_col);
-    }
+        .pl(12.0)
+        .py(2.0);
 
     // 2. Query chips (with result counts, top domains, and duplicate badges).
     let chips = collect_query_chips(calls);
@@ -1084,7 +1281,8 @@ fn evidence_view(
         wrap = wrap.child(card_col);
     }
 
-    // 4. Compact non-web step rows (read_file, read_tool_output, shell, spawn_work, etc.).
+    // 3. Compact non-web step rows (read_file, write_attachment, shell, spawn_work, etc.).
+    // Per-call timings (`ms`) live exclusively in the expanded `原始调用` view.
     let other_calls: Vec<(usize, Receipt<'_>)> = calls
         .iter()
         .copied()
@@ -1092,34 +1290,55 @@ fn evidence_view(
         .filter(|(_, c)| !matches!(Kind::of(c.name()), Kind::WebSearch | Kind::WebFetch))
         .collect();
     if !other_calls.is_empty() {
-        let mut step_col = col().w_full().min_w(0.0).gap(2.0);
+        let mut step_col = col().w_full().min_w(0.0).gap(3.0);
         for (idx, call) in other_calls {
             let kind = Kind::of(call.name());
-            let (status, color) = match call.success() {
-                Some(true) => ("完成", t.text_tertiary),
-                Some(false) => ("失败", t.error),
-                None if call.approval(root).is_some() => ("待审批", t.warn),
-                None if matches!(call, Receipt::Stream(_, true)) => ("进行中", t.accent_text),
-                None => ("结果未确认", t.warn),
-            };
+            let attachment = matches!(kind, Kind::ReadAttachment | Kind::WriteAttachment);
             let mut line = row()
                 .key(format!("{key}/ev-step-{idx}"))
                 .w_full()
                 .min_w(0.0)
                 .items_center()
                 .gap(6.0)
-                .h(22.0)
+                .h(24.0)
                 .child(icons::icon(kind.icon(), 12.0, t.text_tertiary))
                 .child(
                     text(kind.action())
                         .font(tokens::caption())
                         .color(t.text_secondary),
-                )
-                .child(widgets::caption(status).color(color));
-            if let Some(ms) = call.duration() {
-                line = line.child(
-                    widgets::caption(&format!("{ms} ms")).font(tokens::tabular(tokens::caption())),
                 );
+            if attachment && let Some(detail) = attachment_detail(call, kind) {
+                line = line.child(
+                    text(&detail)
+                        .key(format!("{key}/attachment-{idx}"))
+                        .font(tokens::tabular(tokens::caption()))
+                        .color(t.text_secondary)
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate_middle()
+                        .help_when_truncated(detail),
+                );
+            }
+            match call.success() {
+                Some(true) if attachment => {
+                    let noop = kind == Kind::WriteAttachment
+                        && call.display_meta().and_then(|m| m.get("changed"))
+                            .and_then(Value::as_bool) == Some(false);
+                    line = line.child(widgets::caption(if noop { "无变化" } else { "完成" }));
+                }
+                Some(true) => {}
+                Some(false) => {
+                    line = line.child(widgets::caption("失败").color(t.error));
+                }
+                None if call.approval(root).is_some() => {
+                    line = line.child(widgets::caption("待审批").color(t.warn));
+                }
+                None if matches!(call, Receipt::Stream(_, true)) => {
+                    line = line.child(widgets::caption("进行中").color(t.accent_text));
+                }
+                None => {
+                    line = line.child(widgets::caption("结果未确认").color(t.warn));
+                }
             }
             if multiple_work && let Some(id) = call.work_id(root) {
                 line = line.child(work_link(root, id));
@@ -1154,7 +1373,7 @@ fn raw_calls_view(
         .w_full()
         .min_w(0.0)
         .gap(2.0)
-        .pl(20.0);
+        .pl(12.0);
     if pages > 1 {
         let page_button = |name: &str, target: Option<usize>| {
             let id = key.to_owned();
@@ -1238,7 +1457,7 @@ fn detail(
             .focusable(true)
             .label(format!("第 {} 项，{kind_label}（{name}），{status}", index + 1))
             .expanded(expanded)
-            .radius(5.0)
+            .radius(tokens::RADIUS_SM)
             .hover(t.press_overlay)
             .press(t.press_overlay)
             .child(icons::icon(

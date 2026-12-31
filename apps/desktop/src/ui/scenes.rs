@@ -112,6 +112,7 @@ fn build(long: bool) -> Preview {
                 tool_name: "web_search".into(),
                 arguments_preview: "{\"query\":\"滞回压缩\"}".into(),
                 output_preview: Some("3 条结果".into()),
+                display_meta: None,
                 success: Some(true),
                 duration_ms: Some(412),
             }],

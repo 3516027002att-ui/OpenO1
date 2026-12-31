@@ -10,15 +10,18 @@ use workdesk::phase_label;
 
 pub(in crate::ui) fn worker_status_label(status: &str) -> &str {
     match status {
-        "queued" => "排队中",
+        "created" | "queued" => "排队中",
+        "waiting_tool" => "等待操作结果",
+        "waiting_parent" => "等待协调",
+        "blocked" => "受阻",
         "running" => "运行中",
         "paused" => "已暂停",
         "waiting_approval" => "等待审批",
         "completed" | "done" => "已完成",
         "failed" | "error" => "失败",
         "cancelled" | "canceled" => "已取消",
-        "interrupted" => "已中断",
-        other => other,
+        "interrupted" | "interrupted_resumable" => "已中断",
+        _ => "状态待确认",
     }
 }
 
@@ -38,18 +41,15 @@ fn usage_row(work: &str, label: &str, amount: u64) -> El {
         ))
 }
 
-/// Light, default-collapsed disclosure inside a Work conversation carrying
-/// metadata and worker controls that previously lived on the standalone
-/// `< 任务详情` inspector page. Never duplicates summary, prompt or error.
-pub(in crate::ui) fn meta_disclosure(root: &Root, work: &WorkRecord, height: f32) -> Option<El> {
+pub(in crate::ui) fn meta_disclosure(
+    root: &Root,
+    work: &WorkRecord,
+    height: f32,
+) -> Option<(El, Option<El>)> {
     let t = tokens::tokens();
     let app = &root.app;
     let view = &app.works;
     let selection = view.selection_generation();
-    let progress = app.works.progress.get(work);
-    let boost = progress
-        .filter(|_| work.execution_tier == Tier::Boost)
-        .and_then(|p| p.boost.as_ref());
     let has_dir = work.workdir.as_deref().is_some_and(|dir| !dir.is_empty());
     let terminal_tools = match work.status {
         WorkStatus::Queued | WorkStatus::Running | WorkStatus::WaitingApproval => None,
@@ -65,8 +65,8 @@ pub(in crate::ui) fn meta_disclosure(root: &Root, work: &WorkRecord, height: f32
     let has_meta = has_dir
         || work.model_override.is_some()
         || work.reasoning_effort.is_some()
-        || progress.is_some()
-        || !view.workers.is_empty()
+        || view.progress.get(work).is_some()
+        || (work.execution_tier != Tier::Swarm && !view.workers.is_empty())
         || !view.plan.is_empty()
         || terminal_tools.is_some()
         || !view.tool_receipts.is_empty()
@@ -80,47 +80,29 @@ pub(in crate::ui) fn meta_disclosure(root: &Root, work: &WorkRecord, height: f32
     }
 
     let open = root.ui.workspace.meta_for == Some(selection);
-    let mut hint_parts: Vec<String> = Vec::new();
-    if let Some(b) = boost {
-        let role = super::progress::role_label(&b.route);
-        if b.round > 0 {
-            hint_parts.push(format!("{role} · 第 {} 轮", b.round));
-        } else {
-            hint_parts.push(role.to_owned());
-        }
-        let gap_count = b
-            .gaps
-            .iter()
-            .filter(|g| !super::progress::is_duplicate_stop_gap(b.repair_reason.as_deref(), g))
-            .count();
-        if gap_count > 0 {
-            hint_parts.push(format!("待解决 {gap_count} 项"));
-        }
-    } else if !view.workers.is_empty() {
-        hint_parts.push(format!("{} 个执行者", view.workers.len()));
-    } else if !view.plan.is_empty() {
-        let completed = view
-            .plan
-            .iter()
-            .filter(|step| step.status == StepStatus::Completed)
-            .count();
-        hint_parts.push(format!("计划 {completed}/{}", view.plan.len()));
-    }
-    let hint = hint_parts.join(" · ");
-    let mut header = row()
+    let header = row()
         .key(format!("work-meta-toggle-{selection}"))
         .role("button")
-        .label(if open { "收起执行详情" } else { "展开执行详情" })
+        .label(if open {
+            "收起执行详情"
+        } else {
+            "展开执行详情"
+        })
         .focusable(true)
         .expanded(open)
-        .w_full()
-        .h(26.0)
-        .px(4.0)
-        .gap(6.0)
+        .h(28.0)
+        .px(tokens::S1)
+        .gap(tokens::S1)
         .items_center()
-        .radius(6.0)
+        .radius(tokens::RADIUS_SM)
         .hover(t.press_overlay)
         .press(t.press_overlay)
+        .focus_ring(2.0, 1.0, t.iris_b)
+        .child(
+            text("执行详情")
+                .font(tokens::caption())
+                .color(t.text_secondary),
+        )
         .child(icons::icon(
             if open {
                 "chevron-down"
@@ -130,48 +112,23 @@ pub(in crate::ui) fn meta_disclosure(root: &Root, work: &WorkRecord, height: f32
             13.0,
             t.text_tertiary,
         ))
-        .child(
-            text("执行详情")
-                .font(tokens::caption())
-                .color(t.text_secondary),
-        );
-    if !hint.is_empty() {
-        header = header.child(
-            widgets::caption(&hint)
-                .min_w(0.0)
-                .shrink()
-                .truncate()
-                .color(t.text_tertiary),
-        );
-    }
-    header = header.on_press(move |root: &mut Root| {
-        if root.app.works.selection_generation() == selection {
-            root.ui.workspace.meta_for = (!open).then_some(selection);
-        }
-    });
-
-    let mut strip = col()
-        .key(format!("work-meta-{selection}"))
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0)
-        .child(header);
+        .on_press(move |root: &mut Root| {
+            if root.app.works.selection_generation() == selection {
+                root.ui.workspace.meta_for = (!open).then_some(selection);
+            }
+        });
     if !open {
-        return Some(strip);
+        return Some((header, None));
     }
 
     let mut body = col()
         .key(format!("work-meta-body-{selection}"))
         .w_full()
         .min_w(0.0)
-        .max_h((height * 0.34).min(260.0).max(80.0))
+        .max_h((height * 0.26).clamp(80.0, 240.0))
         .min_h(0.0)
-        .px(10.0)
-        .py(8.0)
-        .gap(10.0)
-        .radius(10.0)
-        .fill(t.bg.mix(t.text, 0.025))
-        .border(1.0, t.separator)
+        .py(tokens::S2)
+        .gap(tokens::S3)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -208,7 +165,7 @@ pub(in crate::ui) fn meta_disclosure(root: &Root, work: &WorkRecord, height: f32
         );
     }
     body = super::progress::append(body, root, work);
-    if !view.workers.is_empty() {
+    if work.execution_tier != Tier::Swarm && !view.workers.is_empty() {
         body = body.child(widgets::divider()).child(workers(root, work));
     }
     if !view.plan.is_empty() {
@@ -316,15 +273,14 @@ pub(in crate::ui) fn meta_disclosure(root: &Root, work: &WorkRecord, height: f32
             .w_full()
             .gap(6.0)
             .child(widgets::divider())
-            .child(text("公开证据").font(tokens::section()).color(t.text));
+            .child(text("检查记录").font(tokens::section()).color(t.text));
         for item in view.evidence.iter().rev().take(12) {
             evidence = evidence.child(widgets::caption(item).wrap_anywhere());
         }
         body = body.child(evidence);
     }
     body = body.child(crate::ui::editor::work_commands_view(root));
-    strip = strip.child(motion::text_accordion_body(body));
-    Some(strip)
+    Some((header, Some(motion::text_accordion_body(body))))
 }
 
 pub(in crate::ui) fn controls(mut pane: El, root: &Root, work: &WorkRecord) -> El {
@@ -335,28 +291,9 @@ pub(in crate::ui) fn controls(mut pane: El, root: &Root, work: &WorkRecord) -> E
         return pane.child(motion::status_text(widgets::caption("正在处理任务操作…")));
     }
     let mut actions = row().w_full().gap(8.0).items_center().flex_wrap();
-    let pending = workdesk::pending_approval(root, work);
-    if work.status == WorkStatus::WaitingApproval || pending.is_some() {
-        let target = pending.map(|a| format!("approval-{}", a.approval_id));
-        actions = actions.child(widgets::button_tx(
-            "查看审批",
-            widgets::Tone::Secondary,
-            move |root, tx| {
-                if root.app.works.selection_generation() != selection {
-                    return;
-                }
-                crate::ui::shell::show_panel(root, RightTab::Approvals);
-                if let Some(ref key) = target {
-                    tx.scroll_center_in("approvals-tab", key);
-                }
-            },
-        ).key("work-see-approval"));
-    }
-    if app
-        .works
-        .diff
-        .as_ref()
-        .is_some_and(|diff| diff.work_id == work.id && !diff.files.is_empty())
+    if work.status != WorkStatus::Completed
+        && !app.works.review_required(work)
+        && app.works.diff.as_ref().is_some_and(|diff| diff.work_id == work.id && !diff.files.is_empty())
     {
         actions = actions.child(widgets::button(
             "查看更改",
@@ -380,6 +317,11 @@ pub(in crate::ui) fn controls(mut pane: El, root: &Root, work: &WorkRecord) -> E
                 .child(icons::icon("lock", 13.0, tokens::tokens().text_tertiary))
                 .child(widgets::caption("Pro 已锁定，暂时无法恢复此任务。").wrap()),
         );
+    }
+    if work.execution_tier == Tier::Swarm && app.health.as_ref().is_none_or(|h| !h.work_swarm)
+        && matches!(work.status, WorkStatus::Paused | WorkStatus::InterruptedResumable)
+    {
+        pane = pane.child(widgets::caption("请更新本机服务后再恢复 Swarm 任务。").wrap());
     }
     let req = app.works.resume_request();
     let resume = Change::Resume(req.clone());
@@ -579,6 +521,7 @@ fn workers(root: &Root, work: &WorkRecord) -> El {
                                 .key(format!("worker-guidance-{selection}-{id}"))
                                 .label("执行者指令")
                                 .placeholder("向这位执行者补充指令", t.text_tertiary)
+                                .caret_blink(false)
                                 .min_w(0.0)
                                 .grow(1.0)
                                 .h(32.0)

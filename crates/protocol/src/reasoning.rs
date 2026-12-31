@@ -2,7 +2,7 @@
 //! The provider's flag permits specifying an effort. It does not switch off
 //! a model's default reasoning. See docs/MODEL_REASONING.md for sources.
 
-use crate::{ProviderDialect, ReasoningEffort as Effort};
+use crate::{OutputTokenField, ProviderDialect, ReasoningEffort as Effort, TemperaturePolicy};
 use Effort::{High, Low, Max, Medium, Minimal, Off, XHigh};
 
 // Effort is a wire value. Model aliases and snapshot suffixes must never
@@ -88,17 +88,116 @@ enum AutoSampling {
     DashScope { thinking_floor: bool },
 }
 
+/// Strips trailing `/chat/completions` or `/responses` (case-insensitive) and trailing
+/// slashes from a provider `base_url` while preserving query and fragment semantics.
+/// Must run BEFORE `for_endpoint`, `is_opencode_go`, and `build_http_client`.
+#[must_use]
+pub fn normalize_provider_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        let no_slash = trimmed.trim_end_matches('/');
+        let lower = no_slash.to_ascii_lowercase();
+        for suffix in ["/chat/completions", "/responses"] {
+            if lower.ends_with(suffix) {
+                return no_slash[..no_slash.len() - suffix.len()]
+                    .trim_end_matches('/')
+                    .to_string();
+            }
+        }
+        return no_slash.to_string();
+    };
+    let path = parsed.path().trim_end_matches('/').to_string();
+    let lower = path.to_ascii_lowercase();
+    let mut new_path = path.as_str();
+    for suffix in ["/chat/completions", "/responses"] {
+        if lower.ends_with(suffix) {
+            new_path = path[..path.len() - suffix.len()].trim_end_matches('/');
+            break;
+        }
+    }
+    if new_path != parsed.path() {
+        parsed.set_path(new_path);
+    }
+    let mut out = parsed.to_string();
+    if parsed.query().is_none() && parsed.fragment().is_none() {
+        while out.ends_with('/') {
+            out.pop();
+        }
+    }
+    out
+}
+
+/// Joins an endpoint path suffix (e.g. `"/chat/completions"`) onto a normalized
+/// `base_url`, keeping any `?query` and `#fragment` strictly after the path.
+#[must_use]
+pub fn join_endpoint_path(base_url: &str, suffix: &str) -> String {
+    let normalized = normalize_provider_base_url(base_url);
+    let suffix = suffix.trim_start_matches('/');
+    let Ok(mut parsed) = url::Url::parse(&normalized) else {
+        return format!("{}/{suffix}", normalized.trim_end_matches('/'));
+    };
+    let existing = parsed.path().trim_end_matches('/');
+    let joined = if existing.is_empty() {
+        format!("/{suffix}")
+    } else {
+        format!("{existing}/{suffix}")
+    };
+    parsed.set_path(&joined);
+    parsed.into()
+}
+
+/// Returns `true` when `model` clearly belongs to a non-DeepSeek family even if
+/// served behind a gateway whose provider `dialect` is set to `deep_seek`.
+#[must_use]
+pub fn is_obviously_non_deepseek_model(model: &str) -> bool {
+    let requested = model.trim();
+    let tail = requested.rsplit('/').next().unwrap_or_default();
+    let lower = tail.to_ascii_lowercase();
+    let id = without_snapshot(&lower);
+    if id.is_empty() {
+        return false;
+    }
+    if id.contains("deepseek") {
+        return false;
+    }
+    matches!(id, "o1" | "o3" | "o4")
+        || [
+            "muse-",
+            "gpt-",
+            "claude-",
+            "gemini-",
+            "qwen",
+            "o1-",
+            "o3-",
+            "o4-",
+            "llama",
+            "mistral",
+            "command-",
+            "grok",
+            "nova-",
+            "glm-",
+            "kimi-",
+            "moonshot",
+        ]
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+}
+
 impl ProviderDialect {
     /// Model names and URL paths are not authority to send private reasoning.
     /// Non-official gateways require an explicit DeepSeek dialect.
     #[must_use]
     pub fn for_endpoint(self, base_url: &str) -> Self {
+        let normalized = normalize_provider_base_url(base_url);
         if self == Self::OpenAiCompatible
-            && base_url
+            && normalized
                 .as_bytes()
                 .windows(b"deepseek".len())
                 .any(|w| w.eq_ignore_ascii_case(b"deepseek"))
-            && url::Url::parse(base_url).is_ok_and(|url| {
+            && url::Url::parse(&normalized).is_ok_and(|url| {
                 url.scheme() == "https" && url.host_str() == Some("api.deepseek.com")
             })
         {
@@ -126,9 +225,10 @@ impl ModelCapabilities {
         model: &str,
         supports_reasoning: bool,
     ) -> Self {
-        let dialect = dialect.for_endpoint(base_url);
+        let normalized_url = normalize_provider_base_url(base_url);
+        let dialect = dialect.for_endpoint(&normalized_url);
         let responses = dialect == ProviderDialect::OpenAiResponses;
-        let endpoint = url::Url::parse(base_url).ok();
+        let endpoint = url::Url::parse(&normalized_url).ok();
         let host = endpoint.as_ref().and_then(url::Url::host_str);
         let efforts = match (supports_reasoning, dialect, host) {
             (false, _, _) => &[][..],
@@ -179,7 +279,7 @@ impl ModelCapabilities {
             }
             return result;
         }
-        if deepseek || dialect == ProviderDialect::DeepSeek {
+        if deepseek || (dialect == ProviderDialect::DeepSeek && !is_obviously_non_deepseek_model(id)) {
             result.temperature = Temperature::WhenOff;
             if deepseek && !id.starts_with("deepseek-v4.1-") && requested == id {
                 result.auto_sampling = if matches!(
@@ -296,6 +396,31 @@ impl ModelCapabilities {
             }
             _ => {}
         }
+    }
+
+    /// Applies explicit per-model profile overrides for temperature policy and output token field.
+    #[must_use]
+    pub fn with_overrides(
+        mut self,
+        temperature_policy: TemperaturePolicy,
+        output_token_field: OutputTokenField,
+    ) -> Self {
+        match temperature_policy {
+            TemperaturePolicy::Auto => {}
+            TemperaturePolicy::Always => self.temperature = Temperature::Always,
+            TemperaturePolicy::Never => self.temperature = Temperature::Never,
+            TemperaturePolicy::WhenOff => self.temperature = Temperature::WhenOff,
+            TemperaturePolicy::WhenOffOrDefault => {
+                self.temperature = Temperature::WhenOffOrDefault;
+            }
+        }
+        match output_token_field {
+            OutputTokenField::Auto => {}
+            OutputTokenField::MaxTokens => self.output_field = "max_tokens",
+            OutputTokenField::MaxCompletionTokens => self.output_field = "max_completion_tokens",
+            OutputTokenField::MaxOutputTokens => self.output_field = "max_output_tokens",
+        }
+        self
     }
 
     /// Keep an exact wire value or omit it when this API cannot accept it.
@@ -525,6 +650,64 @@ mod tests {
             )
             .efforts,
             OPENAI
+        );
+    }
+
+    #[test]
+    fn normalize_url_and_non_deepseek_guard_preserve_query_and_prevent_bleed() {
+        assert_eq!(
+            normalize_provider_base_url("https://api.example.com/v1/chat/completions/"),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            normalize_provider_base_url("https://api.example.com/v1/responses?api-version=2025"),
+            "https://api.example.com/v1?api-version=2025"
+        );
+        assert_eq!(
+            join_endpoint_path(
+                "https://api.example.com/v1/chat/completions?api-version=2025",
+                "/chat/completions"
+            ),
+            "https://api.example.com/v1/chat/completions?api-version=2025"
+        );
+        assert!(is_obviously_non_deepseek_model("muse-ember-1.1"));
+        assert!(is_obviously_non_deepseek_model("openai/gpt-5.4"));
+        assert!(is_obviously_non_deepseek_model("claude-4-sonnet"));
+        assert!(is_obviously_non_deepseek_model("gemini-2.5-pro"));
+        assert!(is_obviously_non_deepseek_model("qwen4-max"));
+        assert!(!is_obviously_non_deepseek_model("deepseek-flash"));
+        assert!(!is_obviously_non_deepseek_model("deepseek/deepseek-v4-pro"));
+
+        // Non-DeepSeek models behind a gateway with dialect=deep_seek must not inherit WhenOff.
+        let muse = ModelCapabilities::for_model(DeepSeek, "https://gw.example/v1", "muse-ember-1.1", true);
+        assert!(muse.allows_temperature(None));
+        let ds_flash = ModelCapabilities::for_model(DeepSeek, "https://gw.example/v1", "deepseek-flash", true);
+        assert!(!ds_flash.allows_temperature(None));
+        assert!(ds_flash.allows_temperature(Some(Off)));
+        // deepseek-r1 must remain out of the DeepSeek thinking allowlist.
+        assert_eq!(
+            ModelCapabilities::for_model(Chat, "https://api.deepseek.com/v1", "deepseek-r1", true).efforts,
+            OPENAI
+        );
+        assert_eq!(
+            ModelCapabilities::for_model(Chat, "https://gw.example/v1", "deepseek-r1", true).efforts,
+            OPENAI
+        );
+        // Official DeepSeek endpoint with trailing /chat/completions still resolves dialect
+        // and preserves normalized path-sensitive auto sampling capabilities.
+        assert_eq!(
+            Chat.for_endpoint("https://api.deepseek.com/v1/chat/completions"),
+            DeepSeek
+        );
+        let ds_trailing = ModelCapabilities::for_model(
+            Chat,
+            "https://api.deepseek.com/v1/chat/completions",
+            "deepseek-flash",
+            true,
+        );
+        assert_eq!(
+            ds_trailing.sampling_control(Some(High)),
+            Some(SamplingControl::TopP)
         );
     }
 }

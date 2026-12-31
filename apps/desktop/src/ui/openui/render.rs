@@ -1,13 +1,4 @@
 //! Pure Rune component mapper for `openo1-openui` AST/evaluated values.
-//!
-//! Covers layout, display, forms (with all 9 OpenUI validators), controls,
-//! charts (native `rune-kit` `BarChart` vertical/horizontal for single-series bars
-//! and `LineChart`; Rune layout bars for multi-series grouped/stacked `BarChart`;
-//! native `rune::canvas(Shape)` vector plots for `AreaChart` with non-finite gap
-//! splitting, `PieChart` with full-circle polygon handling, `ScatterChart`, and
-//! `RadarChart` with series legend), `AssetImage` (reusing `ui.previews`),
-//! and `openo1-math` extension components (`ProofSummary`, `VerificationBadge`,
-//! `CandidateList`, `EvidenceCard`, `GoalControl`).
 
 use std::f32::consts::{PI, TAU};
 
@@ -16,13 +7,33 @@ use openo1_openui::{
     to_string_js, validate_open_url, validate_value,
 };
 use rune::{Color, El, LineCap, Shape, TextStyle, canvas, col, el, row, text, text_input};
-use rune_kit::{BarChart, LineChart};
+use rune_kit::LineChart;
 
 use crate::app::openui::CanvasSourceNote;
 use crate::ui::openui::{
     CachedDoc, acknowledge_event, event_review, set_state_and_sync, trigger_action,
 };
 use crate::ui::{Root, icons, kit, motion, tokens, widgets};
+
+mod bars;
+mod data;
+pub(super) mod table;
+#[cfg(test)]
+mod tests;
+
+use data::{chart_number, chart_palette, data_section, extract_chart_series};
+
+#[derive(Clone, Copy, Default)]
+struct Nesting {
+    depth: u8,
+    framed: bool,
+}
+
+impl Nesting {
+    fn child(self, framed: bool) -> Self {
+        Self { depth: self.depth + 1, framed: self.framed || framed }
+    }
+}
 
 pub fn render_document(
     root: &Root,
@@ -46,7 +57,7 @@ pub fn render_document(
             node,
             width,
             allow_annotate,
-            0,
+            Nesting::default(),
         ));
     } else if let Some(val) = cached.runtime.root_value() {
         wrap = wrap.child(
@@ -55,34 +66,49 @@ pub fn render_document(
                 .color(t.text)
                 .wrap_anywhere(),
         );
-    } else {
-        wrap = wrap.child(widgets::caption("正在解析 OpenUI 文档…"));
+    } else if cached.runtime.diagnostics.is_empty() {
+        wrap = wrap.child(widgets::caption("正在加载交互内容…"));
     }
 
-    // Surface non-empty deduplicated diagnostics cleanly (errors recover automatically).
     if !cached.runtime.diagnostics.is_empty() {
-        let mut diag_box = col()
-            .key(format!("openui-diags-{doc_id}"))
-            .w_full()
-            .padding(tokens::S2)
-            .gap(4.0)
-            .radius(tokens::RADIUS_SM)
-            .fill(t.sidebar_bg)
-            .border(1.0, t.separator);
-        for (i, d) in cached.runtime.diagnostics.iter().take(4).enumerate() {
-            diag_box = diag_box.child(
-                text(format!("[{}] {}", d.code.as_str(), d.message))
-                    .key(format!("diag-{doc_id}-{i}"))
-                    .font(tokens::caption())
-                    .color(if matches!(d.severity, openo1_openui::Severity::Error) {
-                        t.error
-                    } else {
-                        t.warn
-                    })
-                    .wrap_anywhere(),
-            );
+        let key = format!("openui-diags-{doc_id}");
+        let expanded = root.app.chat.expanded_tool_calls.contains(&key);
+        let notice = if cached.runtime.root_value().is_some() {
+            "部分交互内容可能显示不完整"
+        } else {
+            "暂时无法显示交互内容"
+        };
+        let mut details = col().key(key.clone()).w_full().gap(tokens::S1).child(
+            row().w_full().items_center().gap(tokens::S2)
+                .child(widgets::caption(notice).color(t.warn).min_w(0.0).wrap())
+                .child(widgets::button(
+                    if expanded { "收起详情" } else { "查看技术详情" },
+                    widgets::Tone::Ghost,
+                    move |root| {
+                        let shown = &mut root.app.chat.expanded_tool_calls;
+                        if !shown.remove(&key) {
+                            shown.insert(key.clone());
+                        }
+                    },
+                ).expanded(expanded)),
+        );
+        if expanded {
+            for (i, d) in cached.runtime.diagnostics.iter().take(4).enumerate() {
+                details = details.child(
+                    text(format!("[{}] {}", d.code.as_str(), d.message))
+                        .key(format!("diag-{doc_id}-{i}"))
+                        .font(tokens::caption())
+                        .color(if matches!(d.severity, openo1_openui::Severity::Error) {
+                            t.error
+                        } else {
+                            t.warn
+                        })
+                        .selectable(true)
+                        .wrap_anywhere(),
+                );
+            }
         }
-        wrap = wrap.child(diag_box);
+        wrap = wrap.child(details);
     }
 
     if let Some(shown) = event_review(root, doc_id) {
@@ -98,7 +124,7 @@ pub fn render_document(
 }
 
 fn str_prop(node: &ComponentNode, key: &str) -> Option<String> {
-    node.props.get(key).map(to_string_js).filter(|s| !s.is_empty())
+    node.props.get(key).filter(|v| !v.is_null()).map(to_string_js).filter(|s| !s.is_empty())
 }
 
 fn num_prop(node: &ComponentNode, key: &str, default: f64) -> f64 {
@@ -123,9 +149,9 @@ fn render_component(
     node: &ComponentNode,
     width: f32,
     allow_annotate: bool,
-    depth: usize,
+    nesting: Nesting,
 ) -> El {
-    if depth > 48 {
+    if nesting.depth > 48 {
         return widgets::caption("嵌套层级超过渲染上限");
     }
     let t = tokens::tokens();
@@ -134,28 +160,29 @@ fn render_component(
     let inner = match node.name.as_str() {
         "Stack" => {
             let dir = str_prop(node, "direction").unwrap_or_else(|| "vertical".into());
-            let gap = num_prop(node, "gap", 10.0).clamp(0.0, 48.0) as f32;
+            let gap = num_prop(node, "gap", 12.0).clamp(0.0, 48.0) as f32;
             let mut container = if dir == "horizontal" {
                 row().key(key.clone()).w_full().min_w(0.0).gap(gap).flex_wrap().items_center()
             } else {
                 col().key(key.clone()).w_full().min_w(0.0).gap(gap)
             };
             for ch in children_prop(node) {
-                container = container.child(render_val_child(root, doc_id, cached, ch, width, allow_annotate, depth + 1));
+                container = container.child(render_val_child(root, doc_id, cached, ch, width, allow_annotate, nesting.child(false)));
             }
             container
         }
         "Card" => {
-            let mut c = col()
-                .key(key.clone())
-                .w_full()
-                .min_w(0.0)
-                .padding(tokens::S3)
-                .gap(tokens::S2)
-                .radius(tokens::RADIUS_MD)
-                .fill(t.card)
-                .border(1.0, t.separator)
-                .motion(motion::container());
+            let mut c = col().key(key.clone()).w_full().min_w(0.0).gap(tokens::S3);
+            let content_width = if nesting.framed {
+                width
+            } else {
+                c = c.padding(tokens::S4)
+                    .radius(tokens::RADIUS_LG)
+                    .fill(t.card)
+                    .border(1.0, t.separator)
+                    .motion(motion::container());
+                (width - 2.0 * tokens::S4).max(80.0)
+            };
             if let Some(title) = str_prop(node, "title") {
                 c = c.child(text(title).font(tokens::section()).color(t.text).wrap_anywhere());
             }
@@ -163,7 +190,7 @@ fn render_component(
                 c = c.child(widgets::caption(&sub).wrap_anywhere());
             }
             for ch in children_prop(node) {
-                c = c.child(render_val_child(root, doc_id, cached, ch, (width - 24.0).max(80.0), allow_annotate, depth + 1));
+                c = c.child(render_val_child(root, doc_id, cached, ch, content_width, allow_annotate, nesting.child(true)));
             }
             c
         }
@@ -212,7 +239,7 @@ fn render_component(
             if is_open {
                 let mut body = col().w_full().px(tokens::S3).pb(tokens::S3).gap(tokens::S2);
                 for ch in children_prop(node) {
-                    body = body.child(render_val_child(root, doc_id, cached, ch, (width - 24.0).max(80.0), allow_annotate, depth + 1));
+                    body = body.child(render_val_child(root, doc_id, cached, ch, (width - 24.0).max(80.0), allow_annotate, nesting.child(true)));
                 }
                 wrap = wrap.child(motion::accordion_body(body));
             }
@@ -248,7 +275,7 @@ fn render_component(
                 "error" => (t.diff_del_bg, t.diff_del_fg),
                 "warning" => (t.sidebar_bg, t.warn),
                 "success" => (t.diff_add_bg, t.diff_add_fg),
-                _ => (t.accent_soft, t.text),
+                _ => (t.sidebar_bg, t.text),
             };
             let mut box_el = col()
                 .key(key.clone())
@@ -333,11 +360,8 @@ fn render_component(
             };
             let mut m = col()
                 .key(key.clone())
-                .padding(tokens::S3)
-                .gap(4.0)
-                .radius(tokens::RADIUS_MD)
-                .fill(t.sidebar_bg)
-                .border(1.0, t.separator)
+                .min_w(0.0)
+                .gap(tokens::S1)
                 .child(widgets::caption(&label))
                 .child(value_el);
             if let Some(delta) = str_prop(node, "delta") {
@@ -362,7 +386,7 @@ fn render_component(
             let mut list = col().key(key.clone()).w_full().gap(tokens::S1);
             if let Some(items) = node.props.get("items").and_then(Val::as_array) {
                 for item in items {
-                    list = list.child(render_val_child(root, doc_id, cached, item, width, allow_annotate, depth + 1));
+                    list = list.child(render_val_child(root, doc_id, cached, item, width, allow_annotate, nesting.child(false)));
                 }
             }
             list
@@ -420,7 +444,7 @@ fn render_component(
             }
             wrap
         }
-        "Table" => render_table(&key, node),
+        "Table" => table::render(doc_id, cached, &key, node, width),
         "AssetImage" => render_asset_image(root, &key, node),
         "ImageGallery" => {
             let mut grid = row().key(key.clone()).w_full().gap(tokens::S2).flex_wrap();
@@ -529,7 +553,7 @@ fn render_component(
                 form = form.child(text(title).font(tokens::section()).color(t.text));
             }
             for ch in children_prop(node) {
-                form = form.child(render_val_child(root, doc_id, cached, ch, (width - 24.0).max(80.0), allow_annotate, depth + 1));
+                form = form.child(render_val_child(root, doc_id, cached, ch, (width - 24.0).max(80.0), allow_annotate, nesting.child(true)));
             }
             if let Some(Val::Action(act)) = node.props.get("onSubmit") {
                 let act_c = (**act).clone();
@@ -546,7 +570,7 @@ fn render_component(
             let mut wrap = col().key(key.clone()).w_full().gap(4.0);
             wrap = wrap.child(text(label).font(tokens::caption()).color(t.text_secondary));
             for ch in children_prop(node) {
-                wrap = wrap.child(render_val_child(root, doc_id, cached, ch, width, allow_annotate, depth + 1));
+                wrap = wrap.child(render_val_child(root, doc_id, cached, ch, width, allow_annotate, nesting.child(false)));
             }
             let explicit_err = str_prop(node, "error");
             let rule_err = node.props.get("rules").and_then(|rv| {
@@ -762,8 +786,8 @@ fn render_component(
             bar
         }
         // Charts (`rune-kit` BarChart/LineChart + `rune::canvas(Shape)` vector plots)
-        "BarChart" => render_bar_chart(&key, node, width),
-        "LineChart" => render_line_chart(&key, node),
+        "BarChart" => bars::render(doc_id, cached, &key, node, width),
+        "LineChart" => render_line_chart(doc_id, cached, &key, node),
         "AreaChart" => render_area_chart(&key, node),
         "PieChart" => render_pie_chart(&key, node),
         "ScatterChart" => render_scatter_chart(&key, node),
@@ -774,12 +798,7 @@ fn render_component(
         "CandidateList" => render_candidate_list(&key, node),
         "EvidenceCard" => render_evidence_card(&key, node),
         "GoalControl" => render_goal_control(doc_id, &key, node),
-        other => col()
-            .key(key.clone())
-            .padding(tokens::S2)
-            .radius(tokens::RADIUS_SM)
-            .border(1.0, t.separator)
-            .child(widgets::caption(&format!("未映射组件：{other}"))),
+        _ => widgets::caption("暂不支持显示此内容").key(key.clone()),
     };
 
     if allow_annotate && cached.annotate_mode {
@@ -835,63 +854,15 @@ fn render_val_child(
     val: &Val,
     width: f32,
     allow_annotate: bool,
-    depth: usize,
+    nesting: Nesting,
 ) -> El {
     match val {
-        Val::Component(c) => render_component(root, doc_id, cached, c, width, allow_annotate, depth),
+        Val::Component(c) => render_component(root, doc_id, cached, c, width, allow_annotate, nesting),
         other => text(to_string_js(other))
             .font(tokens::body())
             .color(tokens::tokens().text)
             .wrap_anywhere(),
     }
-}
-
-fn render_table(key: &str, node: &ComponentNode) -> El {
-    let t = tokens::tokens();
-    let mut wrap = col()
-        .key(key.to_owned())
-        .w_full()
-        .radius(tokens::RADIUS_MD)
-        .border(1.0, t.separator)
-        .fill(t.card);
-    if let Some(title) = str_prop(node, "title") {
-        wrap = wrap.child(row().w_full().px(tokens::S3).py(tokens::S2).child(text(title).font(tokens::body()).color(t.text)));
-    }
-    let cols: Vec<(String, String)> = node
-        .props
-        .get("columns")
-        .and_then(Val::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|c| {
-                    let obj = c.as_obj()?;
-                    let k = obj.get("key").or_else(|| obj.get("field")).map(to_string_js)?;
-                    let label = obj.get("label").or_else(|| obj.get("title")).map(to_string_js).unwrap_or_else(|| k.clone());
-                    Some((k, label))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if !cols.is_empty() {
-        let mut hdr = row().w_full().px(tokens::S3).py(6.0).gap(tokens::S2).fill(t.sidebar_bg);
-        for (_, label) in &cols {
-            hdr = hdr.child(text(label.clone()).font(tokens::caption()).color(t.text_secondary).grow(1.0).truncate());
-        }
-        wrap = wrap.child(hdr);
-    }
-    if let Some(rows) = node.props.get("rows").and_then(Val::as_array) {
-        for (i, r) in rows.iter().take(100).enumerate() {
-            if let Some(obj) = r.as_obj() {
-                let mut line = row().key(format!("{key}-r-{i}")).w_full().px(tokens::S3).py(6.0).gap(tokens::S2);
-                for (ck, _) in &cols {
-                    let cell = obj.get(ck).map(to_string_js).unwrap_or_default();
-                    line = line.child(text(cell).font(tokens::caption()).color(t.text).grow(1.0).truncate());
-                }
-                wrap = wrap.child(widgets::divider()).child(line);
-            }
-        }
-    }
-    wrap
 }
 
 fn render_asset_image(root: &Root, key: &str, node: &ComponentNode) -> El {
@@ -912,7 +883,11 @@ fn render_artifact_thumb(root: &Root, key: &str, artifact_id: &str, alt: Option<
         wrap = wrap.child(
             row().gap(tokens::S1).items_center()
                 .child(icons::icon("file", 14.0, t.text_tertiary))
-                .child(widgets::caption(&format!("资源图片 {artifact_id}"))),
+                .child(widgets::caption(if root.ui.preview_loading.contains(artifact_id) {
+                    "图片加载中…"
+                } else {
+                    "暂无图片预览"
+                })),
         );
     }
     if let Some(caption) = alt {
@@ -921,209 +896,19 @@ fn render_artifact_thumb(root: &Root, key: &str, artifact_id: &str, alt: Option<
     wrap
 }
 
-fn chart_palette(idx: usize) -> Color {
-    let t = tokens::tokens();
-    const COLORS: &[[u8; 3]] = &[
-        [59, 130, 246],
-        [16, 185, 129],
-        [245, 158, 11],
-        [239, 68, 68],
-        [139, 92, 246],
-        [6, 182, 212],
-    ];
-    if idx == 0 {
-        return t.accent;
-    }
-    let [r, g, b] = COLORS[idx % COLORS.len()];
-    Color::srgba_u8(r, g, b, 255)
-}
-
-fn extract_chart_series(node: &ComponentNode) -> (Vec<String>, Vec<(String, Vec<f32>)>) {
-    let labels: Vec<String> = node
-        .props
-        .get("labels")
-        .and_then(Val::as_array)
-        .map(|arr| arr.iter().map(to_string_js).collect())
-        .unwrap_or_default();
-
-    if let Some(series_arr) = node.props.get("series").and_then(Val::as_array) {
-        let mut series = Vec::new();
-        for (i, s) in series_arr.iter().enumerate() {
-            if let Some(obj) = s.as_obj() {
-                let name = obj
-                    .get("category")
-                    .or_else(|| obj.get("name"))
-                    .or_else(|| obj.get("label"))
-                    .map(to_string_js)
-                    .unwrap_or_else(|| format!("序列 {}", i + 1));
-                let vals = obj
-                    .get("values")
-                    .or_else(|| obj.get("data"))
-                    .and_then(Val::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|v| {
-                                let n = to_number(v);
-                                if n.is_finite() { n as f32 } else { f32::NAN }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                series.push((name, vals));
-            }
-        }
-        return (labels, series);
-    }
-
-    if let Some(arr) = node.props.get("data").and_then(Val::as_array) {
-        let mut xs = Vec::new();
-        let mut ys = Vec::new();
-        for v in arr {
-            if let Some(obj) = v.as_obj() {
-                let lbl = obj
-                    .get("label")
-                    .or_else(|| obj.get("name"))
-                    .or_else(|| obj.get("x"))
-                    .map(to_string_js)
-                    .unwrap_or_default();
-                let val = obj
-                    .get("value")
-                    .or_else(|| obj.get("y"))
-                    .map(to_number)
-                    .filter(|n| n.is_finite())
-                    .unwrap_or(0.0) as f32;
-                xs.push(lbl);
-                ys.push(val);
-            }
-        }
-        return (if labels.is_empty() { xs } else { labels }, vec![("数值".into(), ys)]);
-    }
-
-    (labels, Vec::new())
-}
-
-fn render_bar_chart(key: &str, node: &ComponentNode, width: f32) -> El {
-    let t = tokens::tokens();
-    let mode = str_prop(node, "mode").unwrap_or_else(|| "vertical".into());
-    let title = str_prop(node, "title");
-    let mut wrap = col()
-        .key(key.to_owned())
-        .w_full()
-        .padding(tokens::S3)
-        .gap(tokens::S2)
-        .radius(tokens::RADIUS_MD)
-        .fill(t.card)
-        .border(1.0, t.separator);
-    if let Some(ref tt) = title {
-        wrap = wrap.child(text(tt.clone()).font(tokens::body()).color(t.text));
-    }
-
-    let (labels, series) = extract_chart_series(node);
-    // Single-series vertical/horizontal bars use native `rune-kit` `BarChart`.
-    if series.len() <= 1 && !matches!(mode.as_str(), "grouped" | "stacked") {
-        let vals = series.first().map(|(_, v)| v.as_slice()).unwrap_or(&[]);
-        let mut chart = BarChart::new(format!("{key}-rk-bar"))
-            .color(t.accent)
-            .height(150.0);
-        if let Some(ref tt) = title {
-            chart = chart.label(tt.clone());
-        }
-        if mode == "horizontal" {
-            chart = chart.horizontal();
-        }
-        for (i, v) in vals.iter().enumerate() {
-            let lbl = labels.get(i).cloned().unwrap_or_else(|| format!("{}", i + 1));
-            chart = chart.bar(lbl, *v);
-        }
-        return wrap.child(chart.build(kit::neutral_kit()));
-    }
-
-    // Multi-series grouped/stacked fallback using Rune layout bars (native `BarChart` is single-series).
-    let count = labels
-        .len()
-        .max(series.iter().map(|(_, vs)| vs.len()).max().unwrap_or(0));
-    let max_val = if mode == "stacked" {
-        (0..count)
-            .map(|i| {
-                series
-                    .iter()
-                    .map(|(_, vs)| vs.get(i).copied().unwrap_or(0.0).max(0.0))
-                    .sum::<f32>()
-            })
-            .fold(1.0_f32, f32::max)
-    } else {
-        series
-            .iter()
-            .flat_map(|(_, vs)| vs.iter().copied())
-            .filter(|v| v.is_finite())
-            .fold(1.0_f32, |acc, v| acc.max(v.max(0.0)))
+fn render_line_chart(doc_id: &str, cached: &CachedDoc, key: &str, node: &ComponentNode) -> El {
+    let wrap = data_section(key, node);
+    let (labels, series) = match extract_chart_series(node) {
+        Ok(data) => data,
+        Err(reason) => return wrap.child(widgets::caption(reason)),
     };
-    let track_w = (width - 130.0).max(80.0);
-    let mut legend = row().w_full().gap(tokens::S2).flex_wrap();
-    for (si, (name, _)) in series.iter().enumerate() {
-        legend = legend.child(
-            row()
-                .gap(4.0)
-                .items_center()
-                .child(el().w(8.0).h(8.0).radius(2.0).fill(chart_palette(si)))
-                .child(widgets::caption(name)),
-        );
-    }
-    wrap = wrap.child(legend);
-    for i in 0..count {
-        let lbl = labels
-            .get(i)
-            .cloned()
-            .unwrap_or_else(|| format!("{}", i + 1));
-        let mut group = if mode == "stacked" {
-            row().w(track_w).h(12.0).radius(4.0).fill(t.sidebar_bg)
-        } else {
-            col().w(track_w).gap(2.0)
-        };
-        for (si, (_, vs)) in series.iter().enumerate() {
-            let v = vs.get(i).copied().unwrap_or(0.0).max(0.0);
-            let w = (track_w * (v / max_val)).max(if v > 0.0 { 2.0 } else { 0.0 });
-            let seg = el()
-                .w(w)
-                .h(if mode == "stacked" { 12.0 } else { 6.0 })
-                .radius(2.0)
-                .fill(chart_palette(si));
-            group = group.child(seg);
-        }
-        wrap = wrap.child(
-            row()
-                .key(format!("{key}-mb-{i}"))
-                .w_full()
-                .gap(tokens::S2)
-                .items_center()
-                .child(text(lbl).font(tokens::caption()).color(t.text_secondary).w(64.0).truncate())
-                .child(group),
-        );
-    }
-    wrap.child(widgets::caption(&format!("多序列柱状图 · {mode}")))
-}
-
-fn render_line_chart(key: &str, node: &ComponentNode) -> El {
-    let t = tokens::tokens();
-    let title = str_prop(node, "title");
-    let mut wrap = col()
-        .key(key.to_owned())
-        .w_full()
-        .padding(tokens::S3)
-        .gap(tokens::S2)
-        .radius(tokens::RADIUS_MD)
-        .fill(t.card)
-        .border(1.0, t.separator);
-    if let Some(ref tt) = title {
-        wrap = wrap.child(text(tt.clone()).font(tokens::body()).color(t.text));
-    }
-    let (labels, series) = extract_chart_series(node);
+    let (hovered, on_hover) = data::hover(doc_id, cached, key);
     let mut chart = LineChart::new(format!("{key}-rk-line"))
+        .label(str_prop(node, "title").unwrap_or_else(|| "折线图".into()))
         .labels(labels)
-        .height(150.0);
-    if let Some(ref tt) = title {
-        chart = chart.label(tt.clone());
-    }
+        .hovered(hovered)
+        .on_hover(on_hover)
+        .height(160.0);
     for (si, (name, vals)) in series.into_iter().enumerate() {
         chart = chart.series_colored(name, vals, chart_palette(si));
     }
@@ -1132,27 +917,36 @@ fn render_line_chart(key: &str, node: &ComponentNode) -> El {
 
 fn render_area_chart(key: &str, node: &ComponentNode) -> El {
     let t = tokens::tokens();
-    let mut wrap = col()
-        .key(key.to_owned())
-        .w_full()
-        .padding(tokens::S3)
-        .gap(tokens::S2)
-        .radius(tokens::RADIUS_MD)
-        .fill(t.card)
-        .border(1.0, t.separator);
-    if let Some(title) = str_prop(node, "title") {
-        wrap = wrap.child(text(title).font(tokens::body()).color(t.text));
+    let mut wrap = data_section(key, node);
+    let (labels, series) = match extract_chart_series(node) {
+        Ok(data) => data,
+        Err(reason) => return wrap.child(widgets::caption(reason)),
+    };
+    let n = labels.len();
+    if series.len() > 1 {
+        wrap = wrap.child(data::legend(&series));
     }
-    let (labels, series) = extract_chart_series(node);
-    let n = series.iter().map(|(_, v)| v.len()).max().unwrap_or(0).max(labels.len());
     let (min_v, max_v) = series
         .iter()
         .flat_map(|(_, vs)| vs.iter().copied())
         .filter(|v| v.is_finite())
-        .fold((0.0_f32, 1.0_f32), |(lo, hi), v| (lo.min(v), hi.max(v)));
-    let span = (max_v - min_v).max(1e-3);
+        .map(f64::from)
+        .fold((0.0_f64, 0.0_f64), |(lo, hi), v| (lo.min(v), hi.max(v)));
     let (vw, vh) = (320.0_f32, 120.0_f32);
-    let mut shape = Shape::new().line([0.0, vh], [vw, vh], 1.0, LineCap::Butt, t.separator);
+    let y_of = |value: f32| {
+        if min_v == max_v {
+            return vh * 0.5;
+        }
+        4.0 + ((max_v - f64::from(value)) / (max_v - min_v)) as f32 * (vh - 8.0)
+    };
+    let zero = y_of(0.0);
+    let mut shape = Shape::new().line(
+        [0.0, zero],
+        [vw, zero],
+        1.0,
+        LineCap::Butt,
+        t.text_secondary,
+    );
     for (si, (_, vs)) in series.iter().enumerate() {
         if vs.is_empty() {
             continue;
@@ -1171,17 +965,33 @@ fn render_area_chart(key: &str, node: &ComponentNode) -> El {
                 .enumerate()
                 .map(|(j, v)| {
                     let i = run_start + j;
-                    let x = if n <= 1 { vw * 0.5 } else { i as f32 / (n - 1) as f32 * vw };
-                    let y = vh - ((*v - min_v) / span) * (vh - 10.0) - 4.0;
+                    let x = if n <= 1 {
+                        vw * 0.5
+                    } else {
+                        i as f32 / (n - 1) as f32 * vw
+                    };
+                    let y = y_of(*v);
                     [x, y]
                 })
                 .collect();
             if pts.len() >= 2 {
-                let mut poly = Vec::with_capacity(pts.len() + 2);
-                poly.push([pts[0][0], vh]);
-                poly.extend_from_slice(&pts);
-                poly.push([pts[pts.len() - 1][0], vh]);
-                shape = shape.fill(poly, color.alpha(color.a * 0.22));
+                // Split at the zero crossing so each fill is a simple polygon.
+                let tint = color.alpha(color.a * 0.18);
+                for pair in pts.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    let (left, right) = ([a[0], zero], [b[0], zero]);
+                    if (a[1] - zero) * (b[1] - zero) < 0.0 {
+                        let cross = [a[0] + (b[0] - a[0]) * (zero - a[1]) / (b[1] - a[1]), zero];
+                        shape = shape
+                            .fill(vec![left, a, cross], tint)
+                            .fill(vec![cross, b, right], tint);
+                    } else if a[1] != zero && b[1] != zero {
+                        shape = shape.fill(vec![left, a, b, right], tint);
+                    } else if a[1] != b[1] {
+                        shape =
+                            shape.fill(vec![left, if a[1] == zero { b } else { a }, right], tint);
+                    }
+                }
                 shape = shape.stroke(pts, 2.0, color);
             } else if let Some(&p) = pts.first() {
                 shape = shape.line(p, [p[0] + 0.01, p[1]], 6.0, LineCap::Round, color);
@@ -1194,7 +1004,9 @@ fn render_area_chart(key: &str, node: &ComponentNode) -> El {
             row()
                 .w_full()
                 .child(widgets::caption(labels.first().map(String::as_str).unwrap_or("")).grow(1.0))
-                .child(widgets::caption(labels.last().map(String::as_str).unwrap_or(""))),
+                .child(widgets::caption(
+                    labels.last().map(String::as_str).unwrap_or(""),
+                )),
         );
     }
     wrap
@@ -1202,77 +1014,68 @@ fn render_area_chart(key: &str, node: &ComponentNode) -> El {
 
 fn render_pie_chart(key: &str, node: &ComponentNode) -> El {
     let t = tokens::tokens();
-    let mut wrap = col()
-        .key(key.to_owned())
-        .w_full()
-        .padding(tokens::S3)
-        .gap(tokens::S2)
-        .radius(tokens::RADIUS_MD)
-        .fill(t.card)
-        .border(1.0, t.separator);
-    if let Some(title) = str_prop(node, "title") {
-        wrap = wrap.child(text(title).font(tokens::body()).color(t.text));
-    }
-    let items: Vec<(String, f64)> = node
+    let wrap = data_section(key, node);
+    let rows = node
         .props
         .get("data")
         .and_then(Val::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| {
-                    let obj = v.as_obj()?;
-                    let lbl = obj.get("label").or_else(|| obj.get("name")).map(to_string_js)?;
-                    let val = obj.get("value").map(to_number).filter(|n| n.is_finite()).unwrap_or(0.0).max(0.0);
-                    Some((lbl, val))
-                })
-                .collect()
-        })
         .unwrap_or_default();
-    let total: f64 = items.iter().map(|(_, v)| *v).sum::<f64>();
+    let mut items = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let Some(obj) = row.as_obj() else {
+            return wrap.child(widgets::caption("饼图需要完整的分类数据"));
+        };
+        let Some(value) = obj
+            .get("value")
+            .and_then(chart_number)
+            .filter(|v| *v >= 0.0)
+        else {
+            return wrap.child(widgets::caption("饼图需要非负数值，正负变化请使用柱状图"));
+        };
+        let label = obj
+            .get("label")
+            .or_else(|| obj.get("name"))
+            .filter(|v| !v.is_null())
+            .map(to_string_js)
+            .unwrap_or_else(|| (i + 1).to_string());
+        items.push((label, value));
+    }
+    let total: f64 = items.iter().map(|(_, v)| *v).sum();
+    if !total.is_finite() || total == 0.0 {
+        return wrap.child(widgets::caption("没有可计算占比的数据"));
+    }
     let mut shape = Shape::new();
     let (cx, cy, r) = (56.0_f32, 56.0_f32, 48.0_f32);
-    if total > 0.0 {
-        let mut angle = -PI / 2.0;
-        for (idx, (_, val)) in items.iter().enumerate() {
-            let sweep = (*val / total) as f32 * TAU;
-            if sweep <= 0.0 {
-                continue;
-            }
-            // Full-circle single slice: emit a strictly simple circle polygon without
-            // center vertex or duplicate seam point for `Shape::fill` ear-clipping.
-            let poly = if sweep >= TAU - 1e-4 {
-                let steps = 48usize;
-                (0..steps)
-                    .map(|s| {
-                        let a = angle + TAU * (s as f32 / steps as f32);
-                        [cx + a.cos() * r, cy + a.sin() * r]
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                let steps = ((sweep / 0.15).ceil() as usize).clamp(4, 48);
-                let mut p = Vec::with_capacity(steps + 2);
-                p.push([cx, cy]);
-                for s in 0..=steps {
-                    let a = angle + sweep * (s as f32 / steps as f32);
-                    p.push([cx + a.cos() * r, cy + a.sin() * r]);
-                }
-                p
-            };
-            shape = shape.fill(poly, chart_palette(idx));
-            angle += sweep;
+    let mut angle = -PI / 2.0;
+    for (idx, (_, val)) in items.iter().enumerate() {
+        let sweep = (*val / total) as f32 * TAU;
+        if sweep <= 0.0 {
+            continue;
         }
-    } else {
-        let steps = 48usize;
-        let ring: Vec<[f32; 2]> = (0..steps)
-            .map(|s| {
-                let a = s as f32 / steps as f32 * TAU;
-                [cx + a.cos() * r, cy + a.sin() * r]
-            })
-            .collect();
-        shape = shape.stroke_with(ring, true, 1.5, LineCap::Round, t.separator);
+        // Full-circle single slice: emit a strictly simple circle polygon without
+        // center vertex or duplicate seam point for `Shape::fill` ear-clipping.
+        let poly = if sweep >= TAU - 1e-4 {
+            let steps = 48usize;
+            (0..steps)
+                .map(|s| {
+                    let a = angle + TAU * (s as f32 / steps as f32);
+                    [cx + a.cos() * r, cy + a.sin() * r]
+                })
+                .collect::<Vec<_>>()
+        } else {
+            let steps = ((sweep / 0.15).ceil() as usize).clamp(4, 48);
+            let mut p = Vec::with_capacity(steps + 2);
+            p.push([cx, cy]);
+            for s in 0..=steps {
+                let a = angle + sweep * (s as f32 / steps as f32);
+                p.push([cx + a.cos() * r, cy + a.sin() * r]);
+            }
+            p
+        };
+        shape = shape.fill(poly, chart_palette(idx));
+        angle += sweep;
     }
     let mut legend = col().grow(1.0).min_w(0.0).gap(4.0);
-    let denom = total.max(1.0);
     for (idx, (lbl, val)) in items.iter().enumerate() {
         legend = legend.child(
             row()
@@ -1280,8 +1083,14 @@ fn render_pie_chart(key: &str, node: &ComponentNode) -> El {
                 .gap(tokens::S2)
                 .items_center()
                 .child(el().w(8.0).h(8.0).radius(4.0).fill(chart_palette(idx)))
-                .child(text(lbl.clone()).font(tokens::caption()).color(t.text).grow(1.0).truncate())
-                .child(widgets::mono(&format!("{:.1}%", val / denom * 100.0))),
+                .child(
+                    text(lbl.clone())
+                        .font(tokens::caption())
+                        .color(t.text)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(widgets::mono(&format!("{:.1}%", val / total * 100.0))),
         );
     }
     wrap.child(
@@ -1296,16 +1105,8 @@ fn render_pie_chart(key: &str, node: &ComponentNode) -> El {
 
 fn render_scatter_chart(key: &str, node: &ComponentNode) -> El {
     let t = tokens::tokens();
-    let mut wrap = col()
-        .key(key.to_owned())
-        .w_full()
-        .padding(tokens::S3)
-        .gap(tokens::S2)
-        .radius(tokens::RADIUS_MD)
-        .fill(t.card)
-        .border(1.0, t.separator);
-    wrap = wrap.child(text(str_prop(node, "title").unwrap_or_else(|| "散点图".into())).font(tokens::body()).color(t.text));
-    let pts: Vec<(f32, f32)> = node
+    let wrap = data_section(key, node);
+    let pts: Vec<(f64, f64)> = node
         .props
         .get("data")
         .and_then(Val::as_array)
@@ -1313,37 +1114,52 @@ fn render_scatter_chart(key: &str, node: &ComponentNode) -> El {
             arr.iter()
                 .filter_map(|v| {
                     let obj = v.as_obj()?;
-                    let x = obj.get("x").map(to_number).filter(|n| n.is_finite())? as f32;
-                    let y = obj.get("y").map(to_number).filter(|n| n.is_finite())? as f32;
+                    let x = obj.get("x").and_then(chart_number)?;
+                    let y = obj.get("y").and_then(chart_number)?;
                     Some((x, y))
                 })
                 .collect()
         })
         .unwrap_or_default();
+    if pts.is_empty() {
+        return wrap.child(widgets::caption("暂无有效的坐标数据"));
+    }
     let (vw, vh, pad) = (320.0_f32, 130.0_f32, 12.0_f32);
     let mut shape = Shape::new()
         .line([pad, pad], [pad, vh - pad], 1.0, LineCap::Butt, t.separator)
-        .line([pad, vh - pad], [vw - pad, vh - pad], 1.0, LineCap::Butt, t.separator);
-    if !pts.is_empty() {
-        let (x_min, x_max) = pts.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), (x, _)| (a.min(*x), b.max(*x)));
-        let (y_min, y_max) = pts.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), (_, y)| (a.min(*y), b.max(*y)));
-        let x_flat = (x_max - x_min).abs() < 1e-6;
-        let y_flat = (y_max - y_min).abs() < 1e-6;
-        let x_span = (x_max - x_min).max(1e-3);
-        let y_span = (y_max - y_min).max(1e-3);
-        for (x, y) in &pts {
-            let px = if x_flat {
-                vw * 0.5
-            } else {
-                pad + ((x - x_min) / x_span) * (vw - 2.0 * pad)
-            };
-            let py = if y_flat {
-                vh * 0.5
-            } else {
-                (vh - pad) - ((y - y_min) / y_span) * (vh - 2.0 * pad)
-            };
-            shape = shape.line([px, py], [px + 0.01, py], 6.0, LineCap::Round, t.accent);
-        }
+        .line(
+            [pad, vh - pad],
+            [vw - pad, vh - pad],
+            1.0,
+            LineCap::Butt,
+            t.separator,
+        );
+    let (x_min, x_max) = pts
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (x, _)| {
+            (a.min(*x), b.max(*x))
+        });
+    let (y_min, y_max) = pts
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (_, y)| {
+            (a.min(*y), b.max(*y))
+        });
+    let x_flat = x_max == x_min;
+    let y_flat = y_min == y_max;
+    let x_span = x_max - x_min;
+    let y_span = y_max - y_min;
+    for (x, y) in &pts {
+        let px = if x_flat {
+            vw * 0.5
+        } else {
+            pad + ((x - x_min) / x_span) as f32 * (vw - 2.0 * pad)
+        };
+        let py = if y_flat {
+            vh * 0.5
+        } else {
+            (vh - pad) - ((y - y_min) / y_span) as f32 * (vh - 2.0 * pad)
+        };
+        shape = shape.line([px, py], [px + 0.01, py], 6.0, LineCap::Round, t.accent);
     }
     wrap.child(canvas(shape.view_box(vw, vh)).w_full().h(130.0))
         .child(widgets::caption(&format!("共 {} 个数据点", pts.len())))
@@ -1351,54 +1167,59 @@ fn render_scatter_chart(key: &str, node: &ComponentNode) -> El {
 
 fn render_radar_chart(key: &str, node: &ComponentNode) -> El {
     let t = tokens::tokens();
-    let mut wrap = col()
-        .key(key.to_owned())
-        .w_full()
-        .padding(tokens::S3)
-        .gap(tokens::S2)
-        .radius(tokens::RADIUS_MD)
-        .fill(t.card)
-        .border(1.0, t.separator);
-    wrap = wrap.child(text(str_prop(node, "title").unwrap_or_else(|| "雷达图".into())).font(tokens::body()).color(t.text));
-    let (labels, series) = extract_chart_series(node);
-    let axes = labels
-        .len()
-        .max(series.first().map_or(0, |(_, vs)| vs.len()));
+    let wrap = data_section(key, node);
+    let (labels, series) = match extract_chart_series(node) {
+        Ok(data) => data,
+        Err(reason) => return wrap.child(widgets::caption(reason)),
+    };
+    let axes = labels.len();
     let (cx, cy, r) = (80.0_f32, 72.0_f32, 54.0_f32);
-    let mut shape = Shape::new();
-    if axes >= 3 {
-        let max_v = series
+    if axes < 3
+        || series
             .iter()
-            .flat_map(|(_, vs)| vs.iter().copied())
-            .filter(|v| v.is_finite())
-            .fold(1.0_f32, f32::max);
-        for ring in [0.33_f32, 0.66, 1.0] {
-            let mut poly = Vec::with_capacity(axes + 1);
-            for i in 0..=axes {
-                let a = -PI / 2.0 + (i % axes) as f32 / axes as f32 * TAU;
-                poly.push([cx + a.cos() * r * ring, cy + a.sin() * r * ring]);
-            }
-            shape = shape.stroke(poly, 1.0, t.separator);
+            .flat_map(|(_, values)| values)
+            .any(|v| !v.is_finite() || *v < 0.0)
+    {
+        return wrap.child(widgets::caption(
+            "雷达图需要至少三个维度，每个维度都应提供非负数值",
+        ));
+    }
+    let mut shape = Shape::new();
+    let max_v = series
+        .iter()
+        .flat_map(|(_, vs)| vs.iter().copied())
+        .fold(0.0_f32, f32::max);
+    for ring in [0.33_f32, 0.66, 1.0] {
+        let mut poly = Vec::with_capacity(axes + 1);
+        for i in 0..=axes {
+            let a = -PI / 2.0 + (i % axes) as f32 / axes as f32 * TAU;
+            poly.push([cx + a.cos() * r * ring, cy + a.sin() * r * ring]);
         }
-        for i in 0..axes {
+        shape = shape.stroke(poly, 1.0, t.separator);
+    }
+    for i in 0..axes {
+        let a = -PI / 2.0 + i as f32 / axes as f32 * TAU;
+        shape = shape.line(
+            [cx, cy],
+            [cx + a.cos() * r, cy + a.sin() * r],
+            1.0,
+            LineCap::Butt,
+            t.separator,
+        );
+    }
+    for (si, (_, vs)) in series.iter().enumerate() {
+        let mut poly = Vec::with_capacity(axes + 1);
+        for (i, &value) in vs.iter().enumerate() {
+            let frac = if max_v == 0.0 { 0.0 } else { value / max_v };
             let a = -PI / 2.0 + i as f32 / axes as f32 * TAU;
-            shape = shape.line([cx, cy], [cx + a.cos() * r, cy + a.sin() * r], 1.0, LineCap::Butt, t.separator);
+            poly.push([cx + a.cos() * r * frac, cy + a.sin() * r * frac]);
         }
-        for (si, (_, vs)) in series.iter().enumerate() {
-            let mut poly = Vec::with_capacity(axes + 1);
-            for i in 0..axes {
-                let v = vs.get(i).copied().unwrap_or(0.0).max(0.0);
-                let frac = (v / max_v).clamp(0.0, 1.0);
-                let a = -PI / 2.0 + i as f32 / axes as f32 * TAU;
-                poly.push([cx + a.cos() * r * frac, cy + a.sin() * r * frac]);
-            }
-            let color = chart_palette(si);
-            shape = shape.fill(poly.clone(), color.alpha(color.a * 0.22));
-            if let Some(&first) = poly.first() {
-                poly.push(first);
-            }
-            shape = shape.stroke(poly, 2.0, color);
+        let color = chart_palette(si);
+        shape = shape.fill(poly.clone(), color.alpha(color.a * 0.22));
+        if let Some(&first) = poly.first() {
+            poly.push(first);
         }
+        shape = shape.stroke(poly, 2.0, color);
     }
     let mut legend = col().grow(1.0).min_w(0.0).gap(4.0);
     for (si, (name, _)) in series.iter().enumerate() {
@@ -1408,7 +1229,13 @@ fn render_radar_chart(key: &str, node: &ComponentNode) -> El {
                 .gap(tokens::S1)
                 .items_center()
                 .child(el().w(8.0).h(8.0).radius(2.0).fill(chart_palette(si)))
-                .child(text(name.clone()).font(tokens::caption()).color(t.text).grow(1.0).truncate()),
+                .child(
+                    text(name.clone())
+                        .font(tokens::caption())
+                        .color(t.text)
+                        .grow(1.0)
+                        .truncate(),
+                ),
         );
     }
     legend = legend.child(widgets::caption(&format!("{axes} 个维度")));

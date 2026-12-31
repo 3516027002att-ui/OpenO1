@@ -115,9 +115,17 @@ pub enum Screen {
     Chat,
     Work,
     Library,
-    Memory,
-    Models,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(all(debug_assertions, feature = "dev-reload"), derive(serde::Serialize, serde::Deserialize))]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Models,
+    Memory,
+    Shortcuts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -134,6 +142,7 @@ pub enum RightTab {
 #[derive(Debug, Clone, Default)]
 pub struct Nav {
     pub screen: Screen,
+    pub settings_tab: SettingsTab,
     pub temporary: bool,
     pub temporary_serial: u64,
     pub temporary_reference_memory: bool,
@@ -178,6 +187,17 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct PanelWidths {
+    pub tasks: Option<u16>,
+    pub task_detail: Option<u16>,
+    pub approvals: Option<u16>,
+    pub diff: Option<u16>,
+    pub editor: Option<u16>,
+    pub canvas: Option<u16>,
+}
+
 /// Device defaults only. OS overrides, navigation, conversation IDs and
 /// draft contents never enter the preference file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -191,8 +211,9 @@ pub struct DisplayPreferences {
     pub auto_normalize_period: bool,
     /// Logical pixels. None keeps the default width, including legacy files.
     pub sidebar_width: Option<u16>,
-    /// Preferred docked width. Narrow windows never overwrite this value.
+    /// The previous shared width is expanded into individual preferences on first edit.
     pub right_panel_width: Option<u16>,
+    pub right_panel_widths: PanelWidths,
     /// True when the docked inspector sits between the sidebar and the conversation stage.
     pub panel_swapped: bool,
     pub send_key: SendKey,
@@ -233,6 +254,7 @@ impl Default for DisplayPreferences {
             auto_normalize_period: true,
             sidebar_width: None,
             right_panel_width: None,
+            right_panel_widths: PanelWidths::default(),
             panel_swapped: false,
             send_key: SendKey::default(),
             token_display: TokenDisplay::default(),
@@ -250,6 +272,32 @@ impl Default for DisplayPreferences {
 }
 
 impl DisplayPreferences {
+    pub(crate) fn panel_widths(&self) -> PanelWidths {
+        if let Some(width) = self.right_panel_width
+            && self.right_panel_widths == PanelWidths::default()
+        {
+            let width = Some(width);
+            PanelWidths {
+                tasks: width,
+                task_detail: width,
+                approvals: width,
+                diff: width,
+                editor: width,
+                canvas: width,
+            }
+        } else {
+            self.right_panel_widths
+        }
+    }
+
+    pub(crate) fn reset_panel_widths(&mut self) -> bool {
+        let changed = self.panel_widths() != PanelWidths::default() || self.panel_swapped;
+        self.right_panel_width = None;
+        self.right_panel_widths = PanelWidths::default();
+        self.panel_swapped = false;
+        changed
+    }
+
     /// Only defaults for new drafts may fall back. Historical tasks keep their
     /// real tier, and an explicit request for a locked tier must be rejected.
     pub(crate) fn new_work_tier(tier: OrchestrationProfileKind) -> OrchestrationProfileKind {
@@ -338,6 +386,13 @@ pub struct Prefs {
     pub expanded_thinking: HashSet<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryAction {
+    More,
+    Rename,
+    ConfirmDelete,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LibraryState {
     pub items: Vec<crate::api::dto::ArtifactMetadata>,
@@ -354,8 +409,8 @@ pub struct LibraryState {
     pub query: String,
     pub generation: u64,
     pub updating: HashSet<String>,
-    pub confirm_delete: Option<String>,
-    pub renaming: Option<String>,
+    pub action: Option<(String, LibraryAction)>,
+    pub usage_open: bool,
 }
 
 /// Chronological segment inside a streaming or stopped assistant turn.
@@ -432,6 +487,7 @@ pub struct ToolCallView {
     pub tool_name: String,
     pub arguments_preview: String,
     pub output_preview: Option<String>,
+    pub display_meta: Option<Box<Value>>,
     pub success: Option<bool>,
     pub duration_ms: Option<u64>,
 }
@@ -752,6 +808,7 @@ pub struct ModelsView {
     pub bindings_ready: bool,
     pub providers: Vec<ModelProviderView>,
     pub bindings: Vec<ModelBinding>,
+    pub resolved_bindings: Vec<crate::api::dto::ResolvedBindingInfo>,
     pub settings: BTreeMap<String, Value>,
     pub test_results: BTreeMap<String, ProviderTestResult>,
     pub loading: bool,
@@ -865,6 +922,7 @@ pub(crate) struct ChatRequest {
 pub struct RevertGroup {
     pub id: String,
     pub count: u64,
+    pub cancelled_count: usize,
 }
 
 /// Park the original request with its editor, even when a branch changes.
@@ -910,6 +968,8 @@ pub struct AppState {
     pub chat_list_generation: u64,
     pub create_generation: u64,
     pub approvals_generation: u64,
+    /// Monotonic hint bumped when a potentially disk-mutating tool finishes or a turn completes.
+    pub disk_change_epoch: u64,
     pub approvals_stale: bool,
     pub approval_list_in_flight: bool,
     pub(super) approval_read: super::approvals::ApprovalRead,
@@ -985,8 +1045,8 @@ impl AppState {
         self.library.next_before_ts_ms = None;
         self.library.next_before_id = None;
         self.library.updating.clear();
-        self.library.confirm_delete = None;
-        self.library.renaming = None;
+        self.library.action = None;
+        self.library.usage_open = false;
         self.library.generation = self.library.generation.wrapping_add(1);
     }
 

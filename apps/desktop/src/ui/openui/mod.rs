@@ -58,6 +58,8 @@ pub struct CachedDoc {
     pub query_in_flight: HashSet<String>,
     pub collapsed: HashSet<String>,
     pub active_tabs: HashMap<String, String>,
+    tables: render::table::Cache,
+    chart_hover: Option<(String, usize)>,
     pub last_used: u64,
 }
 
@@ -82,6 +84,8 @@ impl CachedDoc {
             query_in_flight: HashSet::new(),
             collapsed: HashSet::new(),
             active_tabs: HashMap::new(),
+            tables: Default::default(),
+            chart_hover: None,
             last_used: 0,
         }
     }
@@ -94,6 +98,8 @@ impl CachedDoc {
         let next_hash = slice_hash(&dto.source_text);
         if self.source_hash != next_hash {
             self.source_hash = next_hash;
+            self.tables.clear();
+            self.chart_hover = None;
             self.runtime.set_source(&dto.source_text);
         }
         let dto_source_rev = dto.effective_source_revision();
@@ -135,6 +141,8 @@ impl CachedDoc {
                 self.runtime.finish();
             }
         } else {
+            self.tables.clear();
+            self.chart_hover = None;
             self.runtime.parser = openo1_openui::StreamParser::new(ParseMode::OpenUiOnly);
             self.runtime.parser.set_implicit_close_on_eof(true);
             if finished {
@@ -258,6 +266,14 @@ fn collect_input_nodes(
     }
 }
 
+#[derive(Default, PartialEq)]
+enum ListStatus {
+    #[default]
+    Idle,
+    Loading,
+    Failed,
+}
+
 #[derive(Default)]
 pub struct OpenUiCache {
     pub docs: HashMap<String, CachedDoc>,
@@ -269,10 +285,8 @@ pub struct OpenUiCache {
     /// Monotonic LRU clock shared by `inline_docs` so eviction drops oldest blocks
     /// and their `inline_inputs` entries together.
     pub inline_clock: AtomicU64,
-    /// Tracks `(screen_owner_key)` already listed via REST so switching chats/works
-    /// hydrates persisted `openui_documents` exactly once per navigation.
-    pub listed_owner: Option<String>,
-    pub fetching_list: bool,
+    listed_owner: Option<(u64, String)>,
+    list_status: ListStatus,
     pub patch_in_flight: HashSet<String>,
     pub state_sync_in_flight: HashSet<String>,
     pub pending_state_sync: HashSet<String>,
@@ -416,7 +430,7 @@ pub(crate) fn daemon_port(root: &Root) -> Option<u16> {
 
 /// Returns true if a message node should bypass `rune::memo` and use OpenUI rendering.
 pub fn node_has_openui(root: &Root, node_id: &str, content_text: &str) -> bool {
-    !root.app.openui.node_documents(node_id).is_empty()
+    root.app.openui.by_node.contains_key(node_id)
         || content_text.contains("```openui")
         || content_text.contains("]]>openui:")
 }
@@ -425,6 +439,58 @@ pub fn node_has_openui(root: &Root, node_id: &str, content_text: &str) -> bool {
 /// `live_row` disables `animate_tail` character reveal during DSL streaming.
 pub fn text_has_openui(content: &str) -> bool {
     content.contains("```openui") || content.contains("]]>openui:")
+}
+
+fn current_owner(root: &Root) -> Option<String> {
+    match root.app.nav.screen {
+        Screen::Chat => root.app.chat.chat_id.as_ref().map(|id| {
+            format!(
+                "chat:{id}:{}",
+                root.app.chat.branch_id.as_deref().unwrap_or("")
+            )
+        }),
+        Screen::Work => root
+            .app
+            .works
+            .selected
+            .as_ref()
+            .map(|id| format!("work:{id}")),
+        _ => None,
+    }
+}
+
+pub(super) fn retry_missing(root: &Root, node_id: &str) -> Option<El> {
+    use crate::ui::widgets;
+    let cache = &root.ui.openui;
+    if cache.list_status != ListStatus::Failed || root.app.openui.by_node.contains_key(node_id) {
+        return None;
+    }
+    let owner = cache.listed_owner.clone()?;
+    if owner.0 != root.app.conn.daemon_generation || Some(&owner.1) != current_owner(root).as_ref()
+    {
+        return None;
+    }
+    Some(
+        rune::row()
+            .w_full()
+            .items_center()
+            .gap(tokens::S2)
+            .child(widgets::caption("交互内容未能加载").color(tokens::tokens().warn))
+            .child(
+                widgets::button_tx("重试", widgets::Tone::Ghost, move |root, tx| {
+                    if root.ui.openui.list_status == ListStatus::Failed
+                        && root.ui.openui.listed_owner.as_ref() == Some(&owner)
+                        && root.app.conn.daemon_generation == owner.0
+                        && current_owner(root).as_ref() == Some(&owner.1)
+                    {
+                        root.ui.openui.listed_owner = None;
+                        root.ui.openui.list_status = ListStatus::Idle;
+                        tx.request_poll();
+                    }
+                })
+                .key(format!("openui-list-retry-{node_id}")),
+            ),
+    )
 }
 
 /// Synchronizes persisted OpenUI documents & dispatches pending read-only `Query` RPCs
@@ -439,33 +505,21 @@ pub fn poll(root: &mut Root, _tx: &mut Tx) -> bool {
     };
 
     // 1. Hydrate document list when switching active Chat or Work.
-    let owner_key = match root.app.nav.screen {
-        Screen::Chat => root
-            .app
-            .chat
-            .chat_id
-            .as_ref()
-            .map(|id| format!("chat:{id}:{}", root.app.chat.branch_id.as_deref().unwrap_or(""))),
-        Screen::Work => root
-            .app
-            .works
-            .selected
-            .as_ref()
-            .map(|id| format!("work:{id}")),
-        _ => None,
-    };
+    let owner_key = current_owner(root);
     root.app.openui.set_active_owner(owner_key.clone());
-    if owner_key != root.ui.openui.listed_owner && !root.ui.openui.fetching_list {
-        root.ui.openui.listed_owner = owner_key.clone();
-        if let Some(key) = owner_key {
-            let expected_key = key.clone();
+    let daemon = root.app.conn.daemon_generation;
+    let target = owner_key.map(|key| (daemon, key));
+    if root.ui.openui.list_status != ListStatus::Loading && root.ui.openui.listed_owner != target {
+        root.ui.openui.listed_owner = target.clone();
+        root.ui.openui.list_status = ListStatus::Idle;
+        if let Some((_, key)) = target {
             let chat_id = root.app.chat.chat_id.clone();
             let branch_id = root.app.chat.branch_id.clone();
             let work_id = root.app.works.selected.clone();
             let handle_c = handle.clone();
             let client_c = client.clone();
-            root.ui.openui.fetching_list = true;
-            let _ = rune::task::spawn("openui-list", move || {
+            root.ui.openui.list_status = ListStatus::Loading;
+            let request = rune::task::spawn("openui-list", move || {
                 let res = if key.starts_with("chat:") {
                     if let Some(cid) = chat_id.as_deref() {
                         api::list_chat_documents(&client_c, cid, branch_id.as_deref())
@@ -478,25 +532,30 @@ pub fn poll(root: &mut Root, _tx: &mut Tx) -> bool {
                     Ok(Vec::new())
                 };
                 handle_c.update(move |root, tx| {
-                    root.ui.openui.fetching_list = false;
-                    // Drop late responses after the user switched away.
-                    if root.ui.openui.listed_owner.as_deref() != Some(expected_key.as_str()) {
+                    root.ui.openui.list_status = ListStatus::Idle;
+                    if root.app.conn.daemon_generation != daemon || current_owner(root).as_ref() != Some(&key) {
+                        root.ui.openui.listed_owner = None;
                         tx.request_poll();
                         return;
                     }
-                    if let Ok(docs) = res {
-                        for dto in docs {
-                            let id = dto.doc_id.clone();
-                            root.app.openui.upsert(dto);
-                            if let Some(saved) = root.app.openui.documents.get(&id).cloned() {
-                                let port = daemon_port(root);
-                                root.ui.openui.ensure_doc(&id, &saved, port);
-                            }
+                    let Ok(docs) = res else {
+                        root.ui.openui.list_status = ListStatus::Failed;
+                        return;
+                    };
+                    let port = daemon_port(root);
+                    for dto in docs {
+                        let id = dto.doc_id.clone();
+                        root.app.openui.upsert(dto);
+                        if let Some(saved) = root.app.openui.documents.get(&id) {
+                            root.ui.openui.ensure_doc(&id, saved, port);
                         }
-                        tx.request_poll();
                     }
+                    tx.request_poll();
                 });
             });
+            if request.is_err() {
+                root.ui.openui.list_status = ListStatus::Failed;
+            }
             changed = true;
         }
     }

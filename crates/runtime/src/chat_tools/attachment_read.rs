@@ -191,9 +191,11 @@ impl ToolHandler for ReadAttachmentTool {
                 .map_err(|e| ToolError::RespondToModel(format!("序列化失败: {e}")))?,
             json!({
                 "ref_id": ref_id,
+                "name": name,
                 "byte_len": total_len,
+                "byte_offset": args.byte_offset,
                 "eof": eof,
-                "next_byte_offset": next_offset,
+                "next_byte_offset": args.byte_offset.saturating_add(content.len() as u64),
             }),
         ))
     }

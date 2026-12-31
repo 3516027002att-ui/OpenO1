@@ -1,13 +1,17 @@
 use std::collections::BTreeMap;
 
+use openo1_protocol::AuthMode;
 use openo1_protocol::BudgetMode;
 use openo1_protocol::CapabilityPolicy;
 use openo1_protocol::ContentItem;
 use openo1_protocol::DaemonEventEnvelope;
 use openo1_protocol::OrchestrationProfileKind;
+use openo1_protocol::OutputTokenField;
 use openo1_protocol::PermissionTier;
 use openo1_protocol::ProviderDialect;
 use openo1_protocol::ReasoningEffort;
+use openo1_protocol::ReasoningReplayMode;
+use openo1_protocol::TemperaturePolicy;
 use openo1_protocol::TokenUsage;
 use openo1_protocol::WorkModelSelection;
 use serde::Deserialize;
@@ -127,6 +131,84 @@ impl From<ProviderDialect> for StoredProviderDialect {
     }
 }
 
+/// Safe public view of per-model overrides stored in `model_profiles`.
+/// NEVER carries plaintext API keys — only `has_override_api_key` and `override_api_key_hint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProfileView {
+    pub provider_id: String,
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_base_url: Option<String>,
+    pub has_override_api_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_api_key_hint: Option<String>,
+    /// `None` inherits provider `extra_headers`; `Some(map)` replaces them (empty map clears).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_extra_headers: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<AuthMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect_override: Option<ProviderDialect>,
+    #[serde(default)]
+    pub reasoning_replay_mode: ReasoningReplayMode,
+    #[serde(default)]
+    pub temperature_policy: TemperaturePolicy,
+    #[serde(default)]
+    pub output_token_field: OutputTokenField,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    /// Reserved placeholder field only; native PDF/binary document passthrough is not implemented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_documents: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tool_role_images: Option<bool>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub updated_at_ms: u64,
+}
+
+/// Input payload for `PUT /v1/models/providers/{id}/models/{model_id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertModelProfile {
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    pub display_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    pub override_base_url: Option<Option<String>>,
+    /// `None` preserves existing key; `Some("")` clears key; `Some(k)` encrypts via DPAPI.
+    /// Changing `override_base_url` requires explicitly re-entering or clearing `override_api_key`.
+    #[serde(default)]
+    pub override_api_key: Option<String>,
+    /// `None` preserves existing override; `Some(None)` inherits provider headers; `Some(Some(map))` sets override.
+    /// Changing `override_base_url` requires explicitly re-entering or clearing non-empty headers.
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    pub override_extra_headers: Option<Option<BTreeMap<String, String>>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    pub auth_mode: Option<Option<AuthMode>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    pub dialect_override: Option<Option<ProviderDialect>>,
+    #[serde(default)]
+    pub reasoning_replay_mode: Option<ReasoningReplayMode>,
+    #[serde(default)]
+    pub temperature_policy: Option<TemperaturePolicy>,
+    #[serde(default)]
+    pub output_token_field: Option<OutputTokenField>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    pub supports_vision: Option<Option<bool>>,
+    /// Reserved placeholder field only; native PDF/binary document passthrough is not implemented.
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    pub supports_documents: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    pub supports_reasoning: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    pub supports_tool_role_images: Option<Option<bool>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
 /// Safe public view of a configured model/search provider.
 ///
 /// By construction, this struct NEVER carries plaintext API keys — only `has_api_key` and
@@ -137,6 +219,8 @@ pub struct ModelProviderView {
     pub name: String,
     pub kind: ModelProviderKind,
     pub dialect: StoredProviderDialect,
+    #[serde(default)]
+    pub auth_mode: AuthMode,
     pub base_url: String,
     pub default_model: String,
     pub models: Vec<String>,
@@ -149,6 +233,8 @@ pub struct ModelProviderView {
     pub api_key_hint: Option<String>,
     pub extra_headers: BTreeMap<String, String>,
     pub search_config: Value,
+    #[serde(default)]
+    pub model_profiles: Vec<ModelProfileView>,
     pub enabled: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -163,6 +249,8 @@ pub struct UpsertModelProvider {
     #[serde(default)]
     pub kind: ModelProviderKind,
     pub dialect: StoredProviderDialect,
+    #[serde(default)]
+    pub auth_mode: AuthMode,
     pub base_url: String,
     #[serde(default)]
     pub default_model: String,
@@ -1844,6 +1932,7 @@ pub(crate) fn execution_tier_to_str(tier: OrchestrationProfileKind) -> &'static 
         OrchestrationProfileKind::Standard => "standard",
         OrchestrationProfileKind::Boost => "boost",
         OrchestrationProfileKind::Workflow => "workflow",
+        OrchestrationProfileKind::Swarm => "swarm",
         OrchestrationProfileKind::Pro => "pro",
     }
 }
@@ -1852,6 +1941,7 @@ pub(crate) fn parse_execution_tier(s: &str) -> OrchestrationProfileKind {
     match s {
         "boost" => OrchestrationProfileKind::Boost,
         "workflow" | "dynamic_workflow" | "dynamic-workflow" => OrchestrationProfileKind::Workflow,
+        "swarm" => OrchestrationProfileKind::Swarm,
         "pro" | "deep_research" | "deep-research" => OrchestrationProfileKind::Pro,
         _ => OrchestrationProfileKind::Standard,
     }

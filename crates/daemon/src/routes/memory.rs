@@ -509,4 +509,120 @@ mod tests {
         state.runtime.shutdown().await?;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn la2_http_routes_reject_create_patch_restore_but_allow_delete() -> anyhow::Result<()> {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Method, Request, header};
+        use openo1_runtime::{SaveExplicitMemoryInput, SaveExplicitMemoryOutcome};
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir()?;
+        let runtime = OpenO1Runtime::open_in_dir(home.path()).await?;
+        let state = DaemonState::new(
+            Arc::clone(&runtime),
+            crate::SecurityConfig::new("test-token", 0, vec![]),
+            0,
+            CancellationToken::new(),
+        );
+        let app = crate::build_router(state);
+
+        let send = |method: Method, uri: String, body: Option<Value>| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::AUTHORIZATION, "Bearer test-token");
+            let payload = match body {
+                Some(val) => {
+                    builder = builder.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(val.to_string())
+                }
+                None => Body::empty(),
+            };
+            app.clone().oneshot(builder.body(payload).unwrap())
+        };
+
+        let create_res = send(
+            Method::POST,
+            "/v1/memories".into(),
+            Some(json!({
+                "layer": "L-A2",
+                "title": "manual",
+                "summary_text": "blocked"
+            })),
+        )
+        .await?;
+        assert_eq!(create_res.status(), StatusCode::BAD_REQUEST);
+
+        let input_v1: SaveExplicitMemoryInput = serde_json::from_value(json!({
+            "title": "lang",
+            "summary_text": "Prefer Rust",
+            "attribution": "explicit_remember",
+            "scope": "long_term",
+            "source_chat_id": "c1",
+            "source_node_range": "n1"
+        }))?;
+        let SaveExplicitMemoryOutcome::Created(v1) = runtime
+            .memory_service()
+            .save_explicit_memory_from_chat(input_v1)
+            .await?
+        else {
+            panic!("expected Created");
+        };
+        let input_v2: SaveExplicitMemoryInput = serde_json::from_value(json!({
+            "title": "lang",
+            "summary_text": "Prefer Rust and Zig",
+            "attribution": "explicit_remember",
+            "scope": "long_term",
+            "supersede_memory_id": v1.id,
+            "source_chat_id": "c1",
+            "source_node_range": "n2"
+        }))?;
+        let SaveExplicitMemoryOutcome::Updated(v2) = runtime
+            .memory_service()
+            .save_explicit_memory_from_chat(input_v2)
+            .await?
+        else {
+            panic!("expected Updated");
+        };
+
+        let patch_res = send(
+            Method::PATCH,
+            format!("/v1/memories/{}", v2.id),
+            Some(json!({ "expected_version": v2.version, "summary_text": "tamper" })),
+        )
+        .await?;
+        assert_eq!(patch_res.status(), StatusCode::BAD_REQUEST);
+
+        let restore_v1 = send(
+            Method::POST,
+            format!("/v1/memories/{}/restore", v1.id),
+            None,
+        )
+        .await?;
+        assert_eq!(restore_v1.status(), StatusCode::BAD_REQUEST);
+
+        let delete_res = send(
+            Method::DELETE,
+            format!("/v1/memories/{}?expected_version={}", v2.id, v2.version),
+            None,
+        )
+        .await?;
+        assert_eq!(delete_res.status(), StatusCode::OK);
+        let deleted_body: Value = serde_json::from_slice(&to_bytes(delete_res.into_body(), 8192).await?)?;
+        assert_eq!(deleted_body["deleted"], json!(true));
+
+        let restore_v2 = send(
+            Method::POST,
+            format!("/v1/memories/{}/restore", v2.id),
+            None,
+        )
+        .await?;
+        assert_eq!(restore_v2.status(), StatusCode::BAD_REQUEST);
+
+        runtime.shutdown().await?;
+        Ok(())
+    }
 }

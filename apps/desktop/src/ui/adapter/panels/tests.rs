@@ -115,12 +115,14 @@ fn binding_put_merges_only_written_roles_and_delete_retires_older_get() {
     let mut root = ready();
     let initial = ModelBindingsResponse {
         bindings: vec![binding("a", "old"), binding("b", "keep")],
+        resolved: Vec::new(),
     };
     assert!(refresh_bindings_if_needed(&mut root));
     apply::bindings(&mut root.app, Ok(initial));
     assert!(!refresh_bindings_if_needed(&mut root));
     let saved = ModelBindingsResponse {
         bindings: vec![binding("a", "first"), binding("a", "last")],
+        resolved: Vec::new(),
     };
     verify_bindings(&binding_request(&saved), &saved).unwrap();
     let old = root.app.begin_panel_read(Read::Bindings);
@@ -137,6 +139,7 @@ fn binding_put_merges_only_written_roles_and_delete_retires_older_get() {
         Ok(ModelBindingDeleteResponse {
             deleted: true,
             role: "a".into(),
+            resolved: Vec::new(),
         }),
         apply::binding_deleted,
     );
@@ -149,6 +152,7 @@ fn malformed_binding_receipts_do_not_invalidate_a_valid_snapshot_request() {
     let mut root = ready();
     let saved = ModelBindingsResponse {
         bindings: vec![binding("a", "one"), binding("b", "two")],
+        resolved: Vec::new(),
     };
     let req = binding_request(&saved);
     let old = root.app.begin_panel_read(Read::Bindings);
@@ -420,7 +424,8 @@ fn hidden_dream_completion_retires_all_old_gets_and_reuses_new_page_reads_once()
     assert!(!app.memory.loading);
     app.client = Some(Client::new("http://localhost".into(), "fake".into()));
     assert!(take_dream_refresh(app).is_empty());
-    app.nav.screen = Screen::Memory;
+    app.nav.screen = Screen::Settings;
+    app.nav.settings_tab = crate::app::state::SettingsTab::Memory;
     app.conn.resync_pending = Some(0);
     assert!(take_dream_refresh(app).is_empty());
     app.conn.resync_pending = None;

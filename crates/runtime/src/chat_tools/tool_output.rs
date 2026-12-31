@@ -29,6 +29,7 @@ pub(crate) fn live_result(tool: &str) -> bool {
     matches!(
         tool,
         "read_tool_output"
+            | "request_tools"
             | "inspect_work"
             | "memory_recall"
             | "save_explicit_memory"

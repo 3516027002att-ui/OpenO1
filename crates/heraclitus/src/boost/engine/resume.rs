@@ -76,6 +76,25 @@ impl ResumeCheckpoint {
         let store = CheckpointStore::for_read(runtime_dir.join("checkpoints"));
         let (meta, mut checkpoint) = store.load_verified_work_checkpoint(run_id)?;
         binding.check_identity(&meta)?;
+        let swarm = match &checkpoint {
+            WorkCheckpoint::Standard(saved) => {
+                if saved.profile_kind == OrchestrationProfileKind::Swarm {
+                    return Err(ResumeError::CheckpointChanged);
+                }
+                false
+            }
+            WorkCheckpoint::Orchestrated(state) => {
+                if (state.is_swarm() && (state.workflow_checkpoint.is_some() || state.boost.is_some()))
+                    || (!state.is_swarm() && state.swarm.is_some())
+                {
+                    return Err(ResumeError::CheckpointChanged);
+                }
+                state.is_swarm()
+            }
+        };
+        if tier != WorkExecutionTier::Auto && (tier == WorkExecutionTier::Swarm) != swarm {
+            return Err(ResumeError::CheckpointChanged);
+        }
         checkpoint.prepare_resume(tier);
         if checkpoint.is_completed() {
             return Err(ResumeError::AlreadyCompleted {
@@ -226,7 +245,11 @@ impl PreparedWorkResume {
     }
 
     fn check_config(&self, config: &HeraclitusEngineConfig) -> Result<(), ResumeError> {
-        if self.tier != config.execution_tier || self.root != config.workspace_root {
+        if self.tier != config.execution_tier
+            || self.root != config.workspace_root
+            || (!config.allows_swarm()
+                && matches!(&self.checkpoint, WorkCheckpoint::Orchestrated(state) if state.is_swarm()))
+        {
             return Err(ResumeError::CheckpointChanged);
         }
         // A Work can request less than its project allows. Compare the
@@ -563,6 +586,10 @@ impl HeraclitusEngine {
                 state.budget.active_reservations.clear();
 
                 state.workspace_review_required = false;
+                if state.is_swarm() {
+                    // The first checkpoint can precede the first published board.
+                    state.swarm.get_or_insert_with(Default::default);
+                }
                 crate::WorkflowCheckpoint::reactivate(&mut state);
                 let mut resumed = self.clone();
                 resumed.config.workflow = workflow;
@@ -598,7 +625,7 @@ impl HeraclitusEngine {
                     state.profile.default_worker_step_limit = max_turns.max(1);
                 }
                 if resumed.config.workflow.is_some()
-                    || state.profile.kind == OrchestrationProfileKind::Pro
+                    || crate::gates::uses_branch_plan(&state)
                 {
                     state.profile.max_parallel_workers =
                         resumed.effective_concurrency_gate().limit();

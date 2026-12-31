@@ -3,6 +3,8 @@ use crate::api::dto::ReasoningEffort as Effort;
 use crate::ui::{Root, icons, motion, tokens, widgets};
 use rune::{El, HasPopup, Tx, col, el, row, text};
 
+pub(super) const MODEL_MIN_W: f32 = 96.0;
+
 pub(super) fn effort_label(active: Option<Effort>) -> &'static str {
     match active {
         None => "思考强度",
@@ -41,7 +43,7 @@ pub(super) fn trigger(
                     .color(t.text_secondary)
                     .min_w(0.0)
                     .shrink()
-                    .truncate(),
+                    .truncate_middle_with(rune::MiddleTruncate::tail(4)),
             )
             .child(icons::icon("chevron-down", 11.0, t.text_tertiary))
     } else {

@@ -108,7 +108,7 @@ async fn check_preserved_rows(storage: &Storage) -> StorageResult<()> {
     for (id, _, _, chat_tier, work_tier) in CASES {
         let chat = storage.chats().get_chat(id).await?.unwrap();
         assert_eq!(chat.execution_tier, chat_tier, "{id}");
-        assert_eq!(chat.project_id.as_deref(), Some("p"));
+        assert!(chat.project_id.as_deref().is_some_and(|id| id != "p"));
         assert_eq!(chat.reasoning_effort, Some(ReasoningEffort::Low));
         assert_eq!(chat.memory_snapshot_version, 3);
         assert_eq!(chat.memory_snapshot_json.as_deref(), Some("{}"));
@@ -122,7 +122,7 @@ async fn check_preserved_rows(storage: &Storage) -> StorageResult<()> {
         let work_id = format!("work-{id}");
         let work = storage.works().get_work(&work_id).await?.unwrap();
         assert_eq!(work.execution_tier, work_tier, "{id}");
-        assert_eq!(work.project_id, chat.project_id);
+        assert_eq!(work.project_id.as_deref(), Some("p"));
         assert_eq!(work.parent_chat_id.as_deref(), Some(id));
         assert_eq!(work.parent_node_id, chat.active_leaf_node_id);
         assert_eq!(work.reasoning_effort, Some(ReasoningEffort::High));
@@ -173,7 +173,7 @@ async fn migration_ledger(storage: &Storage) -> StorageResult<Vec<(i64, String, 
     storage
         .db()
         .read_interactive(|conn| {
-            assert!(current_schema_version(conn)? >= 3);
+            assert!(current_schema_version(conn)? >= 17);
             assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
             // Parsing also accepts aliases, so check the actual stored strings.
             let mut tiers = conn.prepare(
@@ -229,43 +229,49 @@ async fn startup_upgrades_disk_tiers_once_and_preserves_dependencies() -> Storag
         .write(|conn| Ok(conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, bool>(0))?))
         .await?;
     assert!(foreign_keys);
-    let chat = storage
-        .chats()
-        .create_chat(CreateChat {
-            execution_tier: Tier::Boost,
-            ..Default::default()
-        })
-        .await?;
-    let work = storage
-        .works()
-        .create_work(serde_json::from_value::<CreateWork>(serde_json::json!({
-            "prompt": "after upgrade", "execution_tier": "boost", "parent_chat_id": chat.id,
-        }))?)
-        .await?;
+    let mut created = Vec::new();
+    for tier in [Tier::Boost, Tier::Swarm] {
+        let chat = storage
+            .chats()
+            .create_chat(CreateChat {
+                execution_tier: tier,
+                ..Default::default()
+            })
+            .await?;
+        let work = storage
+            .works()
+            .create_work(serde_json::from_value::<CreateWork>(serde_json::json!({
+                "prompt": "after upgrade", "execution_tier": tier, "parent_chat_id": chat.id,
+            }))?)
+            .await?;
+        created.push((chat.id, work.id, tier));
+    }
     storage.shutdown().await?;
     drop(storage);
 
     let reopened = Storage::open(config)?;
     assert_eq!(migration_ledger(&reopened).await?, original);
     check_preserved_rows(&reopened).await?;
-    assert_eq!(
-        reopened
-            .chats()
-            .get_chat(&chat.id)
-            .await?
-            .unwrap()
-            .execution_tier,
-        Tier::Boost
-    );
-    assert_eq!(
-        reopened
-            .works()
-            .get_work(&work.id)
-            .await?
-            .unwrap()
-            .execution_tier,
-        Tier::Boost
-    );
+    for (chat, work, tier) in created {
+        assert_eq!(
+            reopened
+                .chats()
+                .get_chat(&chat)
+                .await?
+                .unwrap()
+                .execution_tier,
+            tier
+        );
+        assert_eq!(
+            reopened
+                .works()
+                .get_work(&work)
+                .await?
+                .unwrap()
+                .execution_tier,
+            tier
+        );
+    }
     reopened.shutdown().await
 }
 

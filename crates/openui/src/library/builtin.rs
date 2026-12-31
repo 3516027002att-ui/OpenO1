@@ -91,7 +91,7 @@ pub fn builtin_library() -> LibrarySpec {
             opt_str("subtitle"),
             opt_str("meta"),
         ]),
-        comp("Table", "display", "Sortable data table.", vec![
+        comp("Table", "display", "Sortable data table. Columns use {key, label}. Each row maps column keys to values. Use numbers for numeric columns.", vec![
             PropDef::req("columns", PropType::Array { item: Box::new(PropType::Object) }),
             PropDef::req("rows", PropType::Array { item: Box::new(PropType::Object) }),
             opt_str("title"),
@@ -215,18 +215,18 @@ pub fn builtin_library() -> LibrarySpec {
             PropDef::opt("onChange", PropType::Action),
         ]),
         // Charts (native Rune rendering)
-        comp("BarChart", "chart", "Vertical/horizontal/grouped/stacked bar chart.", vec![
+        comp("BarChart", "chart", "Bar chart. Rows use {label, value}, or {label, ...numericFields} with series listing the field names in display order. Signed values supported.", vec![
             opt_str("title"),
             PropDef::req("data", PropType::Array { item: Box::new(PropType::Object) }),
             PropDef::opt("mode", PropType::Enum { values: vec!["vertical".into(), "horizontal".into(), "grouped".into(), "stacked".into()] }),
             PropDef::opt("series", PropType::Array { item: Box::new(PropType::String) }),
         ]),
-        comp("LineChart", "chart", "Multi-series category line chart.", vec![
+        comp("LineChart", "chart", "Line chart. Rows use {label, value} or series field names. Use null for gaps.", vec![
             opt_str("title"),
             PropDef::req("data", PropType::Array { item: Box::new(PropType::Object) }),
             PropDef::opt("series", PropType::Array { item: Box::new(PropType::String) }),
         ]),
-        comp("AreaChart", "chart", "Filled area chart.", vec![
+        comp("AreaChart", "chart", "Area chart. Rows use {label, value} or series field names. Use null for gaps.", vec![
             opt_str("title"),
             PropDef::req("data", PropType::Array { item: Box::new(PropType::Object) }),
             PropDef::opt("series", PropType::Array { item: Box::new(PropType::String) }),

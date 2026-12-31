@@ -527,6 +527,54 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                 hint
             })
         }
+        C::ForkChat { chat_id } => {
+            let source_id = chat_id.clone();
+            let generation = root.app.conn.daemon_generation;
+            super::spawn_job(root, client, move |c| chat::fork(c, &source_id), move |root, result| {
+                if root.app.conn.daemon_generation != generation {
+                    return UiHint::None;
+                }
+                match result {
+                    Ok(response) => {
+                        let forked = response.chat;
+                        let forked_id = forked.id.clone();
+                        let forked_branch = forked.active_branch_id.clone();
+                        let is_temp = forked.temporary;
+                        if is_temp {
+                            root.app.nav.temporary = true;
+                            root.app.nav.temporary_reference_memory = forked.reference_memory;
+                            root.app.nav.project_id = None;
+                            root.app.nav.unassigned_only = true;
+                            root.app.chat.select(Some(forked_id.clone()), Some(forked_branch));
+                            root.app.chat.stale = true;
+                            if !root.app.chats.iter().any(|c| c.id == forked_id) {
+                                root.app.chats.push(forked);
+                            }
+                        } else {
+                            let same_scope = root.app.nav.project_id == forked.project_id
+                                || (root.app.nav.project_id.is_none() && !root.app.nav.unassigned_only);
+                            if same_scope {
+                                root.app.chats.insert(0, forked.clone());
+                                crate::app::sidebar_order::order(&mut root.app.chats);
+                            }
+                            root.app.nav.temporary = false;
+                            root.app.nav.project_id.clone_from(&forked.project_id);
+                            root.app.nav.unassigned_only = forked.project_id.is_none();
+                            root.app.chat.select(Some(forked_id), Some(forked_branch));
+                            root.app.chat.stale = true;
+                            refresh_chats(root);
+                        }
+                        super::sync_selection(root);
+                        root.app.toast(ToastKind::Success, "已分叉为新对话");
+                        UiHint::Instant
+                    }
+                    Err(e) => {
+                        root.app.toast(ToastKind::Warning, format!("分叉失败：{}", e.user_message()));
+                        UiHint::None
+                    }
+                }
+            });
+        }
         C::DeleteChat { chat_id } => {
             if root.app.chat_write_busy(&chat_id, crate::app::state::ChatWrite::Meta) {
                 root.app.toast(ToastKind::Info, "该会话正在更新元信息，请稍候");
@@ -549,6 +597,7 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                     return UiHint::None;
                 }
                 if let Ok(deleted) = &result {
+                    crate::ui::chat_window::close_for_chat(root, &deleted.id);
                     super::drafts::forget_chat(root, &deleted.id);
                     root.app.forget_chat_writes(&deleted.id);
                 }

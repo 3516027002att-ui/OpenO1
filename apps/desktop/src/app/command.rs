@@ -9,7 +9,8 @@ use crate::api::dto::{
     MemoryLayer, MemoryStatus, PatchThinkingThreadRequest, PutModelBindingsRequest, RecallRequest,
     ResolveApprovalRequest, ResumeWorkRequest, RevertNodeRequest, RollbackWorkRequest,
     StartWorkRequest, UpdateArtifactRequest, UpdateChat, UpdateMemoryPatch, UpdateProject,
-    UpdateProjectMemory, UpsertModelProvider, WorkInjection, WorkerControlAction,
+    UpdateProjectMemory, UpsertModelProfile, UpsertModelProvider, WorkInjection,
+    WorkerControlAction,
 };
 
 #[derive(Debug, Clone)]
@@ -60,6 +61,9 @@ pub enum Command {
     UpdateChat {
         chat_id: String,
         req: UpdateChat,
+    },
+    ForkChat {
+        chat_id: String,
     },
     DeleteChat {
         chat_id: String,
@@ -186,6 +190,19 @@ pub enum Command {
     },
     DeleteProvider {
         id: String,
+    },
+    UpsertModelProfile {
+        provider_id: String,
+        model_id: String,
+        req: UpsertModelProfile,
+    },
+    DeleteModelProfile {
+        provider_id: String,
+        model_id: String,
+    },
+    LoadSettings,
+    SetSearchPublicFallback {
+        enabled: bool,
     },
     TestProvider {
         id: String,

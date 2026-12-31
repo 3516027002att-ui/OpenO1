@@ -9,6 +9,7 @@ pub enum PanelRead {
     Providers,
     ProviderTest(String),
     Bindings,
+    Settings,
     Memories,
     Recall,
     Mesh,
@@ -22,7 +23,9 @@ pub enum PanelRead {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PanelWrite {
     Provider,
+    ModelProfile,
     Binding,
+    SearchFallback,
     Memory(Option<String>),
     ProjectMemory(Option<String>),
     Thread(String),

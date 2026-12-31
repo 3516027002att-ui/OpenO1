@@ -1,5 +1,10 @@
 use std::collections::BTreeMap;
 
+use openo1_protocol::AuthMode;
+use openo1_protocol::OutputTokenField;
+use openo1_protocol::ReasoningReplayMode;
+use openo1_protocol::TemperaturePolicy;
+use openo1_protocol::normalize_provider_base_url;
 use rusqlite::OptionalExtension;
 use rusqlite::Row;
 use rusqlite::params;
@@ -15,6 +20,7 @@ use crate::models::ArtifactLibraryPage;
 use crate::models::ArtifactLibraryQuery;
 use crate::models::ArtifactMetadata;
 use crate::models::ModelBinding;
+use crate::models::ModelProfileView;
 use crate::models::ModelProviderKind;
 use crate::models::ModelProviderView;
 use crate::models::PutArtifactMeta;
@@ -22,6 +28,7 @@ use crate::models::SettingEntry;
 use crate::models::StoredProviderDialect;
 use crate::models::UpdateArtifactRequest;
 use crate::models::UpsertModelBinding;
+use crate::models::UpsertModelProfile;
 use crate::models::UpsertModelProvider;
 use crate::models::parse_reasoning_effort;
 use crate::secret::SecretStore;
@@ -40,12 +47,170 @@ pub struct SettingsRepo {
     artifacts: ArtifactStore,
 }
 
-fn validate_output_limit(value: Option<u64>) -> StorageResult<()> {
-    if value.is_some_and(|v| v == 0 || v > u64::from(u32::MAX)) {
+/// Cleans pasted API keys without rejecting arbitrary prefixes:
+/// strips newlines/outer whitespace, unwraps one matching pair of quotes,
+/// and in `Bearer` mode strips accidentally pasted duplicate `Bearer ` prefixes.
+pub fn sanitize_api_key(raw: &str, auth_mode: AuthMode) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect();
+    let mut s = cleaned.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"'))
+            || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    if auth_mode == AuthMode::Bearer {
+        while let Some(prefix) = s.get(..7) {
+            if prefix.eq_ignore_ascii_case("bearer ") {
+                s = s[7..].trim_start();
+            } else {
+                break;
+            }
+        }
+    }
+    if s.len() == cleaned.len() {
+        cleaned
+    } else {
+        cleaned = s.to_string();
+        cleaned
+    }
+}
+
+fn validate_output_limit(role: &str, value: Option<u64>) -> StorageResult<()> {
+    let max = if role == "dream" { openo1_protocol::DREAM_OUTPUT_CAPACITY } else { u32::MAX };
+    if value.is_some_and(|v| v == 0 || v > u64::from(max)) {
         return Err(StorageError::InvalidArgument(
-            "max_output_tokens must be between 1 and 4294967295".to_string(),
+            format!("max_output_tokens must be between 1 and {max}"),
         ));
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dream_binding_limits_are_atomic_and_do_not_restrict_other_roles() -> StorageResult<()> {
+    let dir = tempfile::tempdir()?;
+    let storage = crate::Storage::open_in_dir(dir.path())?;
+    let repo = storage.settings();
+    let provider = repo.upsert_model_provider(serde_json::from_value(serde_json::json!({
+        "name": "test", "dialect": "open_ai_compatible", "base_url": "http://localhost"
+    }))?).await?;
+    let binding = |role: &str, max| UpsertModelBinding {
+        role: role.into(), provider_id: provider.id.clone(), model_id: "test-model".into(),
+        reasoning_effort: None, temperature_bps: None, max_output_tokens: max,
+    };
+    for limit in [None, Some(1), Some(8192), Some(16384)] {
+        repo.put_model_bindings_batch(vec![binding("dream", limit)]).await?;
+        assert_eq!(repo.get_model_binding("dream").await?.unwrap().max_output_tokens, limit);
+    }
+    for invalid in [0, 16385] {
+        let bad = binding(" dream ", Some(invalid));
+        assert!(matches!(repo.upsert_model_binding(bad.clone()).await, Err(StorageError::InvalidArgument(_))));
+        let batch = vec![binding("chat", Some(32768)), bad];
+        assert!(matches!(repo.put_model_bindings_batch(batch).await, Err(StorageError::InvalidArgument(_))));
+    }
+    assert!(repo.get_model_binding("chat").await?.is_none());
+    assert_eq!(repo.get_model_binding("dream").await?.unwrap().max_output_tokens, Some(16384));
+    repo.upsert_model_binding(binding("chat", Some(32768))).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn model_profiles_sanitize_keys_guard_url_changes_and_cascade_on_delete() -> StorageResult<()> {
+    assert_eq!(sanitize_api_key("  \"Bearer sk-abc123\"\r\n", AuthMode::Bearer), "sk-abc123");
+    assert_eq!(sanitize_api_key(" 'Bearer my_custom_token' ", AuthMode::XApiKey), "Bearer my_custom_token");
+    assert_eq!(sanitize_api_key("arbitrary-prefix_xyz", AuthMode::Bearer), "arbitrary-prefix_xyz");
+
+    let dir = tempfile::tempdir()?;
+    let storage = crate::Storage::open_in_dir(dir.path())?;
+    let repo = storage.settings();
+    let provider = repo
+        .upsert_model_provider(serde_json::from_value(serde_json::json!({
+            "name": "gw",
+            "dialect": "open_ai_compatible",
+            "base_url": "https://gw.example/v1/chat/completions",
+            "models": ["m1", "m2"]
+        }))?)
+        .await?;
+    // Provider base_url is normalized on save.
+    assert_eq!(provider.base_url, "https://gw.example/v1");
+
+    let created = repo
+        .upsert_model_profile(
+            &provider.id,
+            "m1",
+            UpsertModelProfile {
+                override_base_url: Some(Some("https://a.example/v1/chat/completions".into())),
+                override_api_key: Some("\"Bearer oc_secret_99\"".into()),
+                override_extra_headers: Some(Some(std::collections::BTreeMap::from([(
+                    "x-tenant".into(),
+                    "t1".into(),
+                )]))),
+                supports_vision: Some(Some(true)),
+                supports_documents: Some(Some(true)),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(created.override_base_url.as_deref(), Some("https://a.example/v1"));
+    assert!(created.has_override_api_key);
+    assert_eq!(
+        repo.resolve_model_profile_api_key(&provider.id, "m1").await?.as_deref(),
+        Some("oc_secret_99")
+    );
+
+    // Changing override_base_url without replacing/clearing secret key must be rejected.
+    let err = repo
+        .upsert_model_profile(
+            &provider.id,
+            "m1",
+            UpsertModelProfile {
+                override_base_url: Some(Some("https://b.example/v1".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::InvalidArgument(_)));
+
+    // Replacing key without addressing non-empty extra headers must also be rejected.
+    let err2 = repo
+        .upsert_model_profile(
+            &provider.id,
+            "m1",
+            UpsertModelProfile {
+                override_base_url: Some(Some("https://b.example/v1".into())),
+                override_api_key: Some("".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err2, StorageError::InvalidArgument(_)));
+
+    // Clearing both key and extra headers allows changing override_base_url.
+    let moved = repo
+        .upsert_model_profile(
+            &provider.id,
+            "m1",
+            UpsertModelProfile {
+                override_base_url: Some(Some("https://b.example/v1".into())),
+                override_api_key: Some("".into()),
+                override_extra_headers: Some(Some(std::collections::BTreeMap::new())),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(!moved.has_override_api_key);
+    assert!(moved.override_extra_headers.as_ref().is_none_or(std::collections::BTreeMap::is_empty));
+
+    // Deleting parent provider cascades to model_profiles.
+    assert!(repo.delete_model_provider(&provider.id).await?);
+    assert!(repo.list_model_profiles(&provider.id).await?.is_empty());
     Ok(())
 }
 
@@ -189,17 +354,22 @@ impl SettingsRepo {
                     "model provider base_url cannot be empty".to_string(),
                 ));
             }
+        } else if input.kind == ModelProviderKind::Llm {
+            base_url = normalize_provider_base_url(&base_url);
         }
 
         // Encrypt any newly provided secret BEFORE entering the SQLite writer thread.
         let new_secret: Option<Option<(Vec<u8>, String)>> = match input.api_key.as_deref() {
             None => None,
-            Some(raw) if raw.trim().is_empty() => Some(None),
             Some(raw) => {
-                let trimmed = raw.trim();
-                let protected = self.secrets.protect_str(trimmed)?;
-                let hint = mask_secret(trimmed);
-                Some(Some((protected, hint)))
+                let sanitized = sanitize_api_key(raw, input.auth_mode);
+                if sanitized.is_empty() {
+                    Some(None)
+                } else {
+                    let protected = self.secrets.protect_str(&sanitized)?;
+                    let hint = mask_secret(&sanitized);
+                    Some(Some((protected, hint)))
+                }
             }
         };
 
@@ -240,20 +410,21 @@ impl SettingsRepo {
 
                 tx.execute(
                     "INSERT INTO model_providers (
-                        id, name, kind, dialect, base_url, default_model, models_json,
+                        id, name, kind, dialect, auth_mode, base_url, default_model, models_json,
                         supports_vision, supports_reasoning, supports_tools,
                         encrypted_api_key, api_key_hint, extra_headers_json, search_config_json,
                         enabled, created_at_ms, updated_at_ms
                      ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                        ?8, ?9, ?10,
-                        ?11, ?12, ?13, ?14,
-                        ?15, ?16, ?17
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                        ?9, ?10, ?11,
+                        ?12, ?13, ?14, ?15,
+                        ?16, ?17, ?18
                      )
                      ON CONFLICT(id) DO UPDATE SET
                         name = excluded.name,
                         kind = excluded.kind,
                         dialect = excluded.dialect,
+                        auth_mode = excluded.auth_mode,
                         base_url = excluded.base_url,
                         default_model = excluded.default_model,
                         models_json = excluded.models_json,
@@ -271,6 +442,7 @@ impl SettingsRepo {
                         name,
                         input.kind.as_str(),
                         input.dialect.as_str(),
+                        input.auth_mode.as_str(),
                         base_url,
                         input.default_model,
                         models_json,
@@ -287,11 +459,13 @@ impl SettingsRepo {
                     ],
                 )?;
 
+                let model_profiles = load_model_profiles_for_provider(tx, &id)?;
                 Ok(ModelProviderView {
                     id,
                     name,
                     kind: input.kind,
                     dialect: input.dialect,
+                    auth_mode: input.auth_mode,
                     base_url,
                     default_model: input.default_model,
                     models: input.models,
@@ -302,6 +476,7 @@ impl SettingsRepo {
                     api_key_hint: hint,
                     extra_headers: input.extra_headers,
                     search_config: input.search_config,
+                    model_profiles,
                     enabled: input.enabled,
                     created_at_ms,
                     updated_at_ms: now,
@@ -324,7 +499,7 @@ impl SettingsRepo {
                                 supports_vision, supports_reasoning, supports_tools,
                                 (encrypted_api_key IS NOT NULL) AS has_api_key, api_key_hint,
                                 extra_headers_json, search_config_json, enabled,
-                                created_at_ms, updated_at_ms
+                                created_at_ms, updated_at_ms, auth_mode
                          FROM model_providers
                          WHERE kind = ?1
                          ORDER BY created_at_ms ASC, id ASC",
@@ -339,13 +514,21 @@ impl SettingsRepo {
                                 supports_vision, supports_reasoning, supports_tools,
                                 (encrypted_api_key IS NOT NULL) AS has_api_key, api_key_hint,
                                 extra_headers_json, search_config_json, enabled,
-                                created_at_ms, updated_at_ms
+                                created_at_ms, updated_at_ms, auth_mode
                          FROM model_providers
                          ORDER BY created_at_ms ASC, id ASC",
                     )?;
                     let mut rows = stmt.query([])?;
                     while let Some(row) = rows.next()? {
                         out.push(row_to_provider_view(row)?);
+                    }
+                }
+                if !out.is_empty() {
+                    let mut by_provider = load_all_model_profiles(conn)?;
+                    for p in &mut out {
+                        if let Some(profiles) = by_provider.remove(&p.id) {
+                            p.model_profiles = profiles;
+                        }
                     }
                 }
                 Ok(out)
@@ -357,18 +540,23 @@ impl SettingsRepo {
         let id = id.to_string();
         self.db
             .read_interactive(move |conn| {
-                conn.query_row(
-                    "SELECT id, name, kind, dialect, base_url, default_model, models_json,
-                            supports_vision, supports_reasoning, supports_tools,
-                            (encrypted_api_key IS NOT NULL) AS has_api_key, api_key_hint,
-                            extra_headers_json, search_config_json, enabled,
-                            created_at_ms, updated_at_ms
-                     FROM model_providers WHERE id = ?1",
-                    params![id],
-                    row_to_provider_view_sql,
-                )
-                .optional()?
-                .transpose()
+                let mut prov = conn
+                    .query_row(
+                        "SELECT id, name, kind, dialect, base_url, default_model, models_json,
+                                supports_vision, supports_reasoning, supports_tools,
+                                (encrypted_api_key IS NOT NULL) AS has_api_key, api_key_hint,
+                                extra_headers_json, search_config_json, enabled,
+                                created_at_ms, updated_at_ms, auth_mode
+                         FROM model_providers WHERE id = ?1",
+                        params![id],
+                        row_to_provider_view_sql,
+                    )
+                    .optional()?
+                    .transpose()?;
+                if let Some(ref mut p) = prov {
+                    p.model_profiles = load_model_profiles_for_provider(conn, &p.id)?;
+                }
+                Ok(prov)
             })
             .await
     }
@@ -429,6 +617,420 @@ impl SettingsRepo {
     }
 
     // -----------------------------------------------------------------------
+    // Model Profiles (Per-model endpoint, credentials & capability overrides)
+    // -----------------------------------------------------------------------
+
+    pub async fn upsert_model_profile(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        input: UpsertModelProfile,
+    ) -> StorageResult<ModelProfileView> {
+        let provider_id = provider_id.trim().to_string();
+        let model_id = model_id.trim().to_string();
+        if provider_id.is_empty() || model_id.is_empty() {
+            return Err(StorageError::InvalidArgument(
+                "provider_id and model_id cannot be empty".to_string(),
+            ));
+        }
+
+        // Read provider auth_mode and existing profile metadata before encrypting secrets.
+        let (provider_kind, provider_auth_mode, existing_meta) = {
+            let pid = provider_id.clone();
+            let mid = model_id.clone();
+            self.db
+                .read_interactive(move |conn| {
+                    let prov: Option<(String, String)> = conn
+                        .query_row(
+                            "SELECT kind, auth_mode FROM model_providers WHERE id = ?1",
+                            params![pid],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?;
+                    let Some((kind_str, auth_str)) = prov else {
+                        return Err(StorageError::NotFound {
+                            entity: "model_provider",
+                            id: pid,
+                        });
+                    };
+                    let existing: Option<(Option<String>, Option<String>, Option<String>)> = conn
+                        .query_row(
+                            "SELECT override_base_url, override_extra_headers_json, auth_mode
+                             FROM model_profiles WHERE provider_id = ?1 AND model_id = ?2",
+                            params![pid, mid],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()?;
+                    Ok((kind_str, auth_str, existing))
+                })
+                .await?
+        };
+        let is_llm = ModelProviderKind::parse(&provider_kind) == Some(ModelProviderKind::Llm);
+        let effective_auth_mode = match &input.auth_mode {
+            Some(Some(m)) => *m,
+            Some(None) => AuthMode::parse(&provider_auth_mode).unwrap_or_default(),
+            None => existing_meta
+                .as_ref()
+                .and_then(|(_, _, a)| a.as_deref().and_then(AuthMode::parse))
+                .or_else(|| AuthMode::parse(&provider_auth_mode))
+                .unwrap_or_default(),
+        };
+
+        let normalized_url_patch: Option<Option<String>> = input.override_base_url.map(|opt| {
+            opt.and_then(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if is_llm {
+                    Some(normalize_provider_base_url(trimmed))
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
+        });
+
+        // Pre-encrypt override API key outside writer thread.
+        let new_secret: Option<Option<(Vec<u8>, String)>> = match input.override_api_key.as_deref()
+        {
+            None => None,
+            Some(raw) => {
+                let sanitized = sanitize_api_key(raw, effective_auth_mode);
+                if sanitized.is_empty() {
+                    Some(None)
+                } else {
+                    let protected = self.secrets.protect_str(&sanitized)?;
+                    let hint = mask_secret(&sanitized);
+                    Some(Some((protected, hint)))
+                }
+            }
+        };
+
+        let now = now_epoch_ms();
+        self.db
+            .write_tx(move |tx| {
+                let prov_exists: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM model_providers WHERE id = ?1",
+                        params![provider_id],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !prov_exists {
+                    return Err(StorageError::NotFound {
+                        entity: "model_provider",
+                        id: provider_id,
+                    });
+                }
+
+                let existing = tx
+                    .query_row(
+                        "SELECT display_name, override_base_url, override_encrypted_api_key,
+                                override_api_key_hint, override_extra_headers_json, auth_mode,
+                                dialect_override, reasoning_replay_mode, temperature_policy,
+                                output_token_field, supports_vision, supports_documents,
+                                supports_reasoning, supports_tool_role_images, enabled
+                         FROM model_profiles
+                         WHERE provider_id = ?1 AND model_id = ?2",
+                        params![provider_id, model_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, Option<String>>(0)?,
+                                row.get::<_, Option<String>>(1)?,
+                                row.get::<_, Option<Vec<u8>>>(2)?,
+                                row.get::<_, Option<String>>(3)?,
+                                row.get::<_, Option<String>>(4)?,
+                                row.get::<_, Option<String>>(5)?,
+                                row.get::<_, Option<String>>(6)?,
+                                row.get::<_, String>(7)?,
+                                row.get::<_, String>(8)?,
+                                row.get::<_, String>(9)?,
+                                row.get::<_, Option<i64>>(10)?,
+                                row.get::<_, Option<i64>>(11)?,
+                                row.get::<_, Option<i64>>(12)?,
+                                row.get::<_, Option<i64>>(13)?,
+                                row.get::<_, i64>(14)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+
+                let (
+                    old_display_name,
+                    old_base_url,
+                    old_enc_key,
+                    old_hint,
+                    old_headers_json,
+                    old_auth_mode,
+                    old_dialect,
+                    old_replay,
+                    old_temp,
+                    old_out_field,
+                    old_vision,
+                    old_docs,
+                    old_reasoning,
+                    old_tool_imgs,
+                    old_enabled,
+                ) = existing.unwrap_or((
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "auto".to_string(),
+                    "auto".to_string(),
+                    "auto".to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    1,
+                ));
+
+                let next_base_url = match normalized_url_patch {
+                    Some(v) => v,
+                    None => old_base_url.clone(),
+                };
+                let old_url_norm = old_base_url.as_deref().map(|u| {
+                    if is_llm {
+                        normalize_provider_base_url(u)
+                    } else {
+                        u.trim().to_string()
+                    }
+                });
+                let base_url_changed = old_url_norm != next_base_url;
+                if base_url_changed {
+                    if old_enc_key.is_some() && new_secret.is_none() {
+                        return Err(StorageError::InvalidArgument(
+                            "changing override_base_url requires re-entering or clearing override_api_key".to_string(),
+                        ));
+                    }
+                    let had_non_empty_headers = old_headers_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(s).ok())
+                        .is_some_and(|m| !m.is_empty());
+                    if had_non_empty_headers && input.override_extra_headers.is_none() {
+                        return Err(StorageError::InvalidArgument(
+                            "changing override_base_url requires re-entering or clearing override_extra_headers".to_string(),
+                        ));
+                    }
+                }
+
+                let next_display_name = match input.display_name {
+                    Some(opt) => opt.and_then(|s| {
+                        let t = s.trim();
+                        (!t.is_empty()).then(|| t.to_string())
+                    }),
+                    None => old_display_name,
+                };
+                let (next_enc_key, next_hint) = match new_secret {
+                    Some(Some((enc, h))) => (Some(enc), Some(h)),
+                    Some(None) => (None, None),
+                    None => (old_enc_key, old_hint),
+                };
+                let next_headers_json = match input.override_extra_headers {
+                    Some(Some(map)) => Some(serde_json::to_string(&map)?),
+                    Some(None) => None,
+                    None => old_headers_json,
+                };
+                let next_auth_mode = match input.auth_mode {
+                    Some(opt) => opt,
+                    None => old_auth_mode.as_deref().and_then(AuthMode::parse),
+                };
+                let next_dialect = match input.dialect_override {
+                    Some(opt) => opt,
+                    None => old_dialect.as_deref().and_then(|s| {
+                        StoredProviderDialect::parse(s).to_llm_dialect()
+                    }),
+                };
+                let next_replay = input
+                    .reasoning_replay_mode
+                    .or_else(|| ReasoningReplayMode::parse(&old_replay))
+                    .unwrap_or_default();
+                let next_temp = input
+                    .temperature_policy
+                    .or_else(|| TemperaturePolicy::parse(&old_temp))
+                    .unwrap_or_default();
+                let next_out_field = input
+                    .output_token_field
+                    .or_else(|| OutputTokenField::parse(&old_out_field))
+                    .unwrap_or_default();
+                let next_vision = match input.supports_vision {
+                    Some(opt) => opt,
+                    None => old_vision.map(|v| v != 0),
+                };
+                let next_docs = match input.supports_documents {
+                    Some(opt) => opt,
+                    None => old_docs.map(|v| v != 0),
+                };
+                let next_reasoning = match input.supports_reasoning {
+                    Some(opt) => opt,
+                    None => old_reasoning.map(|v| v != 0),
+                };
+                let next_tool_imgs = match input.supports_tool_role_images {
+                    Some(opt) => opt,
+                    None => old_tool_imgs.map(|v| v != 0),
+                };
+                let next_enabled = input.enabled.unwrap_or(old_enabled != 0);
+
+                tx.execute(
+                    "INSERT INTO model_profiles (
+                        provider_id, model_id, display_name, override_base_url,
+                        override_encrypted_api_key, override_api_key_hint, override_extra_headers_json,
+                        auth_mode, dialect_override, reasoning_replay_mode, temperature_policy,
+                        output_token_field, supports_vision, supports_documents,
+                        supports_reasoning, supports_tool_role_images, enabled, updated_at_ms
+                     ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18
+                     )
+                     ON CONFLICT(provider_id, model_id) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        override_base_url = excluded.override_base_url,
+                        override_encrypted_api_key = excluded.override_encrypted_api_key,
+                        override_api_key_hint = excluded.override_api_key_hint,
+                        override_extra_headers_json = excluded.override_extra_headers_json,
+                        auth_mode = excluded.auth_mode,
+                        dialect_override = excluded.dialect_override,
+                        reasoning_replay_mode = excluded.reasoning_replay_mode,
+                        temperature_policy = excluded.temperature_policy,
+                        output_token_field = excluded.output_token_field,
+                        supports_vision = excluded.supports_vision,
+                        supports_documents = excluded.supports_documents,
+                        supports_reasoning = excluded.supports_reasoning,
+                        supports_tool_role_images = excluded.supports_tool_role_images,
+                        enabled = excluded.enabled,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![
+                        provider_id,
+                        model_id,
+                        next_display_name,
+                        next_base_url,
+                        next_enc_key.as_deref(),
+                        next_hint.as_deref(),
+                        next_headers_json,
+                        next_auth_mode.map(AuthMode::as_str),
+                        next_dialect.map(|d| StoredProviderDialect::from(d).as_str()),
+                        next_replay.as_str(),
+                        next_temp.as_str(),
+                        next_out_field.as_str(),
+                        next_vision.map(i64::from),
+                        next_docs.map(i64::from),
+                        next_reasoning.map(i64::from),
+                        next_tool_imgs.map(i64::from),
+                        i64::from(next_enabled),
+                        u64_to_i64(now),
+                    ],
+                )?;
+
+                let parsed_headers = next_headers_json
+                    .as_deref()
+                    .map(serde_json::from_str::<BTreeMap<String, String>>)
+                    .transpose()?;
+                Ok(ModelProfileView {
+                    provider_id,
+                    model_id,
+                    display_name: next_display_name,
+                    override_base_url: next_base_url,
+                    has_override_api_key: next_enc_key.is_some(),
+                    override_api_key_hint: next_hint,
+                    override_extra_headers: parsed_headers,
+                    auth_mode: next_auth_mode,
+                    dialect_override: next_dialect,
+                    reasoning_replay_mode: next_replay,
+                    temperature_policy: next_temp,
+                    output_token_field: next_out_field,
+                    supports_vision: next_vision,
+                    supports_documents: next_docs,
+                    supports_reasoning: next_reasoning,
+                    supports_tool_role_images: next_tool_imgs,
+                    enabled: next_enabled,
+                    updated_at_ms: now,
+                })
+            })
+            .await
+    }
+
+    pub async fn get_model_profile(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> StorageResult<Option<ModelProfileView>> {
+        let pid = provider_id.to_string();
+        let mid = model_id.to_string();
+        self.db
+            .read_interactive(move |conn| {
+                conn.query_row(
+                    &format!(
+                        "SELECT {MODEL_PROFILE_COLUMNS} FROM model_profiles
+                         WHERE provider_id = ?1 AND model_id = ?2"
+                    ),
+                    params![pid, mid],
+                    row_to_model_profile_view_sql,
+                )
+                .optional()?
+                .transpose()
+            })
+            .await
+    }
+
+    pub async fn list_model_profiles(
+        &self,
+        provider_id: &str,
+    ) -> StorageResult<Vec<ModelProfileView>> {
+        let pid = provider_id.to_string();
+        self.db
+            .read_interactive(move |conn| load_model_profiles_for_provider(conn, &pid))
+            .await
+    }
+
+    /// Decrypts a model profile's override API key via DPAPI for internal runtime HTTP clients ONLY.
+    pub async fn resolve_model_profile_api_key(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> StorageResult<Option<String>> {
+        let pid = provider_id.to_string();
+        let mid = model_id.to_string();
+        let blob: Option<Option<Vec<u8>>> = self
+            .db
+            .read_interactive(move |conn| {
+                conn.query_row(
+                    "SELECT override_encrypted_api_key FROM model_profiles
+                     WHERE provider_id = ?1 AND model_id = ?2",
+                    params![pid, mid],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(StorageError::from)
+            })
+            .await?;
+        match blob.flatten() {
+            Some(cipher) => Ok(Some(self.secrets.unprotect_str(&cipher)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn delete_model_profile(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> StorageResult<bool> {
+        let pid = provider_id.to_string();
+        let mid = model_id.to_string();
+        self.db
+            .write_tx(move |tx| {
+                let changed = tx.execute(
+                    "DELETE FROM model_profiles WHERE provider_id = ?1 AND model_id = ?2",
+                    params![pid, mid],
+                )?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
+    // -----------------------------------------------------------------------
     // Model Bindings (Role -> Provider + Model)
     // -----------------------------------------------------------------------
 
@@ -471,8 +1073,8 @@ impl SettingsRepo {
         &self,
         input: UpsertModelBinding,
     ) -> StorageResult<ModelBinding> {
-        validate_output_limit(input.max_output_tokens)?;
         let role = input.role.trim().to_string();
+        validate_output_limit(&role, input.max_output_tokens)?;
         if role.is_empty() {
             return Err(StorageError::InvalidArgument(
                 "model binding role cannot be empty".to_string(),
@@ -546,8 +1148,8 @@ impl SettingsRepo {
     ) -> StorageResult<Vec<ModelBinding>> {
         let mut normalized = Vec::with_capacity(bindings.len());
         for input in bindings {
-            validate_output_limit(input.max_output_tokens)?;
             let role = input.role.trim().to_string();
+            validate_output_limit(&role, input.max_output_tokens)?;
             if role.is_empty() {
                 return Err(StorageError::InvalidArgument(
                     "model binding role cannot be empty".to_string(),
@@ -1092,6 +1694,90 @@ impl DreamImageProof {
     }
 }
 
+const MODEL_PROFILE_COLUMNS: &str = "provider_id, model_id, display_name, override_base_url,
+    (override_encrypted_api_key IS NOT NULL) AS has_override_api_key,
+    override_api_key_hint, override_extra_headers_json, auth_mode, dialect_override,
+    reasoning_replay_mode, temperature_policy, output_token_field,
+    supports_vision, supports_documents, supports_reasoning, supports_tool_role_images,
+    enabled, updated_at_ms";
+
+fn row_to_model_profile_view(row: &Row<'_>) -> StorageResult<ModelProfileView> {
+    let headers_json: Option<String> = row.get(6)?;
+    let auth_str: Option<String> = row.get(7)?;
+    let dialect_str: Option<String> = row.get(8)?;
+    let replay_str: String = row.get(9)?;
+    let temp_str: String = row.get(10)?;
+    let out_field_str: String = row.get(11)?;
+    let vision: Option<i64> = row.get(12)?;
+    let docs: Option<i64> = row.get(13)?;
+    let reasoning: Option<i64> = row.get(14)?;
+    let tool_imgs: Option<i64> = row.get(15)?;
+    let headers = headers_json
+        .as_deref()
+        .map(serde_json::from_str::<BTreeMap<String, String>>)
+        .transpose()?;
+    Ok(ModelProfileView {
+        provider_id: row.get(0)?,
+        model_id: row.get(1)?,
+        display_name: row.get(2)?,
+        override_base_url: row.get(3)?,
+        has_override_api_key: row.get::<_, i64>(4)? != 0,
+        override_api_key_hint: row.get(5)?,
+        override_extra_headers: headers,
+        auth_mode: auth_str.as_deref().and_then(AuthMode::parse),
+        dialect_override: dialect_str
+            .as_deref()
+            .and_then(|s| StoredProviderDialect::parse(s).to_llm_dialect()),
+        reasoning_replay_mode: ReasoningReplayMode::parse(&replay_str).unwrap_or_default(),
+        temperature_policy: TemperaturePolicy::parse(&temp_str).unwrap_or_default(),
+        output_token_field: OutputTokenField::parse(&out_field_str).unwrap_or_default(),
+        supports_vision: vision.map(|v| v != 0),
+        supports_documents: docs.map(|v| v != 0),
+        supports_reasoning: reasoning.map(|v| v != 0),
+        supports_tool_role_images: tool_imgs.map(|v| v != 0),
+        enabled: row.get::<_, i64>(16)? != 0,
+        updated_at_ms: i64_to_u64(row.get(17)?),
+    })
+}
+
+fn row_to_model_profile_view_sql(
+    row: &Row<'_>,
+) -> rusqlite::Result<StorageResult<ModelProfileView>> {
+    Ok(row_to_model_profile_view(row))
+}
+
+fn load_model_profiles_for_provider(
+    conn: &rusqlite::Connection,
+    provider_id: &str,
+) -> StorageResult<Vec<ModelProfileView>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MODEL_PROFILE_COLUMNS} FROM model_profiles
+         WHERE provider_id = ?1 ORDER BY model_id ASC"
+    ))?;
+    let mut rows = stmt.query(params![provider_id])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(row_to_model_profile_view(row)?);
+    }
+    Ok(out)
+}
+
+fn load_all_model_profiles(
+    conn: &rusqlite::Connection,
+) -> StorageResult<BTreeMap<String, Vec<ModelProfileView>>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MODEL_PROFILE_COLUMNS} FROM model_profiles
+         ORDER BY provider_id ASC, model_id ASC"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut out: BTreeMap<String, Vec<ModelProfileView>> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let view = row_to_model_profile_view(row)?;
+        out.entry(view.provider_id.clone()).or_default().push(view);
+    }
+    Ok(out)
+}
+
 fn row_to_provider_view(row: &Row<'_>) -> StorageResult<ModelProviderView> {
     let kind_str: String = row.get(2)?;
     let kind = ModelProviderKind::parse(&kind_str).unwrap_or(ModelProviderKind::Llm);
@@ -1099,12 +1785,14 @@ fn row_to_provider_view(row: &Row<'_>) -> StorageResult<ModelProviderView> {
     let models_json: String = row.get(6)?;
     let extra_headers_json: String = row.get(12)?;
     let search_config_json: String = row.get(13)?;
+    let auth_mode_str: String = row.get(17)?;
 
     Ok(ModelProviderView {
         id: row.get(0)?,
         name: row.get(1)?,
         kind,
         dialect: StoredProviderDialect::parse(&dialect_str),
+        auth_mode: AuthMode::parse(&auth_mode_str).unwrap_or_default(),
         base_url: row.get(4)?,
         default_model: row.get(5)?,
         models: serde_json::from_str(&models_json)?,
@@ -1115,6 +1803,7 @@ fn row_to_provider_view(row: &Row<'_>) -> StorageResult<ModelProviderView> {
         api_key_hint: row.get(11)?,
         extra_headers: serde_json::from_str(&extra_headers_json)?,
         search_config: serde_json::from_str(&search_config_json)?,
+        model_profiles: Vec::new(),
         enabled: row.get::<_, i64>(14)? != 0,
         created_at_ms: i64_to_u64(row.get(15)?),
         updated_at_ms: i64_to_u64(row.get(16)?),

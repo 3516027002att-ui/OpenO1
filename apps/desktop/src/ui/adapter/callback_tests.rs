@@ -378,6 +378,7 @@ fn exact_404_retires_only_the_missing_selection_and_parks_chat_input_for_recover
             vec![RevertGroup {
                 id: "r".into(),
                 count: 2,
+                cancelled_count: 0,
             }],
         );
         assert!(finish_recovery(&mut root, ticket, Err(missing(entity, id))));

@@ -155,7 +155,11 @@ fn remember(app: &mut AppState, chat_id: &str, receipt: &ChatRevertResult) {
     let out = &receipt.outcome;
     let groups = app.revert_groups.entry(chat_id.to_owned()).or_default();
     if !groups.iter().any(|g| g.id == out.revert_group_id) {
-        groups.push(RevertGroup { id: out.revert_group_id.clone(), count: out.reverted_count });
+        groups.push(RevertGroup {
+            id: out.revert_group_id.clone(),
+            count: out.reverted_count,
+            cancelled_count: receipt.cancelled_work_ids.len(),
+        });
     }
 }
 
@@ -176,7 +180,12 @@ fn finish_undo(
             && ticket.pending.current(&root.app.conn) && code == "not_found"
             && details.get("entity").and_then(|v| v.as_str()) == Some("revert_group")
             && details.get("id").and_then(|v| v.as_str()) == Some(group_id) => Ok(None),
-        other => other.map(Some),
+        other => other.map(|receipt| {
+            let cancelled = root.app.revert_groups.get(&ticket.key.0)
+                .and_then(|groups| groups.iter().find(|g| g.id == group_id))
+                .map_or(0, |group| group.cancelled_count);
+            Some((receipt, cancelled))
+        }),
     };
     ticket.finish(root, checked, |root, _| restored(&mut root.app, &ticket.key.0, group_id),
         |app, checked| match checked {
@@ -192,9 +201,10 @@ fn finish_undo(
 
 fn same_edit(old: &EditNodeRequest, new: &EditNodeRequest) -> bool {
     // Deliberately exhaustive: a new request field must participate too.
-    let EditNodeRequest { content, attachments, annotations, cancel_running_works, revert_turn_l_a2, regenerate } = new;
+    let EditNodeRequest { content, attachments, annotations, cancel_running_works, cancel_work_ids, revert_turn_l_a2, regenerate } = new;
     old.content == *content && old.attachments == *attachments && old.annotations == *annotations
         && old.cancel_running_works == *cancel_running_works && old.revert_turn_l_a2 == *revert_turn_l_a2
+        && old.cancel_work_ids == *cancel_work_ids
         && old.regenerate == *regenerate
 }
 
@@ -665,6 +675,23 @@ mod tests {
     }
 
     #[test]
+    fn undo_only_reports_tasks_cancelled_by_its_own_group() {
+        let mut root = setup();
+        let mut cancelled = revert("r1");
+        cancelled.cancelled_work_ids.push("work".into());
+        remember(&mut root.app, "a", &cancelled);
+        remember(&mut root.app, "a", &revert("r2"));
+        for (id, expected) in [
+            ("r2", "已恢复 2 条消息"),
+            ("r1", "已恢复 2 条消息。此前取消的 1 个任务未恢复"),
+        ] {
+            let ticket = tree(&mut root);
+            finish_undo(&ticket, &mut root, id, Ok(undo(id)));
+            assert_eq!(root.app.toasts.last().unwrap().message, expected);
+        }
+    }
+
+    #[test]
     fn malformed_reverts_and_failed_undo_cannot_lose_or_move_a_group() {
         let mut root = setup();
         let parent = Some("n0".into());
@@ -686,9 +713,7 @@ mod tests {
         ] {
             let success = response.is_ok();
             let pending = tree(&mut root);
-            pending.finish(&mut root, response, |r, res| {
-                restored(&mut r.app, &res.chat_id, &res.revert_group_id);
-            }, apply::undo_revert);
+            finish_undo(&pending, &mut root, "r2", response);
             assert_eq!(root.app.revert_groups["a"].len(), if success { 1 } else { 2 });
             assert_eq!(root.app.revert_groups["a"][0].id, "r1");
             assert_eq!(root.app.revert_groups["b"][0].id, "r2");
@@ -732,7 +757,7 @@ mod tests {
     #[test]
     fn manual_edit_retry_matches_editor_request_daemon_and_original_deadline() {
         use super::super::drafts::begin_edit;
-        for change in ["same", "stale_401", "content", "flags", "attachments", "annotations", "epoch", "token", "expired",
+        for change in ["same", "stale_401", "content", "flags", "cancel_scope", "attachments", "annotations", "epoch", "token", "expired",
                        "reopened", "reselected", "rejected", "unknown_epoch", "transient", "acknowledged"] {
             let mut root = setup();
             if change != "unknown_epoch" {
@@ -760,6 +785,7 @@ mod tests {
             match change {
                 "content" => request.content.push(' '),
                 "flags" => request.regenerate = false,
+                "cancel_scope" => request.cancel_work_ids = Some(vec!["work".into()]),
                 "attachments" => request.attachments = Some(vec![]),
                 "annotations" => request.annotations = Some(vec![]),
                 "epoch" => {

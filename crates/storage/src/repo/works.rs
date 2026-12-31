@@ -46,6 +46,7 @@ use crate::time::u64_to_i64;
 mod commands;
 mod history;
 pub mod notifications;
+mod swarm;
 pub mod workspace;
 use workspace::{WorkWorkspace, WorkspaceOrigin};
 

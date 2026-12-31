@@ -636,7 +636,7 @@ pub(super) fn submit(
     ids: &[String],
     emit: &impl Fn(EventMsg),
 ) {
-    if state.is_boost() {
+    if state.is_boost() || state.is_swarm() {
         for patch in &mut result.state_patches {
             if let StatePatch::SubmitVerificationVerdict { verdict } = patch {
                 for id in review_ids(state) {

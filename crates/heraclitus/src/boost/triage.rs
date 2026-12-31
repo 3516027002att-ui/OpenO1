@@ -752,6 +752,9 @@ impl IntakeTriage {
                     profile.kind
                 ),
             },
+            WorkExecutionTier::Swarm => ExecutionRouteDecision::HeraclitusOrchestrated {
+                reason: "Named team with a shared board and independent verification".into(),
+            },
             WorkExecutionTier::Pro => ExecutionRouteDecision::HeraclitusOrchestrated {
                 reason: format!(
                     "Explicit Pro multi-agent execution tier selected (Complexity={complexity:?}, TaskKind={task_kind:?}, Profile={:?})",

@@ -112,7 +112,7 @@ DeepSeek Chat Completions 同时使用思考和工具时，需要回传助手原
 
 聊天记录、任务检查点和摘要都不保存原始推理。重新打开对话或恢复任务时，如果某条旧回复缺少原始推理，OpenO1 会把它的可见正文、工具调用和对应结果标为历史引用交给模型。旧工具调用不会因此重新执行。
 
-选择「OpenAI 兼容」且使用 `https://api.deepseek.com` 时，OpenO1 自动按 DeepSeek 接口处理。第三方网关需要明确选择「DeepSeek」才能使用上述回传机制。请先确认网关可信且支持该格式。
+选择「OpenAI 兼容」且官方地址规范化后为 `https://api.deepseek.com` 时，OpenO1 自动按 DeepSeek 接口处理（构造客户端及 `for_endpoint` 前先剥离尾部 `/chat/completions`、`/responses` 并保留 query）。第三方「OpenAI 兼容」网关默认**不会**自动回传私有 `reasoning_content`，需要通过每模型配置 `model_profiles.reasoning_replay_mode = tool_history` 显式开启；即便供应商显式设为 `deep_seek`，明显非 DeepSeek 家族模型（如 `muse-ember-1.1`、`gpt-*`、`claude-*`、`gemini-*`、`qwen*` 等）也会将自动回放降为 `Omit`，且不套用 `Temperature::WhenOff`（同时每模型还支持覆盖 `temperature_policy` 与 `output_token_field`）。`deepseek-r1*` 不在 DeepSeek 思考白名单中。SSE 流解析会通过 `target: "openo1.sse_schema"` 输出字段名级（无值、无密钥）`debug` 日志用于排查 `reasoning_text = NULL`。
 
 ## 连接测试能确认什么
 

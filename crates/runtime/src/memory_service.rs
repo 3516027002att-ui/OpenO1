@@ -148,6 +148,11 @@ impl MemoryService {
     }
 
     pub async fn create_memory_user(&self, input: CreateMemory) -> RuntimeResult<MemoryEntry> {
+        if input.layer == MemoryLayer::LA2 {
+            return Err(RuntimeError::InvalidArgument(
+                "已保存的记忆（L-A2）由对话中的 Agent 根据你的明确要求自动记录，不支持手动新建；如需长期指令请添加到「用户指令（L-A1）」。".to_string(),
+            ));
+        }
         Ok(self
             .storage
             .memory()
@@ -160,6 +165,12 @@ impl MemoryService {
         id: &str,
         patch: UpdateMemoryPatch,
     ) -> RuntimeResult<MemoryEntry> {
+        let existing = self.get_memory(id).await?;
+        if existing.layer == MemoryLayer::LA2 {
+            return Err(RuntimeError::InvalidArgument(
+                "已保存的记忆（L-A2）仅支持查看和删除，不支持手动修改；如需更新请在对话中告诉 Agent 或删除后重新记录。".to_string(),
+            ));
+        }
         Ok(self
             .storage
             .memory()
@@ -176,6 +187,12 @@ impl MemoryService {
     }
 
     pub async fn restore_memory(&self, historical_id: &str) -> RuntimeResult<MemoryEntry> {
+        let target = self.get_memory(historical_id).await?;
+        if target.layer == MemoryLayer::LA2 && target.status != MemoryStatus::Active {
+            return Err(RuntimeError::InvalidArgument(
+                "已保存的记忆（L-A2）不支持通过恢复历史版本进行修改或复活。".to_string(),
+            ));
+        }
         Ok(self.storage.memory().restore_memory(historical_id).await?)
     }
 
@@ -629,8 +646,114 @@ mod tests {
             panic!("expected Updated");
         };
         assert_eq!(updated.confidence_bps, 10_000);
-        assert!(updated.tags.contains(&"prefs".to_string()));
+        assert!(updated.tags.contains(&"prefs".into()));
         assert!(updated.tags.contains(&"attribution:explicit_remember".to_string()));
         assert!(!updated.tags.contains(&"attribution:user_stated".to_string()));
+    }
+
+    #[tokio::test]
+    async fn user_cannot_create_update_or_restore_la2_but_can_delete_and_runtime_keeps_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(openo1_storage::StorageConfig::in_dir(dir.path())).unwrap();
+        let bus = EventBus::new(storage.clone(), 16).await.unwrap();
+        let svc = MemoryService::new(storage, bus);
+
+        // User cannot manually create L-A2.
+        let err = svc
+            .create_memory_user(CreateMemory {
+                layer: MemoryLayer::LA2,
+                title: "manual".into(),
+                summary_text: "should fail".into(),
+                detail_text: String::new(),
+                tags: Vec::new(),
+                user_locked: false,
+                source_chat_id: None,
+                source_node_range: None,
+                confidence_bps: 10_000,
+                salience_bps: 10_000,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidArgument(_)));
+
+        // ChatRuntime creates v1 and supersedes it with v2.
+        let SaveExplicitMemoryOutcome::Created(v1) = svc
+            .save_explicit_memory_from_chat(SaveExplicitMemoryInput {
+                title: "tone".into(),
+                summary_text: "用户希望回复直接深入，不要浅尝辄止。".into(),
+                detail_text: String::new(),
+                tags: Vec::new(),
+                attribution: MemoryAttribution::ExplicitRemember,
+                scope: MemoryScope::LongTerm,
+                supersede_memory_id: None,
+                source_chat_id: Some("c1".into()),
+                source_node_range: Some("n1".into()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        let SaveExplicitMemoryOutcome::Updated(v2) = svc
+            .save_explicit_memory_from_chat(SaveExplicitMemoryInput {
+                title: "tone".into(),
+                summary_text: "用户希望分析类回答展开关键推理细节。".into(),
+                detail_text: String::new(),
+                tags: Vec::new(),
+                attribution: MemoryAttribution::ExplicitRemember,
+                scope: MemoryScope::LongTerm,
+                supersede_memory_id: Some(v1.id.clone()),
+                source_chat_id: Some("c1".into()),
+                source_node_range: Some("n2".into()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Updated");
+        };
+
+        // User cannot update active L-A2.
+        let err = svc
+            .update_memory_user(
+                &v2.id,
+                UpdateMemoryPatch {
+                    expected_version: v2.version,
+                    summary_text: Some("tampered".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidArgument(_)));
+
+        // User cannot restore superseded L-A2 v1.
+        let err = svc.restore_memory(&v1.id).await.unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidArgument(_)));
+
+        // User CAN delete active L-A2 v2, and cannot restore deleted v2 either.
+        svc.delete_memory_user(&v2.id, v2.version).await.unwrap();
+        let err = svc.restore_memory(&v2.id).await.unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidArgument(_)));
+
+        // Turn rollback helper still works for L-A2 created by ChatRuntime.
+        let SaveExplicitMemoryOutcome::Created(v3) = svc
+            .save_explicit_memory_from_chat(SaveExplicitMemoryInput {
+                title: "editor2".into(),
+                summary_text: "用户偏好 Helix 编辑器。".into(),
+                detail_text: String::new(),
+                tags: Vec::new(),
+                attribution: MemoryAttribution::ExplicitRemember,
+                scope: MemoryScope::LongTerm,
+                supersede_memory_id: None,
+                source_chat_id: Some("c1".into()),
+                source_node_range: Some("n3".into()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        let reverted = svc.revert_turn_la2_memories(&[v3.id.clone()]).await.unwrap();
+        assert_eq!(reverted, vec![v3.id]);
     }
 }

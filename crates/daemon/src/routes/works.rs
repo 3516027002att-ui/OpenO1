@@ -4,6 +4,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use openo1_heraclitus::WorkInjection;
 use openo1_protocol::ReviewDecision;
+use openo1_protocol::SwarmBoard;
 use openo1_protocol::WorkCommandPage;
 use openo1_protocol::WorkHistoryPage;
 use openo1_protocol::WorkerControlAction;
@@ -181,6 +182,20 @@ pub async fn get_work_history(
         .work_history(&id, query.before, query.limit.unwrap_or(64))
         .await?;
     Ok(Json(page))
+}
+
+pub async fn get_work_swarm(
+    State(state): State<DaemonState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<WorkEventsQuery>,
+) -> ApiResult<Json<SwarmBoard>> {
+    let board = state
+        .runtime
+        .storage()
+        .works()
+        .swarm_page(&id, query.before, query.limit.unwrap_or(64))
+        .await?;
+    Ok(Json(board))
 }
 
 /// `POST /v1/works/{id}/cancel`
@@ -389,6 +404,110 @@ mod tests {
     use openo1_runtime::OpenO1Runtime;
     use openo1_storage::UpdateWorkState;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn swarm_work_routes_guard_creation_and_page_only_the_public_board() -> anyhow::Result<()>
+    {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, header};
+        use openo1_protocol::{SwarmPost, SwarmPostKind, SwarmState};
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir()?;
+        let state = DaemonState::new(
+            OpenO1Runtime::open_in_dir(home.path()).await?,
+            crate::SecurityConfig::new("test", 0, vec![]),
+            0,
+            CancellationToken::new(),
+        );
+        for invalid in [
+            json!({"execution_tier":"swarm", "prompt":"/plan inspect"}),
+            json!({"execution_tier":"swarm", "prompt":"inspect", "boost_route":"implementer"}),
+            json!({"execution_tier":"swarm", "prompt":"inspect", "workflow_json":{}}),
+        ] {
+            let req = serde_json::from_value(invalid)?;
+            let err = create_work(State(state.clone()), ApiJson(req))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert!(err.message.contains("Swarm"));
+        }
+        let repo = state.runtime.storage().works();
+        assert!(repo.list_works(None, None, None, 1).await?.is_empty());
+        for tier in ["swarm", "standard"] {
+            repo.create_work(serde_json::from_value(json!({
+                "id":tier, "execution_tier":tier, "prompt":"private work prompt",
+            }))?)
+            .await?;
+        }
+        let app = crate::build_router(state.clone());
+        let get = |path: &str| {
+            let req = Request::get(path)
+                .header(header::HOST, "localhost")
+                .header(header::AUTHORIZATION, "Bearer test")
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        let health = get("/v1/health").await?;
+        assert_eq!(health.status(), StatusCode::OK);
+        let health: Value =
+            serde_json::from_slice(&to_bytes(health.into_body(), 128 * 1024).await?)?;
+        for feature in [
+            "work_swarm",
+            "work_history",
+            "work_dynamic_workflow",
+            "work_boost_route",
+        ] {
+            assert_eq!(health[feature], true, "{feature}");
+        }
+        assert_eq!(
+            get("/v1/works/missing/swarm").await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        for path in ["/v1/works/standard/swarm", "/v1/works/swarm/swarm?limit=0"] {
+            assert_eq!(get(path).await?.status(), StatusCode::BAD_REQUEST);
+        }
+        let board = |path: &str| {
+            let response = get(path);
+            async move {
+                let response = response.await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = to_bytes(response.into_body(), 128 * 1024).await.unwrap();
+                assert!(
+                    !std::str::from_utf8(&bytes)
+                        .unwrap()
+                        .contains("private work prompt")
+                );
+                serde_json::from_slice::<SwarmBoard>(&bytes).unwrap()
+            }
+        };
+        let mut snapshot = SwarmState::empty("swarm".into());
+        assert_eq!(board("/v1/works/swarm/swarm").await.state, snapshot);
+        snapshot.revision = 1;
+        snapshot.head_seq = 66;
+        let posts = (1..=66)
+            .map(|seq| SwarmPost {
+                seq,
+                ts_ms: seq,
+                sender: "coordinator".into(),
+                recipients: vec![],
+                kind: SwarmPostKind::Message,
+                body: format!("post {seq}"),
+                reply_to: None,
+            })
+            .collect::<Vec<_>>();
+        repo.publish_swarm(&snapshot, &posts).await?;
+        let page = board("/v1/works/swarm/swarm").await;
+        assert_eq!(page.state, snapshot);
+        assert_eq!(page.posts, posts[2..]);
+        assert_eq!(page.next_before, Some(3));
+        let older = board("/v1/works/swarm/swarm?before=3&limit=1").await;
+        assert_eq!(older.posts, posts[1..2]);
+        assert_eq!(older.next_before, Some(2));
+        state.runtime.shutdown().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn locked_tier_rejects_new_work_and_rechecks_legacy_workflow_on_resume() -> anyhow::Result<()> {

@@ -7,6 +7,23 @@ use crate::api::dto::{
 use crate::app::state::ModelsView;
 use openo1_protocol::{ModelCapabilities, ProviderDialect};
 
+pub fn profile_for<'a>(
+    p: &'a ModelProviderView,
+    id: &str,
+) -> Option<&'a crate::api::dto::ModelProfileView> {
+    p.model_profiles.iter().find(|pf| pf.model_id == id)
+}
+
+pub fn effective_supports_vision(p: &ModelProviderView, id: &str) -> bool {
+    profile_for(p, id)
+        .and_then(|pf| pf.supports_vision)
+        .unwrap_or(p.supports_vision)
+}
+
+pub fn effective_enabled(p: &ModelProviderView, id: &str) -> bool {
+    p.enabled && profile_for(p, id).is_none_or(|pf| pf.enabled)
+}
+
 pub fn model_ids(p: &ModelProviderView) -> impl Iterator<Item = &str> {
     let default = p.default_model.as_str();
     std::iter::once(default)
@@ -20,17 +37,31 @@ pub fn model_ids(p: &ModelProviderView) -> impl Iterator<Item = &str> {
 }
 
 pub fn capabilities(provider: &ModelProviderView, id: &str) -> ModelCapabilities {
-    let dialect = match provider.dialect {
-        StoredProviderDialect::OpenAiResponses => ProviderDialect::OpenAiResponses,
-        StoredProviderDialect::DeepSeek => ProviderDialect::DeepSeek,
-        _ => ProviderDialect::OpenAiCompatible,
-    };
-    ModelCapabilities::for_model(
+    let profile = profile_for(provider, id);
+    let dialect = profile
+        .and_then(|pf| pf.dialect_override)
+        .unwrap_or(match provider.dialect {
+            StoredProviderDialect::OpenAiResponses => ProviderDialect::OpenAiResponses,
+            StoredProviderDialect::DeepSeek => ProviderDialect::DeepSeek,
+            _ => ProviderDialect::OpenAiCompatible,
+        });
+    let base_url = profile
+        .and_then(|pf| pf.override_base_url.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&provider.base_url);
+    let supports_reasoning = profile
+        .and_then(|pf| pf.supports_reasoning)
+        .unwrap_or(provider.supports_reasoning);
+    let mut caps = ModelCapabilities::for_model(
         dialect,
-        &provider.base_url,
+        base_url,
         id,
-        provider.kind == ModelProviderKind::Llm && provider.supports_reasoning,
-    )
+        provider.kind == ModelProviderKind::Llm && supports_reasoning,
+    );
+    if let Some(pf) = profile {
+        caps = caps.with_overrides(pf.temperature_policy, pf.output_token_field);
+    }
+    caps
 }
 
 #[derive(Clone, Copy)]
@@ -68,7 +99,8 @@ impl ModelsView {
             let provider = self.providers.iter().find(|p| {
                 p.enabled && p.kind == ModelProviderKind::Llm && p.id == selection.provider_id
             })?;
-            let id = model_ids(provider).find(|id| *id == selection.model_id)?;
+            let id = model_ids(provider)
+                .find(|id| *id == selection.model_id && effective_enabled(provider, id))?;
             return Some(Choice {
                 provider,
                 id,
@@ -120,6 +152,17 @@ impl ModelsView {
         Some(base)
     }
 
+    pub fn legacy_binding_count(&self) -> usize {
+        self.bindings
+            .iter()
+            .filter(|b| b.role != "chat" && b.role != "work_standard")
+            .count()
+    }
+
+    pub fn resolved_info_for(&self, role: &str) -> Option<&crate::api::dto::ResolvedBindingInfo> {
+        self.resolved_bindings.iter().find(|r| r.role == role)
+    }
+
     fn role_choice(&self, roles: &[&str]) -> Option<Choice<'_>> {
         let available = |p: &&ModelProviderView| p.enabled && p.kind == ModelProviderKind::Llm;
         for &role in roles {
@@ -131,11 +174,14 @@ impl ModelsView {
                     .find(|p| p.id == binding.provider_id)
             {
                 let id = if binding.model_id.trim().is_empty() {
-                    let Some(default) = model_ids(provider).next() else {
+                    let Some(default) = model_ids(provider).find(|m| effective_enabled(provider, m)) else {
                         continue;
                     };
                     default
                 } else {
+                    if !effective_enabled(provider, binding.model_id.as_str()) {
+                        continue;
+                    }
                     binding.model_id.as_str()
                 };
                 return Some(Choice {
@@ -151,7 +197,7 @@ impl ModelsView {
             .find_map(|provider| {
                 Some(Choice {
                     provider,
-                    id: model_ids(provider).next()?,
+                    id: model_ids(provider).find(|m| effective_enabled(provider, m))?,
                     binding: None,
                 })
             })

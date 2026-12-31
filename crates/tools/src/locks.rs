@@ -317,6 +317,10 @@ pub struct CachedNetworkResponse {
     pub title: Option<String>,
     pub extracted_text: String,
     pub raw_bytes_len: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
     pub content_sha256: String,
     pub fetched_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -116,13 +116,12 @@ pub(super) fn after_editor(root: &Root, width: f32) -> El {
                 .hover(t.accent_soft)
                 .press(t.press_overlay)
                 .press_scale(motion::PRESS_SCALE)
-                .child(icons::icon("layers", 16.0, t.accent_text))
+                .child(icons::icon("layers", 14.0, t.text_secondary))
                 .child(
                     text("转为任务草稿")
-                        .font(tokens::body())
-                        .color(t.accent_text),
+                        .font(tokens::caption())
+                        .color(t.text_secondary),
                 )
-                .child(icons::icon("up-right", 13.0, t.accent_text))
                 .on_press(|root: &mut Root, tx: &mut Tx| {
                     if may_copy(root) {
                         let prompt = root.ui.composer.text.clone();

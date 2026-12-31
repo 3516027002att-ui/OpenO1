@@ -72,9 +72,12 @@ use uuid::Uuid;
 
 use crate::attachment_text::TurnFiles;
 use crate::chat_tools::ChatToolBindings;
+use crate::chat_tools::ChatToolCatalog;
+use crate::chat_tools::RequestToolsHandler;
 use crate::chat_tools::TurnReceipts;
 use crate::chat_tools::chat_tool_scope;
 use crate::chat_tools::live_result;
+use crate::chat_tools::recover_activated_tools_from_history;
 use crate::chat_tools::register_report_tools;
 use crate::chat_tools::register_turn_tools;
 use crate::dream::DreamEngine;
@@ -274,9 +277,12 @@ pub struct EditNodeRequest {
     pub attachments: Option<Vec<String>>,
     #[serde(default)]
     pub annotations: Option<Vec<InlineAnnotation>>,
-    /// Explicit opt-in flag: NEVER silently kills running child Works unless true.
+    /// Legacy opt-in to all linked active Works when no explicit list is present.
     #[serde(default)]
     pub cancel_running_works: bool,
+    /// An explicit list overrides the legacy flag, including an empty list.
+    #[serde(default, deserialize_with = "cancel_scope", skip_serializing_if = "Option::is_none")]
+    pub cancel_work_ids: Option<Vec<String>>,
     /// Explicit opt-in flag: NEVER silently deletes turn-created L-A2 memories unless true.
     #[serde(default)]
     pub revert_turn_l_a2: bool,
@@ -300,9 +306,12 @@ pub struct BranchNodeRequest {
 /// Request payload for `POST /v1/chats/:id/nodes/:node_id/revert`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RevertNodeRequest {
-    /// Explicit opt-in flag: NEVER silently kills running child Works unless true.
+    /// Legacy opt-in to all linked active Works when no explicit list is present.
     #[serde(default)]
     pub cancel_running_works: bool,
+    /// An explicit list overrides the legacy flag, including an empty list.
+    #[serde(default, deserialize_with = "cancel_scope", skip_serializing_if = "Option::is_none")]
+    pub cancel_work_ids: Option<Vec<String>>,
     /// Explicit opt-in flag: NEVER silently deletes turn-created L-A2 memories unless true.
     #[serde(default)]
     pub revert_turn_l_a2: bool,
@@ -329,6 +338,25 @@ pub struct UndoRevertResult {
     pub chat_id: String,
     pub revert_group_id: String,
     pub restored_count: usize,
+}
+
+// Missing means a legacy client. An explicit null must never opt into all tasks.
+fn cancel_scope<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(de).map(Some)
+}
+
+/// Iterate the transaction's unique active ids, never the client-provided list.
+/// A scoped client leaves the legacy flag false so older daemons do nothing.
+fn selected_work_ids<'a>(
+    linked: &'a [String],
+    all: bool,
+    requested: Option<&'a [String]>,
+) -> impl Iterator<Item = &'a String> {
+    let linked = if requested.map_or(all, |ids| !ids.is_empty()) { linked } else { &[] };
+    let selected = requested
+        .filter(|_| !linked.is_empty())
+        .map(|ids| ids.iter().collect::<std::collections::HashSet<_>>());
+    linked.iter().filter(move |id| selected.as_ref().is_none_or(|set| set.contains(*id)))
 }
 
 fn default_true() -> bool {
@@ -703,6 +731,10 @@ impl ChatEngine {
         // Older clients still send this database compatibility field.
         input.execution_tier = Default::default();
         Ok(self.storage.chats().create_chat(input).await?)
+    }
+
+    pub async fn fork_chat(&self, chat_id: &str) -> RuntimeResult<Chat> {
+        Ok(self.storage.chats().fork_chat(chat_id).await?)
     }
 
     pub async fn get_chat(&self, chat_id: &str) -> RuntimeResult<Chat> {
@@ -1503,6 +1535,7 @@ impl ChatEngine {
                 &outcome.side_effects.linked_active_work_ids,
                 &outcome.side_effects.linked_la2_memory_ids,
                 req.cancel_running_works,
+                req.cancel_work_ids.as_deref(),
                 req.revert_turn_l_a2,
             )
             .await;
@@ -1633,6 +1666,7 @@ impl ChatEngine {
                 &outcome.side_effects.linked_active_work_ids,
                 &outcome.side_effects.linked_la2_memory_ids,
                 req.cancel_running_works,
+                req.cancel_work_ids.as_deref(),
                 req.revert_turn_l_a2,
             )
             .await;
@@ -2126,6 +2160,9 @@ impl ChatEngine {
             .is_some();
         let receipts = Arc::new(TurnReceipts::new(tool_scope));
         let attached_text = Arc::new(attached_text);
+        let can_write_attachment = !chat.temporary
+            && capability_policy.allow_workspace_write
+            && capability_policy.permission_tier != openo1_protocol::PermissionTier::ReadOnly;
         register_turn_tools(
             &mut tool_registry,
             ChatToolBindings {
@@ -2143,38 +2180,48 @@ impl ChatEngine {
             },
             Some(Arc::clone(&receipts)),
             Arc::clone(&attached_text),
+            can_write_attachment,
         );
+
+        let has_attachments = !user_node.attachments.is_empty() || !attached_text.is_empty();
+        let recovered_tools = match &history_arc {
+            Ok(h) => {
+                let guard = h.lock().await;
+                recover_activated_tools_from_history(guard.items())
+            }
+            Err(_) => Vec::new(),
+        };
+        let mut all_specs = tool_registry.specs();
+        all_specs.push(RequestToolsHandler::placeholder_spec());
+        let tool_catalog = ChatToolCatalog::new(all_specs, has_attachments, &recovered_tools);
+        tool_registry.register(Arc::new(RequestToolsHandler::new(tool_catalog.clone())));
 
         let tool_runtime = ToolCallRuntime::with_coordinator(
             Arc::new(ToolRouter::new(tool_registry)),
             Arc::clone(self.capabilities.coordinator()),
         );
 
-        let capabilities = self.capabilities.render_prompt_appendix(
-            &capability_policy, ExecutionTier::ChatLight, Some(allowed_kinds),
-        );
         let skill_registry = openo1_tools::SkillRegistry::shared_for_workspace(Some(&workspace_root));
         let skill_index = skill_registry.refresh_and_render_index();
         let can_recall_memory = chat.reference_memory;
         let can_save_memory = !chat.temporary;
         let active_project_ctx = if chat.temporary { "" } else { &project_context };
         let instructions = assemble_single_system_prompt(
-            &capabilities,
             &skill_index,
             &zone1,
             active_project_ctx,
-            chat.temporary,
             can_recall_memory,
             can_save_memory,
             has_loop_tool,
         );
         let frozen_time_line = format_time_line((user_node.created_at_ms / 1000) as i64);
-        let tool_schema_tokens: u64 = tool_runtime
-            .router()
-            .specs()
-            .iter()
-            .map(|s| openo1_protocol::approx_token_count(&serde_json::to_string(s).unwrap_or_default()) as u64)
-            .sum();
+        let (
+            active_tool_schema_tokens,
+            total_tool_schema_tokens,
+            active_tools_count,
+            total_tools_count,
+        ) = tool_catalog.token_metrics();
+        let tool_schema_tokens = active_tool_schema_tokens;
         let skill_index_tokens = openo1_protocol::approx_token_count(&skill_index) as u64;
         let zone1_tokens = openo1_protocol::approx_token_count(&zone1.rendered_text) as u64;
         let project_tokens = openo1_protocol::approx_token_count(active_project_ctx) as u64;
@@ -2200,6 +2247,10 @@ impl ChatEngine {
             time_line_changed = false,
             system_prompt_tokens,
             tool_schema_tokens,
+            active_tool_schema_tokens,
+            total_tool_schema_tokens,
+            active_tools_count,
+            total_tools_count,
             skill_index_tokens,
             zone1_tokens,
             project_tokens,
@@ -2237,6 +2288,7 @@ impl ChatEngine {
             WorkIntent::parse(&user_node.content_text).map(|v| v.0),
             chat_id.clone(),
             receipts,
+            tool_catalog,
             attached_text,
             capability_policy.clone(),
             self.current_loopback_port(),
@@ -3066,19 +3118,18 @@ impl ChatEngine {
         linked_active_work_ids: &[String],
         linked_la2_memory_ids: &[String],
         cancel_running_works: bool,
+        cancel_work_ids: Option<&[String]>,
         revert_turn_l_a2: bool,
     ) -> (Vec<String>, Vec<String>) {
         let mut cancelled_work_ids = Vec::new();
-        if cancel_running_works {
-            for wid in linked_active_work_ids {
-                if self
-                    .work_manager
-                    .cancel_work(wid)
-                    .await
-                    .is_ok_and(|work| work.status == openo1_storage::WorkStatus::Cancelled)
-                {
-                    cancelled_work_ids.push(wid.clone());
-                }
+        for wid in selected_work_ids(linked_active_work_ids, cancel_running_works, cancel_work_ids) {
+            if self
+                .work_manager
+                .cancel_work(wid)
+                .await
+                .is_ok_and(|work| work.status == openo1_storage::WorkStatus::Cancelled)
+            {
+                cancelled_work_ids.push(wid.clone());
             }
         }
 
@@ -3222,6 +3273,7 @@ struct ChatTurnHook {
     binary_artifact_writer: Option<Arc<dyn BinaryArtifactWriter>>,
     library_repo: Option<openo1_storage::LibraryRepo>,
     receipts: Arc<TurnReceipts>,
+    tool_catalog: ChatToolCatalog,
     valid_receipt_ids: Arc<StdRwLock<std::collections::HashSet<String>>>,
     skill_registry: openo1_tools::SkillRegistry,
     frozen_time_line: String,
@@ -3233,6 +3285,7 @@ impl ChatTurnHook {
         intent: Option<openo1_protocol::WorkIntent>,
         chat_id: String,
         receipts: Arc<TurnReceipts>,
+        tool_catalog: ChatToolCatalog,
         attached_text: Arc<TurnFiles>,
         capability_policy: CapabilityPolicy,
         daemon_loopback_port: Option<u16>,
@@ -3250,6 +3303,7 @@ impl ChatTurnHook {
             binary_artifact_writer,
             library_repo,
             receipts,
+            tool_catalog,
             valid_receipt_ids: Arc::new(StdRwLock::new(std::collections::HashSet::new())),
             skill_registry,
             frozen_time_line,
@@ -3268,6 +3322,9 @@ impl TurnHook for ChatTurnHook {
     }
 
     async fn before_model_step(&self, _step: usize, req: &mut openo1_core::ModelRequest) {
+        // Plan B append-only two-tier tool catalog: keep only Tier-1 + activated/auto-mounted tools.
+        self.tool_catalog
+            .apply_to_request_tools(&mut req.tools, &self.capability_policy, self.intent);
         if let Some(content) = req.input.iter_mut().rev().find_map(|item| match item {
             ResponseItem::Message {
                 role: Role::User,
@@ -3388,10 +3445,15 @@ impl TurnHook for ChatTurnHook {
             receipt["work_id"] = Value::String(id.to_owned());
         }
         let index = self.receipts.push(receipt);
-        (truncated && archived.is_some()).then(|| format!(
-            "[Full result available via read_tool_output, node_id={}, index={index}, start_byte=0]",
-            self.receipts.node_id
-        ))
+        if truncated && archived.is_some() {
+            // Event-driven zero-RTT mount: expose `read_tool_output` starting next step.
+            self.tool_catalog.auto_mount_tool("read_tool_output");
+            return Some(format!(
+                "[Full result available via read_tool_output, node_id={}, index={index}, start_byte=0]",
+                self.receipts.node_id
+            ));
+        }
+        None
     }
 }
 
@@ -3454,7 +3516,11 @@ fn is_sensitive_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     [
         "api_key",
+        "api-key",
+        "x-api-key",
         "apikey",
+        "x-subscription-token",
+        "x-auth-token",
         "token",
         "secret",
         "password",
@@ -3469,43 +3535,115 @@ fn is_sensitive_key(key: &str) -> bool {
 
 fn redact_inline_secrets(input: &str) -> String {
     let mut out = input.to_owned();
-    let mut search_from = 0usize;
-    while search_from < out.len() {
-        let lower_tail = out[search_from..].to_ascii_lowercase();
-        let Some(rel) = lower_tail.find("bearer ") else {
-            break;
-        };
-        let start = search_from + rel + 7;
-        let end = out[start..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
-            .map_or(out.len(), |i| start + i);
-        if end > start && &out[start..end] != "[redacted]" {
-            out.replace_range(start..end, "[redacted]");
-            search_from = start + "[redacted]".len();
-        } else {
-            search_from = out[end..]
-                .chars()
-                .next()
-                .map_or(out.len(), |c| end + c.len_utf8());
+    let redact_after_label = |text: &mut String, labels: &[&str], stop_on_amp: bool| {
+        for label in labels {
+            let mut search_from = 0usize;
+            while search_from < text.len() {
+                let lower_tail = text[search_from..].to_ascii_lowercase();
+                let Some(rel) = lower_tail.find(label) else {
+                    break;
+                };
+                let label_start = search_from + rel;
+                let has_boundary = label_start == 0
+                    || !text.as_bytes()[label_start - 1].is_ascii_alphanumeric()
+                        && text.as_bytes()[label_start - 1] != b'_';
+                let mut start = label_start + label.len();
+                if !has_boundary {
+                    search_from = start;
+                    continue;
+                }
+                while start < text.len() && text.as_bytes()[start] == b' ' {
+                    start += 1;
+                }
+                let end = text[start..]
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '"' | '\'' | ',' | '}' | ']')
+                            || (stop_on_amp && matches!(c, '&' | '#'))
+                    })
+                    .map_or(text.len(), |i| start + i);
+                if end > start && &text[start..end] != "[redacted]" {
+                    // For `authorization: <scheme> <credential>`, keep the scheme token
+                    // and redact the following credential instead of leaking it.
+                    if *label == "authorization:" {
+                        let scheme = text[start..end].to_ascii_lowercase();
+                        if matches!(
+                            scheme.as_str(),
+                            "bearer" | "basic" | "token" | "digest" | "apikey"
+                        ) {
+                            let mut cred_start = end;
+                            while cred_start < text.len() && text.as_bytes()[cred_start] == b' ' {
+                                cred_start += 1;
+                            }
+                            let cred_end = text[cred_start..]
+                                .find(|c: char| {
+                                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']')
+                                })
+                                .map_or(text.len(), |i| cred_start + i);
+                            if cred_end > cred_start
+                                && &text[cred_start..cred_end] != "[redacted]"
+                            {
+                                text.replace_range(cred_start..cred_end, "[redacted]");
+                                search_from = cred_start + "[redacted]".len();
+                                continue;
+                            }
+                            search_from = cred_end;
+                            continue;
+                        }
+                    }
+                    text.replace_range(start..end, "[redacted]");
+                    search_from = start + "[redacted]".len();
+                } else {
+                    search_from = text[end..]
+                        .chars()
+                        .next()
+                        .map_or(text.len(), |c| end + c.len_utf8());
+                }
+            }
         }
-    }
-    search_from = 0;
-    while search_from < out.len() {
-        let Some(rel) = out[search_from..].find("sk-") else {
-            break;
-        };
-        let pos = search_from + rel;
-        let has_word_boundary = pos == 0
-            || !out.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                && out.as_bytes()[pos - 1] != b'_';
-        let end = out[pos + 3..]
-            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-            .map_or(out.len(), |i| pos + 3 + i);
-        if has_word_boundary && end.saturating_sub(pos + 3) >= 12 {
-            out.replace_range(pos..end, "[redacted]");
-            search_from = pos + "[redacted]".len();
-        } else {
-            search_from = pos + 3;
+    };
+
+    redact_after_label(&mut out, &["bearer "], false);
+    redact_after_label(
+        &mut out,
+        &[
+            "x-api-key:",
+            "api-key:",
+            "x-subscription-token:",
+            "x-auth-token:",
+            "authorization:",
+        ],
+        false,
+    );
+    redact_after_label(
+        &mut out,
+        &["api_key=", "apikey=", "access_token=", "token=", "key="],
+        true,
+    );
+
+    const SECRET_PREFIXES: &[&str] = &[
+        "sk-", "oc_", "AIza", "tvly-", "BSA", "exa-", "kb_", "gsk_", "xai-",
+    ];
+    for prefix in SECRET_PREFIXES {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let Some(rel) = out[search_from..].find(prefix) else {
+                break;
+            };
+            let pos = search_from + rel;
+            let has_word_boundary = pos == 0
+                || !out.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                    && out.as_bytes()[pos - 1] != b'_';
+            let val_start = pos + prefix.len();
+            let end = out[val_start..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .map_or(out.len(), |i| val_start + i);
+            if has_word_boundary && end.saturating_sub(val_start) >= 12 {
+                out.replace_range(pos..end, "[redacted]");
+                search_from = pos + "[redacted]".len();
+            } else {
+                search_from = val_start;
+            }
         }
     }
     out
@@ -3519,6 +3657,9 @@ fn extract_host_short(raw_url: &str) -> Option<String> {
 
 fn project_display_meta(tool_name: &str, meta: &Value) -> Option<Value> {
     match tool_name {
+        "read_attachment" | "write_attachment" => {
+            openo1_protocol::event::attachment_display_meta(tool_name, meta)
+        }
         "web_search" => {
             let queries: Vec<Value> = meta
                 .get("queries")
@@ -3794,18 +3935,17 @@ fn build_persisted_reply(
 }
 
 fn assemble_single_system_prompt(
-    cap_appendix: &str,
     skill_index: &str,
     zone1: &Zone1Snapshot,
     project: &str,
-    temporary: bool,
     can_recall_memory: bool,
     can_save_memory: bool,
     has_loop_tool: bool,
 ) -> String {
-    let include_memory_attribution = can_recall_memory || can_save_memory;
-    let mem_addendum = if include_memory_attribution {
-        openo1_protocol::CHAT_MEMORY_ATTRIBUTION_ADDENDUM
+    let include_memory_guardrail =
+        !zone1.rendered_text.trim().is_empty() || can_recall_memory || can_save_memory;
+    let mem_guardrail = if include_memory_guardrail {
+        openo1_protocol::CHAT_MEMORY_GUARDRAIL_SHORT
     } else {
         ""
     };
@@ -3814,25 +3954,16 @@ fn assemble_single_system_prompt(
     } else {
         ""
     };
-    let work_tools = if temporary {
-        ""
-    } else {
-        openo1_protocol::CHAT_TOOLS_WORK_PROMPT
-    };
     let mut out = String::with_capacity(
         openo1_protocol::OPENO1_AGENT_CORE_PROMPT.len()
             + openo1_protocol::CHAT_DIALOGUE_ADDENDUM.len()
             + loop_prompt.len()
-            + mem_addendum.len()
-            + openo1_protocol::CHAT_TOOLS_CORE_PROMPT.len()
-            + work_tools.len()
-            + openo1_protocol::SKILLS_PROTOCOL_PROMPT.len()
+            + mem_guardrail.len()
+            + openo1_protocol::CHAT_TOOLS_TIER1_PROMPT.len()
             + skill_index.len()
-            + openo1_protocol::MILESTONE_AND_BLOCKER_PROMPT.len()
-            + cap_appendix.len()
             + zone1.rendered_text.len()
             + project.len()
-            + 256,
+            + 128,
     );
     out.push_str(openo1_protocol::OPENO1_AGENT_CORE_PROMPT);
     out.push_str("\n\n");
@@ -3841,34 +3972,12 @@ fn assemble_single_system_prompt(
         out.push_str("\n\n");
         out.push_str(loop_prompt);
     }
-    if !mem_addendum.is_empty() {
+    if !mem_guardrail.is_empty() {
         out.push_str("\n\n");
-        out.push_str(mem_addendum);
+        out.push_str(mem_guardrail);
     }
     out.push_str("\n\n");
-    out.push_str(openo1_protocol::CHAT_TOOLS_CORE_PROMPT);
-    out.push_str("\n\n## 记忆与轻互动工具\n");
-    if can_recall_memory {
-        out.push_str(openo1_protocol::CHAT_TOOLS_MEMORY_RECALL_LINE);
-        out.push('\n');
-    }
-    if can_save_memory {
-        out.push_str(openo1_protocol::CHAT_TOOLS_SAVE_MEMORY_LINE);
-        out.push('\n');
-    }
-    out.push_str(openo1_protocol::CHAT_TOOLS_REACT_LINE);
-    if !work_tools.is_empty() {
-        out.push_str("\n\n");
-        out.push_str(work_tools);
-    }
-    out.push_str("\n\n");
-    out.push_str(openo1_protocol::SKILLS_PROTOCOL_PROMPT);
-    out.push_str("\n\n");
-    out.push_str(openo1_protocol::MILESTONE_AND_BLOCKER_PROMPT);
-    if !cap_appendix.is_empty() {
-        out.push_str("\n\n");
-        out.push_str(cap_appendix);
-    }
+    out.push_str(openo1_protocol::CHAT_TOOLS_TIER1_PROMPT);
     // Keep mutable blocks (`skill_index`, Zone 1, project context) strictly after immutable
     // Zone 0 guidance so skill edits never invalidate the fixed prefix cache.
     if !skill_index.is_empty() {
@@ -4110,6 +4219,98 @@ fn format_subagent_report_brief(notifs: &[WorkNotification]) -> String {
 /// Legacy Zone 0 constants moved into `openo1_protocol::prompts` for sharing across Chat & Work.
 
 #[cfg(test)]
+mod mutation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn edit_and_revert_only_cancel_selected_descendants_and_undo_never_restarts_them()
+    -> RuntimeResult<()> {
+        use openo1_storage::WorkStatus;
+
+        let home = tempfile::tempdir()?;
+        let runtime = crate::OpenO1Runtime::open_in_dir(home.path()).await?;
+        let storage = runtime.storage();
+        let chat = runtime.create_chat(CreateChat::default()).await?.id;
+        for id in ["a", "b", "child"] {
+            storage.chats().append_node(serde_json::from_value(json!({
+                "chat_id": chat, "id": id, "role": "user", "content_text": id
+            }))?).await?;
+            storage.works().create_work(serde_json::from_value(json!({
+                "id": id, "parent_chat_id": chat, "parent_node_id": id, "prompt": "test"
+            }))?).await?;
+        }
+        let plain = runtime.revert_node(&chat, "b", Default::default()).await?;
+        assert!(plain.cancelled_work_ids.is_empty());
+        assert_eq!(plain.outcome.side_effects.linked_active_work_ids.len(), 2);
+        runtime.undo_revert(&chat, &plain.outcome.revert_group_id).await?;
+        let scoped = runtime.revert_node(&chat, "b", RevertNodeRequest {
+            cancel_work_ids: Some(vec!["a".into(), "child".into()]),
+            ..Default::default()
+        }).await?;
+        assert_eq!(scoped.cancelled_work_ids, ["child"]);
+        runtime.undo_revert(&chat, &scoped.outcome.revert_group_id).await?;
+        assert_eq!(runtime.get_work("child").await?.status, WorkStatus::Cancelled);
+        assert_eq!(runtime.get_work("b").await?.status, WorkStatus::Queued);
+        let edit = runtime.edit_node(&chat, "b", EditNodeRequest {
+            content: "edit".into(), regenerate: false,
+            cancel_work_ids: Some(vec!["a".into(), "b".into(), "child".into()]),
+            ..Default::default()
+        }).await?;
+        assert_eq!(edit.cancelled_work_ids, ["b"]);
+        assert_eq!(runtime.get_work("b").await?.status, WorkStatus::Cancelled);
+        assert_eq!(runtime.get_work("a").await?.status, WorkStatus::Queued);
+        runtime.shutdown().await
+    }
+
+    #[test]
+    fn explicit_task_ids_override_legacy_scope_and_intersect_transaction_links() {
+        let linked = ["selected".to_owned(), "newly-linked".to_owned()];
+        let malformed = json!({"content":"new", "cancel_running_works":true, "cancel_work_ids":null});
+        assert!(serde_json::from_value::<EditNodeRequest>(malformed.clone()).is_err());
+        assert!(serde_json::from_value::<RevertNodeRequest>(malformed).is_err());
+        for (request, expected) in [
+            (json!({}), vec![]),
+            (json!({"cancel_running_works": false}), vec![]),
+            (json!({"cancel_running_works": true}), vec!["selected", "newly-linked"]),
+            (json!({"cancel_running_works": true, "cancel_work_ids": []}), vec![]),
+            (json!({"cancel_running_works": false, "cancel_work_ids": ["unrelated", "selected", "selected"]}), vec!["selected"]),
+            (json!({"cancel_running_works": true, "cancel_work_ids": ["unknown"]}), vec![]),
+        ] {
+            let revert: RevertNodeRequest = serde_json::from_value(request.clone()).unwrap();
+            let mut request = request;
+            request["content"] = json!("new");
+            let edit: EditNodeRequest = serde_json::from_value(request).unwrap();
+            for (all, ids) in [
+                (revert.cancel_running_works, revert.cancel_work_ids),
+                (edit.cancel_running_works, edit.cancel_work_ids),
+            ] {
+                let actual: Vec<_> = selected_work_ids(&linked, all, ids.as_deref())
+                    .map(String::as_str)
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn attachment_receipts_only_expose_the_matching_display_fields() {
+        let id = format!("art_{}", "a".repeat(64));
+        let meta = json!({
+            "ref_id": id, "name": "private/path/清单.txt", "content": "private",
+            "sha256": "private", "byte_len": 32, "byte_offset": 16, "next_byte_offset": 32,
+            "changed": false, "unrelated": 1,
+        });
+        assert_eq!(project_display_meta("read_attachment", &meta).unwrap(), json!({
+            "ref_id": id, "name": "清单.txt", "byte_len": 32, "byte_offset": 16, "next_byte_offset": 32,
+        }));
+        assert_eq!(project_display_meta("write_attachment", &meta).unwrap(), json!({
+            "ref_id": id, "name": "清单.txt", "byte_len": 32, "changed": false,
+        }));
+        assert!(project_display_meta("read_attachment", &json!({"ref_id":"private/path"})).is_none());
+    }
+}
+
+#[cfg(test)]
 mod timeline_tests {
     use super::*;
     use crate::chat_tools::TimelineEntry;
@@ -4191,51 +4392,74 @@ mod timeline_tests {
             ..Default::default()
         };
         let prompt_temp_recall = assemble_single_system_prompt(
-            "",
             "## Available Skills\n- `demo`",
             &z1,
             "",
-            true,
             true,
             false,
             true,
         );
         assert!(prompt_temp_recall.contains(openo1_protocol::LOOP_TOOL_PROMPT));
+        assert!(prompt_temp_recall.contains(openo1_protocol::CHAT_TOOLS_TIER1_PROMPT));
+        assert!(!prompt_temp_recall.contains(openo1_protocol::CHAT_TOOLS_CORE_PROMPT));
+        assert!(!prompt_temp_recall.contains(openo1_protocol::CHAT_TOOLS_WORK_PROMPT));
         assert!(
             !prompt_temp_recall.contains("当前时间："),
             "timestamp must live in per-turn Role::User, not system prompt"
         );
-        let milestone_pos = prompt_temp_recall
-            .find(openo1_protocol::MILESTONE_AND_BLOCKER_PROMPT)
+        let tier1_pos = prompt_temp_recall
+            .find(openo1_protocol::CHAT_TOOLS_TIER1_PROMPT)
             .unwrap();
         let skills_pos = prompt_temp_recall.find("## Available Skills").unwrap();
+        let z1_pos = prompt_temp_recall.find("## Zone 1 Test").unwrap();
         assert!(
-            skills_pos > milestone_pos,
-            "mutable skill_index must follow immutable Zone 0 guidance"
+            skills_pos > tier1_pos && z1_pos > skills_pos,
+            "mutable skill_index and Zone 1 must follow immutable Zone 0 guidance"
         );
-        assert!(prompt_temp_recall.contains(openo1_protocol::CHAT_MEMORY_ATTRIBUTION_ADDENDUM));
-        assert!(prompt_temp_recall.contains(openo1_protocol::CHAT_TOOLS_MEMORY_RECALL_LINE));
-        assert!(!prompt_temp_recall.contains(openo1_protocol::CHAT_TOOLS_SAVE_MEMORY_LINE));
+        assert!(prompt_temp_recall.contains(openo1_protocol::CHAT_MEMORY_GUARDRAIL_SHORT));
 
-        let prompt_save_no_recall = assemble_single_system_prompt(
-            "",
-            "",
-            &z1,
-            "",
-            false,
-            false,
-            true,
-            false,
-        );
-        assert!(!prompt_save_no_recall.contains(openo1_protocol::LOOP_TOOL_PROMPT));
-        assert!(prompt_save_no_recall.contains(openo1_protocol::CHAT_MEMORY_ATTRIBUTION_ADDENDUM));
-        assert!(!prompt_save_no_recall.contains(openo1_protocol::CHAT_TOOLS_MEMORY_RECALL_LINE));
-        assert!(prompt_save_no_recall.contains(openo1_protocol::CHAT_TOOLS_SAVE_MEMORY_LINE));
+        let empty_z1 = Zone1Snapshot::default();
+        let prompt_no_mem = assemble_single_system_prompt("", &empty_z1, "", false, false, false);
+        assert!(!prompt_no_mem.contains(openo1_protocol::LOOP_TOOL_PROMPT));
+        assert!(!prompt_no_mem.contains(openo1_protocol::CHAT_MEMORY_GUARDRAIL_SHORT));
+        assert!(prompt_no_mem.contains(openo1_protocol::CHAT_TOOLS_TIER1_PROMPT));
 
         // Frozen timestamp helper is deterministic for a given epoch second.
         let t1 = format_time_line(1_700_000_000);
         let t2 = format_time_line(1_700_000_000);
         assert_eq!(t1, t2);
         assert!(t1.starts_with("当前时间："));
+    }
+
+    #[test]
+    fn redacts_hyphenated_headers_and_provider_key_prefixes() {
+        for key in ["x-api-key", "api-key", "X-Subscription-Token", "x-auth-token"] {
+            assert!(is_sensitive_key(key), "expected sensitive key: {key}");
+        }
+        for secret in [
+            "oc_1234567890abcdef",
+            "AIzaSyD1234567890abcdef",
+            "tvly-1234567890abcdef",
+            "BSA1234567890abcdef",
+            "exa-1234567890abcdef",
+            "kb_1234567890abcdef",
+            "gsk_1234567890abcdef",
+            "xai-1234567890abcdef",
+        ] {
+            let msg = format!("upstream rejected token {secret} on call");
+            let cleaned = redact_inline_secrets(&msg);
+            assert!(
+                !cleaned.contains(secret),
+                "secret leaked for prefix sample: {secret} -> {cleaned}"
+            );
+        }
+        let header_leak = "x-api-key: supersecretvalue123; x-subscription-token=bravetoken999; Authorization: Basic dXNlcjpwYXNz; authorization: Token customtok888";
+        let cleaned_hdr = redact_inline_secrets(header_leak);
+        assert!(!cleaned_hdr.contains("supersecretvalue123"), "{cleaned_hdr}");
+        assert!(!cleaned_hdr.contains("bravetoken999"), "{cleaned_hdr}");
+        assert!(!cleaned_hdr.contains("dXNlcjpwYXNz"), "{cleaned_hdr}");
+        assert!(!cleaned_hdr.contains("customtok888"), "{cleaned_hdr}");
+        assert!(cleaned_hdr.contains("Basic [redacted]"), "{cleaned_hdr}");
+        assert!(cleaned_hdr.contains("Token [redacted]"), "{cleaned_hdr}");
     }
 }

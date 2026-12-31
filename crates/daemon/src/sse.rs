@@ -46,6 +46,8 @@ pub struct EventsQuery {
     #[serde(default)]
     pub work_progress_events: bool,
     #[serde(default)]
+    pub work_swarm_events: bool,
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 
@@ -114,6 +116,7 @@ pub const fn event_msg_type_name(msg: &EventMsg) -> &'static str {
         EventMsg::ChatNodeUpdated { .. } => "chat_node_updated",
         EventMsg::OrchestrationPhaseChanged { .. } => "orchestration_phase_changed",
         EventMsg::BoostProgress { .. } => "boost_progress",
+        EventMsg::SwarmUpdated { .. } => "swarm_updated",
         EventMsg::WorkSteering { .. } => "work_steering",
         EventMsg::WorkerLifecycle { .. } => "worker_lifecycle",
         EventMsg::GateEvaluated { .. } => "gate_evaluated",
@@ -129,15 +132,11 @@ pub const fn event_msg_type_name(msg: &EventMsg) -> &'static str {
     }
 }
 
-fn encode_frame(
-    env: &DaemonEventEnvelope,
-    work_state_events: bool,
-    work_progress_events: bool,
-) -> std::io::Result<Bytes> {
+fn encode_frame(env: &DaemonEventEnvelope, query: &EventsQuery) -> std::io::Result<Bytes> {
     // Project only on the wire. Replay and live streams share the same persisted event and cursor.
     let legacy;
     let env = match &env.event {
-        EventMsg::WorkStateChanged { work_id, status } if !work_state_events => {
+        EventMsg::WorkStateChanged { work_id, status } if !query.work_state_events => {
             legacy = DaemonEventEnvelope {
                 seq: env.seq,
                 ts_ms: env.ts_ms,
@@ -151,9 +150,15 @@ fn encode_frame(
             };
             &legacy
         }
+        EventMsg::SwarmUpdated { .. } if query.work_swarm_events => env,
         EventMsg::BoostProgress { .. } | EventMsg::WorkSteering { .. }
-            if !work_progress_events =>
+            if query.work_progress_events =>
         {
+            env
+        }
+        EventMsg::BoostProgress { .. }
+        | EventMsg::WorkSteering { .. }
+        | EventMsg::SwarmUpdated { .. } => {
             // Older Work views ignore text deltas. An empty delta preserves
             // the cursor without inventing a phase or triggering a REST read.
             legacy = DaemonEventEnvelope {
@@ -196,7 +201,7 @@ fn encode_frame(
 pub async fn events_sse_handler(
     State(state): State<DaemonState>,
     headers: HeaderMap,
-    ApiQuery(query): ApiQuery<EventsQuery>,
+    ApiQuery(mut query): ApiQuery<EventsQuery>,
 ) -> ApiResult<Response> {
     // Explicit `?since_seq` overrides `Last-Event-ID`; if omitted, fall back to `Last-Event-ID`.
     let effective_since = match query.since_seq {
@@ -204,13 +209,10 @@ pub async fn events_sse_handler(
         None => parse_last_event_id(&headers)?,
     };
     let cursor_epoch = parse_event_epoch(&headers)?;
-    let work_state_events = query.work_state_events;
-    let work_progress_events = query.work_progress_events;
-
     let filter = EventFilter {
-        project_id: query.project_id.filter(|s| !s.is_empty()),
-        chat_id: query.chat_id.filter(|s| !s.is_empty()),
-        work_id: query.work_id.filter(|s| !s.is_empty()),
+        project_id: query.project_id.take().filter(|s| !s.is_empty()),
+        chat_id: query.chat_id.take().filter(|s| !s.is_empty()),
+        work_id: query.work_id.take().filter(|s| !s.is_empty()),
         limit: query.limit,
     };
 
@@ -280,7 +282,7 @@ pub async fn events_sse_handler(
     let stream = futures::stream::poll_fn(move |cx| {
         let frame = match events.poll_next_unpin(cx) {
             Poll::Ready(None) => return Poll::Ready(None),
-            Poll::Ready(Some(env)) => encode_frame(&env, work_state_events, work_progress_events),
+            Poll::Ready(Some(env)) => encode_frame(&env, &query),
             Poll::Pending => {
                 std::task::ready!(idle.as_mut().poll(cx));
                 Ok(Bytes::from_static(b": keep-alive\n\n"))
@@ -368,26 +370,85 @@ mod tests {
             let expected = first_frame(sse.into_response()).await;
             for work_state_events in [false, true] {
                 assert_eq!(
-                    &encode_frame(&env, work_state_events, false).unwrap()[..],
+                    &encode_frame(
+                        &env,
+                        &EventsQuery {
+                            work_state_events,
+                            ..Default::default()
+                        }
+                    )
+                    .unwrap()[..],
                     expected.as_bytes()
                 );
             }
         }
     }
 
+    fn decode(frame: &str, tag: &str) -> DaemonEventEnvelope {
+        let mut lines = frame.lines();
+        let id = lines.next().unwrap();
+        assert_eq!(lines.next().unwrap(), format!("event: {tag}"));
+        let data = lines.next().unwrap().strip_prefix("data: ").unwrap();
+        let env: DaemonEventEnvelope = serde_json::from_str(data).unwrap();
+        assert_eq!(id, format!("id: {}", env.seq));
+        env
+    }
+
+    #[test]
+    fn swarm_events_require_opt_in_even_for_clients_with_progress_support() {
+        let env = DaemonEventEnvelope {
+            seq: 18,
+            ts_ms: 11,
+            scope: openo1_protocol::EventScope {
+                work_id: Some("w".into()),
+                ..Default::default()
+            },
+            event: EventMsg::SwarmUpdated {
+                work_id: "w".into(),
+                revision: 3,
+                head_seq: 5,
+            },
+        };
+        let mut query = EventsQuery {
+            work_progress_events: true,
+            work_state_events: true,
+            ..Default::default()
+        };
+        let legacy = encode_frame(&env, &query).unwrap();
+        let old = decode(std::str::from_utf8(&legacy).unwrap(), "agent_message_delta");
+        assert_eq!(old.seq, env.seq);
+        assert_eq!(old.scope, env.scope);
+        assert!(matches!(&old.event, EventMsg::AgentMessageDelta { delta } if delta.is_empty()));
+        let progress = DaemonEventEnvelope {
+            event: EventMsg::WorkSteering {
+                run_id: "w".into(),
+                status: "delivered".into(),
+                count: 1,
+            },
+            ..env.clone()
+        };
+        let frame = encode_frame(&progress, &query).unwrap();
+        assert_eq!(
+            decode(std::str::from_utf8(&frame).unwrap(), "work_steering"),
+            progress
+        );
+        query.work_swarm_events = true;
+        query.work_progress_events = false;
+        let frame = encode_frame(&env, &query).unwrap();
+        assert_eq!(
+            decode(std::str::from_utf8(&frame).unwrap(), "swarm_updated"),
+            env
+        );
+        let legacy = encode_frame(&progress, &query).unwrap();
+        assert_eq!(
+            decode(std::str::from_utf8(&legacy).unwrap(), "agent_message_delta"),
+            old
+        );
+    }
+
     #[tokio::test]
     async fn persisted_work_state_replays_to_opted_in_clients_and_preserves_legacy_cursors() {
         use openo1_storage::{CreateWork, EventReplayFilter, WorkStatus};
-
-        fn decode(frame: &str, tag: &str) -> DaemonEventEnvelope {
-            let mut lines = frame.lines();
-            let id = lines.next().unwrap();
-            assert_eq!(lines.next().unwrap(), format!("event: {tag}"));
-            let data = lines.next().unwrap().strip_prefix("data: ").unwrap();
-            let env: DaemonEventEnvelope = serde_json::from_str(data).unwrap();
-            assert_eq!(id, format!("id: {}", env.seq));
-            env
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let store = Storage::open_in_dir(dir.path()).unwrap();

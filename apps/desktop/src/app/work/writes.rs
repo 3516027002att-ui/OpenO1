@@ -161,6 +161,8 @@ impl AppState {
                         Change::Cancel => true,
                         Change::Resume(req) => {
                             !self.works.resume_tier_locked(w)
+                                && (w.execution_tier != crate::api::dto::OrchestrationProfileKind::Swarm
+                                    || self.health.as_ref().is_some_and(|h| h.work_swarm))
                                 && !self.injection_sending()
                                 && !self.works.diff_loading
                                 && !self.works.detail_loading

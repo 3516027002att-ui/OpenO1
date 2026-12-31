@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#c1dace"/>
+      <stop offset=".72" stop-color="#fbf7e9"/>
+    </linearGradient>
+    <g id="east">
+      <circle cx="43" cy="19" r="8" fill="#d6814e"/>
+      <path d="M0 37 11 28 14 28 25 17 29 18 38 28 42 29 57 39 64 40V64H0Z" opacity=".36"/>
+      <path d="M0 24 9 28 14 33 18 32 32 43 46 46 64 49V64H0Z" opacity=".62"/>
+      <path d="M0 56 19 48 30 46 44 37 49 36 58 29 64 28V64H0Z"/>
+    </g>
+    <g id="valley">
+      <circle cx="32" cy="22" r="10" fill="#d6814e"/>
+      <path d="M0 22 13 26 18 31 24 32 32 37 45 27 49 27 57 20 64 18V64H0Z" opacity=".32"/>
+      <path d="M0 30 8 31 23 40 39 43 52 49 64 50V64H0Z" opacity=".65"/>
+      <path d="M0 42 12 46 18 50 27 51 39 43 48 40 54 35 64 33V64H0Z"/>
+      <path d="M16 47H34L26 50 41 53 31 56 42 64H26L22 57 32 54 17 51 23 49Z" fill="#fbf7e9" opacity=".87"/>
+    </g>
+    <g id="lake">
+      <circle cx="45" cy="22" r="9" fill="#d6814e"/>
+      <path d="M0 38 14 33 24 25 30 26 37 22 45 31 51 33 64 41V45H0Z" opacity=".34"/>
+      <path d="M0 32 9 30 14 23 17 22 22 16 26 19 33 30 38 32 49 43H0Z" opacity=".68"/>
+      <path d="M0 33 10 36 18 41 31 45H0ZM64 35 56 38 49 44 38 47H64ZM0 51Q20 50 32 55L64 49V64H0Z"/>
+      <path d="M15 48H33M28 51H44" stroke="currentColor" stroke-width="1.5" opacity=".54"/>
+    </g>
+    <g id="west" transform="translate(64 0) scale(-1 1)">
+      <use href="#east"/>
+    </g>
+    <g id="night">
+      <path d="M30 9a11 11 0 1 0 11 15A12 12 0 0 1 30 9" fill="#ffedbf"/>
+      <path d="M46 10Q46 14 50 14Q46 14 46 18Q46 14 42 14Q46 14 46 10" fill="#fff9df"/>
+      <path d="M0 36 13 27 22 36 31 39 45 28 49 28 58 21 64 22V64H0Z" opacity=".48"/>
+      <path d="M0 31 11 37 17 37 33 48 41 44 50 41 64 31V64H0Z"/>
+      <path d="M0 46Q19 47 34 54L64 42V64H0Z" fill="#182d3e" opacity=".74"/>
+    </g>
+  </defs>
+  <rect width="64" height="64" fill="url(#sky)"/>
+  <g fill="#26594c" color="#26594c">
+    <use href="#valley"/>
+  </g>
+</svg>

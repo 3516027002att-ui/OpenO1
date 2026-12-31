@@ -12,12 +12,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use openo1_protocol::AuthMode;
 use openo1_protocol::ImageDetail;
+use openo1_protocol::OutputTokenField;
 pub use openo1_protocol::ProviderDialect;
 use openo1_protocol::ReasoningEffort;
+use openo1_protocol::ReasoningReplayMode;
 use openo1_protocol::ResponseItem;
 use openo1_protocol::Role;
+use openo1_protocol::TemperaturePolicy;
 use openo1_protocol::TokenUsage;
+use openo1_protocol::normalize_provider_base_url;
 use openo1_protocol::reasoning::SamplingDefaults;
 use openo1_protocol::reasoning::SamplingParams;
 use openo1_tools::ApplyPatchMode;
@@ -62,6 +67,10 @@ pub struct ProviderConfig {
     pub model: String,
     pub wire_api: WireApi,
     pub dialect: ProviderDialect,
+    pub auth_mode: AuthMode,
+    pub reasoning_replay_mode: ReasoningReplayMode,
+    pub temperature_policy: TemperaturePolicy,
+    pub output_token_field: OutputTokenField,
     pub supports_vision: bool,
     pub supports_reasoning: bool,
     /// Whether the upstream endpoint natively accepts multimodal image arrays directly inside
@@ -80,6 +89,10 @@ impl fmt::Debug for ProviderConfig {
             .field("model", &self.model)
             .field("wire_api", &self.wire_api)
             .field("dialect", &self.dialect)
+            .field("auth_mode", &self.auth_mode)
+            .field("reasoning_replay_mode", &self.reasoning_replay_mode)
+            .field("temperature_policy", &self.temperature_policy)
+            .field("output_token_field", &self.output_token_field)
             .field("supports_vision", &self.supports_vision)
             .field("supports_reasoning", &self.supports_reasoning)
             .field("supports_tool_role_images", &self.supports_tool_role_images)
@@ -97,7 +110,7 @@ impl ProviderConfig {
         model: impl Into<String>,
         wire_api: WireApi,
     ) -> Self {
-        let base_url = base_url.into();
+        let base_url = normalize_provider_base_url(&base_url.into());
         let model = model.into();
         let dialect = infer_provider_dialect(wire_api, &base_url, &model);
         Self {
@@ -106,6 +119,10 @@ impl ProviderConfig {
             model,
             wire_api,
             dialect,
+            auth_mode: AuthMode::Bearer,
+            reasoning_replay_mode: ReasoningReplayMode::Auto,
+            temperature_policy: TemperaturePolicy::Auto,
+            output_token_field: OutputTokenField::Auto,
             supports_vision: false,
             supports_reasoning: true,
             supports_tool_role_images: false,
@@ -138,25 +155,62 @@ impl ProviderConfig {
             model,
             self.supports_reasoning,
         )
+        .with_overrides(self.temperature_policy, self.output_token_field)
     }
 
     fn post_model(
         &self,
         client: &reqwest::Client,
-        endpoint: String,
+        mut endpoint: String,
         session_scope: Option<&str>,
         body: &Value,
     ) -> reqwest::RequestBuilder {
-        let mut builder = client.post(endpoint).bearer_auth(&self.api_key).json(body);
-        for (key, value) in &self.extra_headers {
-            builder = builder.header(key, value);
+        let custom = |name: &str| {
+            self.extra_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(name))
+        };
+        let key = self.api_key.trim();
+        if self.auth_mode == AuthMode::QueryParam
+            && !key.is_empty()
+            && let Ok(mut parsed) = reqwest::Url::parse(&endpoint)
+        {
+            let param_name = if parsed.host_str() == Some("generativelanguage.googleapis.com") {
+                "key"
+            } else {
+                "api_key"
+            };
+            let already_has = parsed
+                .query_pairs()
+                .any(|(k, _)| k.eq_ignore_ascii_case(param_name) || k.eq_ignore_ascii_case("key"));
+            if !already_has {
+                parsed.query_pairs_mut().append_pair(param_name, key);
+                endpoint = parsed.into();
+            }
+        }
+        let mut builder = client.post(endpoint).json(body);
+        if !key.is_empty() {
+            match self.auth_mode {
+                AuthMode::Bearer if !custom("authorization") => {
+                    builder = builder.bearer_auth(key);
+                }
+                AuthMode::XApiKey if !custom("x-api-key") => {
+                    builder = builder.header("x-api-key", key);
+                }
+                AuthMode::ApiKeyHeader if !custom("api-key") => {
+                    builder = builder.header("api-key", key);
+                }
+                AuthMode::Bearer
+                | AuthMode::XApiKey
+                | AuthMode::ApiKeyHeader
+                | AuthMode::QueryParam
+                | AuthMode::None => {}
+            }
+        }
+        for (k, v) in &self.extra_headers {
+            builder = builder.header(k, v);
         }
         if is_opencode_go(&self.base_url) {
-            let custom = |name: &str| {
-                self.extra_headers
-                    .keys()
-                    .any(|k| k.eq_ignore_ascii_case(name))
-            };
             if !custom("user-agent") {
                 builder = builder.header(
                     reqwest::header::USER_AGENT,
@@ -776,7 +830,8 @@ pub(crate) fn format_image_placeholder(
 }
 
 fn is_opencode_go(base_url: &str) -> bool {
-    reqwest::Url::parse(base_url).is_ok_and(|url| {
+    let normalized = normalize_provider_base_url(base_url);
+    reqwest::Url::parse(&normalized).is_ok_and(|url| {
         url.scheme() == "https"
             && url.host_str() == Some("opencode.ai")
             && url.port().is_none()
@@ -792,12 +847,13 @@ fn is_opencode_go(base_url: &str) -> bool {
 }
 
 pub fn build_http_client(base_url: &str, timeout: Duration) -> Result<reqwest::Client, ModelError> {
+    let normalized = normalize_provider_base_url(base_url);
     let mut builder = reqwest::Client::builder().timeout(timeout);
     // reqwest does not strip arbitrary custom headers on cross-origin redirects.
-    if is_opencode_go(base_url) {
+    if is_opencode_go(&normalized) {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     }
-    if is_loopback_url(base_url) {
+    if is_loopback_url(&normalized) {
         builder = builder.no_proxy();
     }
     if let Ok(cert_path) = std::env::var("SSL_CERT_FILE")
@@ -1019,5 +1075,65 @@ mod io_tests {
         stop.cancel();
         let result = model_io(&stop, async { "stale response" }).await;
         assert!(matches!(result, Err(ModelError::Cancelled)));
+    }
+
+    #[test]
+    fn post_model_respects_auth_modes_and_never_sends_empty_bearer() {
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({});
+
+        // Empty key must not send `Authorization: Bearer `.
+        let empty = ProviderConfig::new(
+            "https://example.org/v1",
+            "   ",
+            "m",
+            WireApi::ChatCompletions,
+        );
+        let built = empty
+            .post_model(&client, "https://example.org/v1/chat/completions".into(), None, &body)
+            .build()
+            .unwrap();
+        assert!(built.headers().get("authorization").is_none());
+
+        // Case-insensitive custom Authorization header prevents duplicate Bearer.
+        let mut custom = ProviderConfig::new(
+            "https://example.org/v1",
+            "sk-should-not-win",
+            "m",
+            WireApi::ChatCompletions,
+        );
+        custom
+            .extra_headers
+            .insert("aUtHoRiZaTiOn".into(), "Token custom-123".into());
+        let built = custom
+            .post_model(&client, "https://example.org/v1/chat/completions".into(), None, &body)
+            .build()
+            .unwrap();
+        assert_eq!(built.headers()["authorization"], "Token custom-123");
+
+        // XApiKey / ApiKeyHeader / QueryParam / None
+        for (mode, url, header_name, expected_header, expected_query) in [
+            (AuthMode::XApiKey, "https://example.org/v1/chat/completions", Some("x-api-key"), Some("k1"), None),
+            (AuthMode::ApiKeyHeader, "https://example.org/v1/chat/completions", Some("api-key"), Some("k1"), None),
+            (AuthMode::QueryParam, "https://generativelanguage.googleapis.com/v1beta/chat/completions", None, None, Some("key=k1")),
+            (AuthMode::QueryParam, "https://proxy.example.org/v1/chat/completions", None, None, Some("api_key=k1")),
+            (AuthMode::None, "http://127.0.0.1:11434/v1/chat/completions", Some("authorization"), None, None),
+        ] {
+            let mut cfg = ProviderConfig::new("https://example.org/v1", "k1", "m", WireApi::ChatCompletions);
+            cfg.auth_mode = mode;
+            let built = cfg.post_model(&client, url.into(), None, &body).build().unwrap();
+            if let Some(h) = header_name {
+                assert_eq!(
+                    built.headers().get(h).and_then(|v| v.to_str().ok()),
+                    expected_header
+                );
+            }
+            if let Some(q) = expected_query {
+                assert_eq!(built.url().query(), Some(q));
+            }
+            if mode == AuthMode::QueryParam {
+                assert!(built.headers().get("authorization").is_none());
+            }
+        }
     }
 }

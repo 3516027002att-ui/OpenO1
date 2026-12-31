@@ -110,6 +110,38 @@ pub fn open_regular(root: &Path, relative: &Path) -> io::Result<File> {
     open_under(&pinned_root(root)?, relative, false)
 }
 
+/// Opens an already-verified absolute regular file without following symlinks
+/// or NTFS reparse points, and verifies it has exactly one hard link.
+pub fn open_absolute_regular_single_link(path: &Path) -> io::Result<File> {
+    if !path.is_absolute() {
+        return Err(denied());
+    }
+    let sym_meta = fs::symlink_metadata(path)?;
+    if !sym_meta.is_file() || linked(&sym_meta) {
+        return Err(denied());
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        const FILE_FLAG_NO_RECALL: u32 = 0x0010_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_NO_RECALL);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || linked(&meta) || !single_link(&file)? {
+        return Err(denied());
+    }
+    Ok(file)
+}
+
 /// A search resolves its root once. Every file still checks its ancestors,
 /// identity and final location against the original canonical root.
 pub(crate) struct ReadRoot(PathBuf);

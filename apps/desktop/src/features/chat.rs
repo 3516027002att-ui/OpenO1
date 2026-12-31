@@ -143,6 +143,10 @@ pub fn create(client: &Client, req: &CreateChat, idem: &str) -> Result<ChatRespo
     client.post_json("/v1/chats", &[], req, Some(idem))
 }
 
+pub fn fork(client: &Client, chat_id: &str) -> Result<ChatResponse, ApiError> {
+    client.post_empty(&format!("/v1/chats/{chat_id}/fork"), &[], None)
+}
+
 pub fn get(client: &Client, chat_id: &str) -> Result<ChatResponse, ApiError> {
     client.get(&format!("/v1/chats/{chat_id}"), &[])
 }

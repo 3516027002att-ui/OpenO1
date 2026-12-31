@@ -173,9 +173,10 @@ pub const WINDOW_MIN: (f32, f32) = (900.0, 640.0);
 pub const CHROME_H: f32 = 52.0;
 pub const PANEL_HEADER_H: f32 = 48.0;
 pub const SIDEBAR_W: f32 = 248.0;
+pub const SIDEBAR_RAIL_W: f32 = 56.0;
 pub const SIDEBAR_MAX_W: f32 = 520.0;
-pub const RIGHT_MIN_W: f32 = 392.0;
-pub const RIGHT_MAX_W: f32 = 520.0;
+pub const PANEL_FOCUS_BELOW: f32 = 1000.0;
+pub const RIGHT_MIN_W: f32 = 300.0;
 pub const DOCK_STAGE_W: f32 = 460.0;
 pub const WRITING_W: f32 = 704.0;
 pub const COLUMN_W: f32 = 768.0;
@@ -187,6 +188,15 @@ pub const COMPRESS_COLLAPSE_BELOW: f32 = 1180.0;
 
 pub fn column_width(width: f32) -> f32 {
     (width - 2.0 * S4).clamp(1.0, COLUMN_W)
+}
+
+pub fn writing_width(width: f32) -> f32 {
+    let inset = 20.0 + (width - 600.0).clamp(0.0, 80.0) * 0.2;
+    (width - 2.0 * inset).clamp(1.0, WRITING_W)
+}
+
+pub fn writing_gutter(width: f32) -> f32 {
+    S2 + (width - 420.0).clamp(0.0, 80.0) * 0.1
 }
 
 /// Global shortcut for local screen capture. Deliberately different from the

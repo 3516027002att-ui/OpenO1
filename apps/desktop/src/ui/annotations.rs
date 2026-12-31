@@ -178,6 +178,9 @@ fn insert(
     }
     if let Some(id) = file.filter(|&id| dest.attached(root, id)) {
         dest.detach(root, id);
+        if dest == Destination::Chat {
+            crate::ui::adapter::persist_composer_draft_immediate(root);
+        }
         root.app
             .toast(ToastKind::Info, "已移除此文件的全文附件，仅引用选区。");
     }

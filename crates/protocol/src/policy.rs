@@ -60,7 +60,8 @@ pub enum OrchestrationProfileKind {
     /// fanning out concurrent subagents capped by `work_max_concurrent_agents`.
     #[serde(alias = "dynamic_workflow", alias = "dynamic-workflow")]
     Workflow,
-    /// Deep multi-agent orchestration and Swarm path. This is the canonical
+    Swarm,
+    /// Legacy deep multi-agent orchestration. This is the canonical
     /// replacement for the historical `deep_research` profile.
     #[serde(alias = "deep_research", alias = "deep-research")]
     Pro,
@@ -134,6 +135,140 @@ pub enum ProviderDialect {
     OpenAiCompatible,
     DeepSeek,
     OpenAiResponses,
+}
+
+/// Authentication mechanism for outbound LLM / HTTP provider requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    #[default]
+    Bearer,
+    XApiKey,
+    ApiKeyHeader,
+    QueryParam,
+    None,
+}
+
+impl AuthMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::XApiKey => "x_api_key",
+            Self::ApiKeyHeader => "api_key_header",
+            Self::QueryParam => "query_param",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bearer" => Some(Self::Bearer),
+            "x_api_key" | "x-api-key" => Some(Self::XApiKey),
+            "api_key_header" | "api-key" => Some(Self::ApiKeyHeader),
+            "query_param" | "query" => Some(Self::QueryParam),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// Per-model override controlling whether private `reasoning_content` is echoed back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningReplayMode {
+    #[default]
+    Auto,
+    Omit,
+    Active,
+    ToolHistory,
+}
+
+impl ReasoningReplayMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Omit => "omit",
+            Self::Active => "active",
+            Self::ToolHistory => "tool_history",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "omit" => Some(Self::Omit),
+            "active" => Some(Self::Active),
+            "tool_history" => Some(Self::ToolHistory),
+            _ => None,
+        }
+    }
+}
+
+/// Per-model override controlling whether `temperature` may be sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemperaturePolicy {
+    #[default]
+    Auto,
+    Always,
+    Never,
+    WhenOff,
+    WhenOffOrDefault,
+}
+
+impl TemperaturePolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+            Self::WhenOff => "when_off",
+            Self::WhenOffOrDefault => "when_off_or_default",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            "when_off" => Some(Self::WhenOff),
+            "when_off_or_default" => Some(Self::WhenOffOrDefault),
+            _ => None,
+        }
+    }
+}
+
+/// Per-model override controlling the output token limit JSON field name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputTokenField {
+    #[default]
+    Auto,
+    MaxTokens,
+    MaxCompletionTokens,
+    MaxOutputTokens,
+}
+
+impl OutputTokenField {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::MaxTokens => "max_tokens",
+            Self::MaxCompletionTokens => "max_completion_tokens",
+            Self::MaxOutputTokens => "max_output_tokens",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "max_tokens" => Some(Self::MaxTokens),
+            "max_completion_tokens" => Some(Self::MaxCompletionTokens),
+            "max_output_tokens" => Some(Self::MaxOutputTokens),
+            _ => None,
+        }
+    }
 }
 
 /// Structured attribution for tool rejections, denials, and execution blockers.

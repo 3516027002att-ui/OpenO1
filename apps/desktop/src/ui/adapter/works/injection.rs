@@ -32,6 +32,9 @@ struct Pending {
 }
 
 fn prepare(root: &mut Root, work_id: String, request: WorkInjection) -> Option<Pending> {
+    if !crate::ui::workdesk::swarm::draft_deliverable(root) {
+        return None;
+    }
     let app = &mut root.app;
     let editor = &mut root.ui.inject_message;
     let draft = &app.works.injections.active;
@@ -40,7 +43,7 @@ fn prepare(root: &mut Root, work_id: String, request: WorkInjection) -> Option<P
         || !root.ui.editor.steering_ready(app)
         || !app.injection_versions_current()
         || editor.is_composing()
-        || request.target_worker_id.is_some()
+        || request.target_worker_id.as_deref() != draft.target()
         || root.ui.inject_notes.values().any(rune::TextEdit::is_composing)
         || openo1_protocol::annotated_text(editor.text.trim(), &draft.annotations) != request.message
         || (request.message.is_empty() && request.artifact_ids.is_empty())
@@ -206,6 +209,9 @@ fn settle(root: &mut Root, sent: &Pending, result: Result<WorkInjectResponse, Ap
                 && editor.history_len() == sent.history
             {
                 editor.clear();
+                if draft.files.is_empty() && draft.annotations.is_empty() {
+                    draft.recipient = None;
+                }
             }
         }
         Err(err) => {

@@ -1,32 +1,13 @@
 //! Read a single page of committed events. The SSE cursor is used solely
 //! for invalidation. No event is inserted into a page using a stream seq.
 use super::{Root, WorkRecord};
+use crate::ui::workdesk::Scope;
 use crate::api::dto::{WorkHistoryEvent, WorkHistoryPage, WorkInjectionRecord};
 use crate::app::UiHint;
 use crate::ui::{adapter, icons, tokens, widgets, workdesk};
 use rune::{El, Tx, el, row};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Scope {
-    daemon: u64,
-    stream: u64,
-    resync: u64,
-    selection: u64,
-}
-
-impl Scope {
-    fn current(root: &Root) -> Self {
-        let app = &root.app;
-        Self {
-            daemon: app.conn.daemon_generation,
-            stream: app.conn.stream_generation,
-            resync: app.conn.resync_generation,
-            selection: app.works.selection_generation(),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 enum Move {
@@ -52,6 +33,17 @@ pub(in crate::ui::workdesk) struct History {
     expanded: HashSet<u64>,
     injections: Vec<WorkInjectionRecord>,
     expanded_injections: HashSet<String>,
+}
+
+#[cfg(all(test, debug_assertions))]
+impl History {
+    pub(in crate::ui::workdesk) fn with_page(root: &Root, page: WorkHistoryPage) -> Self {
+        Self {
+            scope: Some(Scope::current(root)),
+            page: Some(page),
+            ..Self::default()
+        }
+    }
 }
 
 fn get(root: &Root) -> &History {
@@ -162,17 +154,20 @@ pub(in crate::ui) fn poll(root: &mut Root, tx: &mut Tx) -> bool {
         *edit(root) = History::default();
         changed = true;
     }
-    if root.app.selected_work().is_some_and(|w| {
-        matches!(w.status, crate::api::dto::WorkStatus::Running | crate::api::dto::WorkStatus::Queued)
-    }) || !root.app.works.active_tools.is_empty()
+    if !workdesk::work_conversation_visible(root) || !workdesk::online(root) {
+        return changed;
+    }
+    if !root.app.works.detail_failed
+        && root.app.selected_work().is_some_and(|w| {
+            matches!(
+                workdesk::display_status(root, w),
+                crate::api::dto::WorkStatus::Running | crate::api::dto::WorkStatus::Queued
+            ) || !root.app.works.active_tools.is_empty()
+        })
     {
         tx.wake_after(Duration::from_secs(1));
     }
-    if !workdesk::work_conversation_visible(root)
-        || !workdesk::online(root)
-        || !supported(root)
-        || get(root).pending
-    {
+    if !supported(root) || get(root).pending {
         return changed;
     }
     if let Some(jump) = edit(root).jump.take() {

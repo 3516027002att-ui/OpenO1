@@ -19,15 +19,45 @@ enum Encoding {
     Utf16Be,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DiskStamp {
+    pub(super) len: u64,
+    pub(super) modified: Option<std::time::SystemTime>,
+}
+
 #[derive(Clone)]
 pub(super) struct Source {
     path: PathBuf,
     original: Arc<[u8]>,
     encoding: Encoding,
     crlf: bool,
+    stamp: Option<DiskStamp>,
 }
 
 impl Source {
+    pub(super) fn read_disk_stamp(path: &Path) -> Option<DiskStamp> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(DiskStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    pub(super) fn disk_stamp(&self) -> Option<&DiskStamp> {
+        self.stamp.as_ref()
+    }
+
+    pub(super) fn matches_loaded(&self, other: &Self) -> bool {
+        self.original.as_ref() == other.original.as_ref()
+    }
+
+    pub(super) fn set_stamp(&mut self, stamp: Option<DiskStamp>) {
+        self.stamp = stamp;
+    }
+
     pub(super) fn fingerprint(&self) -> String {
         blake3::hash(&self.original).to_hex().to_string()
     }
@@ -44,6 +74,7 @@ impl Source {
             original: Arc::from([]),
             encoding: Encoding::Utf8,
             crlf: false,
+            stamp: None,
         }
     }
 
@@ -131,6 +162,7 @@ impl Source {
         if copy {
             self.path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
         }
+        self.stamp = Self::read_disk_stamp(path);
         Ok(self)
     }
 }
@@ -281,12 +313,14 @@ fn load_inner(path: &Path, request: Option<&super::panels::FileRequest>) -> Resu
     if crlf {
         text = text.replace("\r\n", "\n");
     }
+    let stamp = Source::read_disk_stamp(&canonical);
     Ok(Loaded::Text(
         Source {
             path: canonical,
             original: bytes.into(),
             encoding,
             crlf,
+            stamp,
         },
         text,
     ))

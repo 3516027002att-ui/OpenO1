@@ -483,7 +483,35 @@ async fn post_synthesis_gate_aborts_when_synthesizer_fabricates_receipt_id() {
 async fn reproducible_benchmark_harness_runs_direct_standard_and_boost_and_writes_report() {
     let ws = tempdir().unwrap();
     let out = tempdir().unwrap();
-    fs::write(ws.path().join("code.rs"), "pub fn val() -> i32 { 42 }\n").unwrap();
+    // Verification must run a real check without writing a lockfile to the workspace.
+    fs::write(
+        ws.path().join("Cargo.toml"),
+        r#"[package]
+name = "bench_case"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "code.rs"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("Cargo.lock"),
+        r#"version = 3
+
+[[package]]
+name = "bench_case"
+version = "0.1.0"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("code.rs"),
+        "pub fn val() -> i32 { 42 }\n#[test]\nfn exported_value() { assert_eq!(val(), 42); }\n",
+    )
+    .unwrap();
+    let verification = "cargo test --offline --locked --lib";
 
     let case = BenchmarkCase {
         case_id: "case_01".to_string(),
@@ -491,7 +519,7 @@ async fn reproducible_benchmark_harness_runs_direct_standard_and_boost_and_write
         prompt: "Refactor and verify code.rs exports val() = 42".to_string(),
         workspace_root: PathBuf::from(ws.path()),
         expected_answer_contains: Some("42".to_string()),
-        code_verification_commands: vec!["echo bench_ok".to_string()],
+        code_verification_commands: vec![verification.to_string()],
     };
 
     let cfg = BenchmarkRunConfig {
@@ -518,42 +546,52 @@ async fn reproducible_benchmark_harness_runs_direct_standard_and_boost_and_write
                             input_tokens: 20,
                             output_tokens: 10,
                             cached_input_tokens: None,
-            cache_reported_input_tokens: 0,
+                            cache_reported_input_tokens: 0,
                             total_tokens: 30,
                         },
                     }));
                 }
                 BenchmarkMode::Standard | BenchmarkMode::Boost => {
                     futures::executor::block_on(async {
-                        // 1. Planner
+                        if mode == BenchmarkMode::Standard {
+                            mock_clone
+                                .push_response(ModelResponse {
+                                    items: vec![ResponseItem::FunctionCall {
+                                        call_id: "bp1".into(),
+                                        name: "submit_problem_map".into(),
+                                        arguments: json!({
+                                            "objectives": ["Verify val() == 42"],
+                                            "unknowns": ["current value"],
+                                            "hypotheses": ["code.rs returns 42"],
+                                            "evidence_needs": ["read code.rs"],
+                                            "dependencies": [],
+                                            "independent_branches": [],
+                                            "verification_needs": [verification],
+                                            "risks": [],
+                                            "single_branch_justification": "single file check"
+                                        })
+                                        .to_string(),
+                                    }],
+                                    usage: TokenUsage {
+                                        input_tokens: 30,
+                                        output_tokens: 20,
+                                        cached_input_tokens: None,
+                                        cache_reported_input_tokens: 0,
+                                        total_tokens: 50,
+                                    },
+                                })
+                                .await;
+                        }
                         mock_clone
                             .push_response(ModelResponse {
                                 items: vec![ResponseItem::FunctionCall {
-                                    call_id: "bp1".into(),
-                                    name: "submit_problem_map".into(),
-                                    arguments: json!({
-                                        "objectives": ["Verify val() == 42"],
-                                        "unknowns": ["current value"],
-                                        "hypotheses": ["code.rs returns 42"],
-                                        "evidence_needs": ["read code.rs"],
-                                        "dependencies": [],
-                                        "independent_branches": [],
-                                        "verification_needs": ["echo bench_ok"],
-                                        "risks": [],
-                                        "single_branch_justification": "single file check"
-                                    })
-                                    .to_string(),
+                                    call_id: "bw_read".into(),
+                                    name: "read_file".into(),
+                                    arguments: json!({"file_path": "code.rs"}).to_string(),
                                 }],
-                                usage: TokenUsage {
-                                    input_tokens: 30,
-                                    output_tokens: 20,
-                                    cached_input_tokens: None,
-            cache_reported_input_tokens: 0,
-                                    total_tokens: 50,
-                                },
+                                usage: TokenUsage::with_cache_metrics(30, 10, None, 40),
                             })
                             .await;
-                        // 2. Worker report
                         mock_clone
                             .push_response(ModelResponse {
                                 items: vec![ResponseItem::FunctionCall {
@@ -569,12 +607,11 @@ async fn reproducible_benchmark_harness_runs_direct_standard_and_boost_and_write
                                     input_tokens: 40,
                                     output_tokens: 20,
                                     cached_input_tokens: None,
-            cache_reported_input_tokens: 0,
+                                    cache_reported_input_tokens: 0,
                                     total_tokens: 60,
                                 },
                             })
                             .await;
-                        // 3. Synthesizer
                         mock_clone
                             .push_response(ModelResponse {
                                 items: vec![ResponseItem::message(
@@ -585,7 +622,7 @@ async fn reproducible_benchmark_harness_runs_direct_standard_and_boost_and_write
                                     input_tokens: 50,
                                     output_tokens: 15,
                                     cached_input_tokens: None,
-            cache_reported_input_tokens: 0,
+                                    cache_reported_input_tokens: 0,
                                     total_tokens: 65,
                                 },
                             })

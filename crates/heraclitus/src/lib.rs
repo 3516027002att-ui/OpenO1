@@ -6,9 +6,11 @@ pub mod gates;
 pub mod math_verifier;
 pub mod state;
 pub mod store;
+pub mod swarm;
 pub mod tree;
 pub mod types;
 pub mod workflow;
+pub use swarm::SwarmStore;
 pub use workflow::*;
 
 pub use benchmark::BenchmarkCase;

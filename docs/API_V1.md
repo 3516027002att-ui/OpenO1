@@ -1,7 +1,7 @@
 # OpenO1 Local Daemon HTTP/SSE API Specification (`v1`)
 
 - **Contract Version**: `v1`
-- **SQLite Schema**: `v11` (`v11_work_permissions`). The HTTP routes and discovery file still use `v1`. Negotiate new features through `GET /v1/health` (§4.1).
+- **SQLite Schema**: `v18` (`v18_model_profiles`). The HTTP routes and discovery file still use `v1`. Negotiate new features through `GET /v1/health` (§4.1).
 - **Daemon Binary**: `openo1d` (`crates/daemon`)
 - **Aligned PRD**: [PRD.md](./PRD.md) (§2.4, §4.1–4.3, §5.1, §6.4–6.5; complete product scope)
 - **Target clients** include the native Rust + Rune desktop app, CLI (`openo1`), and approved browser and mobile clients. The desktop app uses the loopback API directly.
@@ -159,6 +159,7 @@ The API returns structured errors as `application/json` with `error.code`, `erro
 | 健康标记 | 为 `true` 时支持的操作 | 缺失时的处理 |
 | --- | --- | --- |
 | `work_permissions` | 新建、读取和调整 Work 权限（§9.1、§9.1.1） | 停用调权。已有明确权限选择时保留草稿，避免旧服务静默忽略限制。 |
+| `work_swarm` | 创建 Swarm 任务、读取团队看板、定向追加和控制成员（§9.1、§9.1.2） | 保留 Swarm 草稿并提示更新服务，停用对应请求，不自动换档。 |
 | `work_intents` | Chat 和 Work 识别 `/plan`、`/goal`（§7.6） | 保留命令草稿，禁止当作普通指令发送。Work 的 `/plan` 还要求 `work_permissions`。 |
 | `user_questions` | 查询和回答 `ask_user` 问题（§7.7） | 不请求问题接口。工具审批仍走 §9.3。 |
 | `panel_requests` | 接收 `show_in_panel` 的右栏展示请求（§7.8） | 不依赖服务主动打开右栏。 |
@@ -171,6 +172,8 @@ The API returns structured errors as `application/json` with `error.code`, `erro
 `work_history=true` 表示支持独立 Work 对话的分页历史（§9.1），旧版服务缺失时保留详情和实时视图。
 
 `work_command_history=true` 表示服务支持按任务读取持久化命令预览（§9.1）。缺失或为 `false` 时，桌面仅展示当前订阅期间收到的 Work 命令事件。
+
+`chat_cancel_work_ids=true` 表示编辑和撤回消息支持 `cancel_work_ids`（§7.4）。能力缺失或为 `false` 时，桌面只发送普通操作，不提供按名单取消任务的入口。
 
 `chat_annotation_snapshots=true` 表示服务保存回复标记，并在组装模型请求时过滤批注的内部定位字段（§7.3）。标记缺失或为 `false` 时，桌面将新提交的选区、来源和回复按可读的引用文本写入 `content`，发送空的 `annotations` 数组。兼容格式不保留跳转来源的卡片，回执按实际发送文本核对。
 
@@ -191,9 +194,11 @@ The API returns structured errors as `application/json` with `error.code`, `erro
   "user_questions": true,
   "panel_requests": true,
   "work_boost_route": true,
+  "work_swarm": true,
   "work_command_history": true,
   "work_history": true,
   "chat_annotation_snapshots": true,
+  "chat_cancel_work_ids": true,
   "chat_interrupt_turn_id": true,
   "chat_typing_lease": true,
   "chat_branch_notifications": true,
@@ -264,6 +269,8 @@ The API returns structured errors as `application/json` with `error.code`, `erro
 
 这里存放通用键值，写入自定义键不会自动改变运行时行为。桌面外观、回复字号、侧栏宽度、减少动态和减少透明度保存在本机 `desktop-display.json`。临时聊天从 Chat 单独创建，是否参考记忆由本次会话决定（§7.1）。
 
+`work_max_concurrent_agents` 控制跨 Work 共享的 Agent 并发上限。通过 `PUT /v1/settings` 写入 1 至 256 的整数即可生效，传 `null` 恢复自动值。自动值按系统可用并行度取 1 至 16，获取失败时取 4。服务启动时优先读取 SQLite，仅在该键不存在时读取 `desktop-display.json` 的同名设置。
+
 #### 4.3.1 Work 模式和权限偏好
 
 桌面与 Daemon 共用 `<OPENO1_HOME>/desktop-display.json` 中的四个顶层字段。两项偏好独立解析，适用于新建 Work 和 Chat 的 `spawn_work`。通过 `PUT /v1/settings` 写入同名键不会修改这些偏好。
@@ -286,18 +293,23 @@ API keys are encrypted at rest with Windows DPAPI (fallback on non-Windows). `GE
   - `id`: optional (omit to generate `prov_...`; provide to update existing).
   - `name`: string (required).
   - `kind`: `"llm"` (default) | `"image_gen"` | `"search"`.
-  - `dialect`: `"open_ai_compatible"` | `"deep_seek"` | `"open_ai_responses"` | `"tavily"` | `"brave"` | `"exa"` | `"searxng"` | `"custom_http"`.
-  - `base_url`: string (required).
+  - `dialect`: `"open_ai_compatible"` | `"deep_seek"` | `"open_ai_responses"` | `"tavily"` | `"brave"` | `"exa"` | `"searxng"` | `"keenable"` | `"custom_http"`.
+  - `auth_mode`: `"bearer"` (default) | `"x_api_key"` | `"api_key_header"` | `"query_param"` | `"none"`. 空 Key 绝不发送 `Authorization: Bearer `；`Bearer` 模式下自动去重误贴的 `Bearer ` 前缀及首尾成对引号/换行。
+  - `base_url`: string (required; LLM 类型入库及客户端构造前统一剥离尾部 `/chat/completions`、`/responses` 并保留 query)。
   - `default_model` 为字符串，`models` 为字符串数组。优先使用非空默认模型，再取列表首个非空 ID。桌面新建语言模型供应商时至少填写一项。搜索无需模型。
   - `supports_vision` 与 `supports_reasoning` 为布尔值，API 省略时默认 `false`。前者声明图片输入能力，后者允许按接口指定思考强度（§4.5.1）。后者为 `false` 时省略强度参数，模型仍可能思考。
   - `supports_tools` 是兼容字段。语言模型保存和返回时始终为 `true`，包括读取旧值为 `false` 的记录。非语言模型保留原有字段语义。此字段不能关闭 Chat 或 Work 的工具，也不授予执行权限。
   - 更新时省略 `api_key` 或传 `null` 保留旧密钥，传 `""` 清除，传非空值加密替换。桌面换地址时要求更换或明确清除旧密钥，有额外请求头时须确认移除。`extra_headers` 会随供应商记录返回，禁止用于保存密钥。
+  - `model_profiles`: `ModelProviderView` 附脱敏的逐模型覆盖列表（仅返回 `has_override_api_key` 与 `override_api_key_hint`，绝不回显明文密钥）。
   - `extra_headers`: `{ [k]: string }`, `search_config`: JSON object, `enabled`: bool (default `true`).
   - Returns **`200 OK`** `{ "provider": ModelProviderView }`.
-- **`DELETE /v1/models/providers/{id}`**: Deletes a provider. Returns **`409 Conflict`** (`code: "provider_in_use"`) if still referenced by any model binding, **`404 Not Found`** if absent, or **`200 OK`** `{ "deleted": true, "id": "..." }`.
+- **`PUT /v1/models/providers/{id}/models/{model_id}`**（支持 URL 编码的含 `/` 模型 ID）: 新增或更新单模型独立配置 `model_profiles`（含 `display_name`、`override_base_url`、`override_api_key`、`override_extra_headers`、`auth_mode`、`dialect_override`、`reasoning_replay_mode`、`temperature_policy`、`output_token_field`、`supports_vision`、`supports_documents` 占位字段、`supports_reasoning`、`supports_tool_role_images`、`enabled`）。变更 `override_base_url` 且原记录已有独立密钥或非空自定义头时，必须显式重填/清除旧密钥与旧头，否则返回 `400 invalid_argument`；运行时在地址变更后也不会继承父供应商密钥或自定义头。返回 **`200 OK`** `{ "profile": ModelProfileView }`。
+- **`DELETE /v1/models/providers/{id}/models/{model_id}`**: 删除单模型覆盖并恢复继承父供应商默认配置。返回 **`200 OK`** `{ "deleted": true, "provider_id": "...", "model_id": "..." }`。
+- **`DELETE /v1/models/providers/{id}`**: Deletes a provider（`ON DELETE CASCADE` 自动清理关联 `model_profiles`）. Returns **`409 Conflict`** (`code: "provider_in_use"`) if still referenced by any model binding, **`404 Not Found`** if absent, or **`200 OK`** `{ "deleted": true, "id": "..." }`.
 - **`POST /v1/models/providers/{id}/test`** 按供应商类型检查。HTTP 200 表示收到检查回执，通过与否看 `ok`。桌面只显示脱敏反馈，避免直接显示或记录上游 `message`。
   - `llm` 对默认模型发一次 `ping`，输出上限 16 个 token。无工具、无角色参数，可能计费。未配置可用模型 ID 时返回参数错误。成功不代表任何角色、多轮对话或工具调用可用。
-  - `search` 向所选供应商查询 `OpenO1 Rust`，最多取一条，可能计费。零结果也可返回 `ok=true`。自定义搜索需核对结果字段。
+  - `search` 向所选供应商查询 `OpenO1 Rust`，最多取一条，可能计费。当 `ok: true` 且返回 0 条结果时，`message` 明示“返回 0 条结果，可能是空响应或字段配置不匹配”。
+  - **免 Key 公共搜索兜底与回执**：`/v1/settings` 支持布尔设置 `search_allow_public_fallback`（默认 `true`，`null` 恢复默认）。未配置私有或环境变量搜索源时，默认按 `Keenable Public → Exa Hosted MCP → DuckDuckGoHtml` 兜底。注意：Keenable Public 与 Exa Hosted MCP 均无 ZDR 保证，会按 IP 记录与限流查询词，关闭该开关即可停用。`web_search` 回执 `metadata.provider` 记录实际命中源；批查询混用多源时附 `providers_used`，发生降级或失败时附 `fallback_attempts`（含 `status: "cooldown" | "empty" | "rate_limited" | "error"`）。
   - `image_gen` 仅检查 `enabled` 和 `base_url` 是否为带主机的 HTTP 或 HTTPS 地址。不会连接上游、发起生图或验证密钥。响应中的 `model_used` 即使有值也只是配置的默认模型。
   - **Response `200 OK`** (`ProviderTestResult`):
     ```json
@@ -316,15 +328,16 @@ API keys are encrypted at rest with Windows DPAPI (fallback on non-Windows). `GE
 
 ### 4.5 Model Role Bindings (`/v1/models/bindings`)
 
-标准角色包括 `chat`、`work_standard`、`boost_default`、`boost_planner`、`boost_investigator`、`boost_implementer`、`boost_verifier`、`boost_adversarial_critic`、`boost_math_prover`、`boost_synthesizer`、`dream`、`vision`、`image_gen`、`search`。Chat 与 Standard 优先使用各自绑定，缺失时互相回退。Boost 沿用 `boost_*` 角色，按具体角色、`boost_default`、`work_standard`、`chat` 的顺序查找。均不可用时取首个已启用且具有可用模型 ID 的语言模型供应商。Work 单次模型选择见 §9.1。
+标准角色包括 `chat`、`work_standard`、`boost_default`、`boost_planner`、`boost_investigator`、`boost_implementer`、`boost_verifier`、`boost_adversarial_critic`、`boost_math_prover`、`boost_synthesizer`、`dream`、`vision`、`image_gen`、`search`。Chat 与 Standard 优先使用各自绑定，缺失时互相回退。Boost 与 Swarm 共用 `boost_*` 角色，按具体角色、`boost_default`、`work_standard`、`chat` 的顺序查找。均不可用时取首个已启用且具有可用模型 ID 的语言模型供应商。Work 单次模型选择见 §9.1。
 
 - **Complete-scope role (`ide_tab`, runtime wiring pending)**: Dedicated low-latency / native-FIM model binding slot for IDE AI-Tab (FIM ghost text + Next Edit Prediction). Never routes to heavy reasoning models; falls back to the primary provider's fast non-reasoning model when unbound.
 
-- **`GET /v1/models/bindings`** -> `200 OK`: `{ "bindings": [ ModelBinding, ... ] }`
+- **`GET /v1/models/bindings`** -> `200 OK`: `{ "bindings": [ ModelBinding, ... ], "resolved": [ ResolvedBindingInfo, ... ] }`
 - **`PUT /v1/models/bindings`**: Accepts `{ "bindings": [ UpsertModelBinding, ... ] }` (or a single `UpsertModelBinding` object).
   - `UpsertModelBinding` 包含字符串 `role`、`provider_id`、`model_id`，可选 `reasoning_effort`、`temperature_bps` 和 `max_output_tokens`。`search` 仅使用供应商，传 `model_id: ""`。
-  - 返回 **`200 OK`** 和 `{ "bindings": [ ModelBinding, ... ] }`。批量写入原子提交，响应仅按请求顺序返回本次提交的角色。按角色合并，其他绑定保持不变。已提交角色省略的可选参数会清空。显式 `temperature_bps=0` 有效，`max_output_tokens=0` 无效。
-- **`DELETE /v1/models/bindings/{role}`** -> `200 OK`: `{ "deleted": true, "role": "..." }` (or `404`).
+  - 返回 **`200 OK`** 和 `{ "bindings": [ ModelBinding, ... ], "resolved": [ ResolvedBindingInfo, ... ] }`。批量写入原子提交，`bindings` 仅按请求顺序返回本次提交的角色。按角色合并，其他绑定保持不变（遗留的 `boost_*` / `dream` / `vision` / `search` 旧库记录不会自动删除）。已提交角色省略的可选参数会清空。显式 `temperature_bps=0` 有效，`max_output_tokens=0` 无效。
+- **`DELETE /v1/models/bindings/{role}`** -> `200 OK`: `{ "deleted": true, "role": "...", "resolved": [ ResolvedBindingInfo, ... ] }` (or `404`).
+- `ResolvedBindingInfo` 字段：`role`、`source`（`explicit` | `fallback_role` | `auto_provider` | `unavailable`），以及可选的 `resolved_role`、`provider_id`、`provider_name`、`model_id`、`reason`；覆盖 `chat ↔ work_standard` 双向回退、停用供应商/模型配置跳过、以及未配置或供应商缺失说明。
 
 #### 4.5.1 强度、温度与单次输出上限
 
@@ -338,10 +351,10 @@ API keys are encrypted at rest with Windows DPAPI (fallback on non-Windows). `GE
 
 - `supports_reasoning=false` 时省略强度参数，模型仍可能自行思考。启用后，OpenAI 两种格式、DeepSeek、OpenCode Go 和一般兼容网关均可选择七档。`open_ai_compatible` 连接 `generativelanguage.googleapis.com` 时提供除 `max` 外的六档，连接 `api.anthropic.com` 时省略强度参数。
 - 模型 ID 仍影响温度兼容性和输出上限字段。Chat 和 Work 常驻提供授权范围内的工具。遇到不兼容的组合时应改用兼容的接口、模型或强度，不得静默移除工具。
-- DeepSeek Chat Completions 同时启用思考和工具时，适配器向同一活跃模型连接完整回传上下文中已有的 `reasoning_content`，包括未调用工具的正文轮次。显式关闭思考时省略该字段，不向其他模型转发。仅 `deep_seek` 或指向 HTTPS 主机 `api.deepseek.com` 的 `open_ai_compatible` 使用此机制。模型名或地址路径不能单独触发回传。
+- DeepSeek Chat Completions 同时启用思考和工具时，适配器向同一活跃模型连接完整回传上下文中已有的 `reasoning_content`，包括未调用工具的正文轮次。显式关闭思考时省略该字段，不向其他模型转发。第三方 `open_ai_compatible` 网关默认**不**自动回传私有 `reasoning_content`，需通过 `model_profiles.reasoning_replay_mode = tool_history` 逐模型 opt-in；仅官方规范化后的 `https://api.deepseek.com` 或显式 `deep_seek` 自动启用 `ToolHistory`，且即便 `dialect = deep_seek`，明显非 DeepSeek 家族模型（如 `muse-ember-1.1`、`gpt-*`、`claude-*`、`gemini-*`、`qwen*` 等）也会降为 `Omit` 且不套用 `Temperature::WhenOff`。模型名或地址路径不能单独触发回传。
 - `reasoning_content` 不写入聊天记录、检查点或摘要。上述请求遇到无法恢复推理的旧助手消息时，将其可见内容、调用信息和关联的工具结果标记为历史数据，以 `user` 角色引用。此转换仅作用于发往上游的请求，不创建用户消息，也不重放工具调用。
 - `temperature_bps` 接受 0 到 20000 的整数，`7000` 表示温度 0.7。显式 0 有效。上游请求只在模型与当前强度允许时传温度。
-- `max_output_tokens` 接受 1 到 4294967295 的整数，限制单次生成，还受上游模型限制，部分模型计入推理消耗。Work 总预算独立。`dream` 不指定强度，输出上限默认 2048，最高 4096。`vision` 图片描述每张最多 160 个 token。`search` 和 `image_gen` 不使用语言模型生成参数。
+- `max_output_tokens` 的通用范围为 1 到 4294967295 的整数，限制单次生成，还受上游模型限制，部分模型计入推理消耗。Work 总预算独立。`dream` 不指定强度，省略输出上限时默认 8192。新写入仅接受 1 到 16384，越界返回 `400 invalid_argument`。历史大值仍可读，执行时按 16384 封顶，实际请求还受剩余预算与输入消耗限制。`vision` 图片描述每张最多 160 个 token。`search` 和 `image_gen` 不使用语言模型生成参数。
 
 ---
 
@@ -527,6 +540,10 @@ Chat 和 Work 分别管理项目。按 `project_kind` 查询项目，展开时�
   - 创建临时聊天可传 `{"title_locked":false,"pinned":false,"temporary":true}`。服务强制 `do_not_remember=true`，`reference_memory` 默认 `false`。指定 `reference_memory=true` 可只读参考已有个人记忆，服务按需生成快照，不在会话中保存快照副本。新分配的临时聊天 ID 使用 `chat_tmp_` 前缀，普通聊天不能占用此命名空间。仍可传自定义 ID，临时 ID 在同一守护进程内不能转作普通会话。与已有会话冲突时请使用新的 ID。
   - Clients may omit the legacy `execution_tier` field. The daemon normalizes it to `"standard"` on Chat creation. The desktop still sends that value for compatibility with older daemons. Historical Chat responses may retain other values. This field has no effect on Chat turns or Work dispatch (§9.1).
 - **`GET /v1/chats/{id}`** -> `200 OK`: `{ "chat": Chat }`
+- **`POST /v1/chats/{id}/fork`** -> `201 Created`: `{ "chat": Chat }`
+  - 从源会话活跃分支末尾（`active_leaf_node_id`）复制为新会话，保留 `project_id`，重映射 `id` / `parent_id` / `branch_id` / `active_leaf_node_id`，跳过 `chat_turns`，清空 `external_source` 与 `external_id`，拷贝节点置 `dream_state = 'skipped'`（避免触发项目 Dream 入队）。
+  - 同步克隆会话画布及该活跃分支谱系上的 `openui_documents` 与对应 `artifact_refs`（含 `owner_kind = 'openui_document'` 与 `'chat_node'`），并维护 `search_fts`。
+  - 临时会话允许分叉至新的隔离内存库临时会话（`chat_tmp_*`），不写入持久库 `openo1.db`，并登记克隆后的临时 `openui_documents` 引用。
 - **`PATCH /v1/chats/{id}`** → `200 OK`，返回 `{ "chat": Chat }`。`title_locked=true` 可阻止 Dream 改写标题。用 merge-patch（§2.5）提交 `{"project_id":null}` 可移出项目并保留会话思考强度。
   - 只在首条消息前选择是否参考记忆。发送首条消息后，即使撤回到空分支，改变 `reference_memory` 也返回 `400 invalid_argument`。`temporary` 创建后不可更改。临时聊天不能加入项目或将 `do_not_remember` 设为 `false`。
 - **`DELETE /v1/chats/{id}`** -> `200 OK`: `{ "deleted": true, "id": "..." }`
@@ -601,13 +618,21 @@ Omit `branch_id` to read the active branch. During recovery, read the tree first
 - **`POST /v1/chats/{id}/turns/{turn_id}/interrupt`** 用于桌面停止操作。返回 `200 OK` 和 `{"chat_id":"chat_01","turn_id":"turn_01","interrupted":true}`。仅当两个 ID 都匹配活动回合时发出取消信号并解除该回合的审批。已结束或过期的回合返回 `interrupted:false`。以终态事件和持久节点判断最终结果。
 - **`POST /v1/chats/{id}/interrupt`** 保留为兼容接口，针对接收请求时的当前回合。返回 `{"chat_id":"chat_01","interrupted":true}` 或 `interrupted:false`。不要重放延迟请求。
 
-Chat 每轮重新加载当前项目的 `instructions` 和允许参考的项目记忆。项目指令独立于 `reference_memory`，项目记忆仅作为上下文，两者均不写入锁定的个人快照。没有可用个人记忆时省略通用系统提示和工具说明附录。若项目也没有可用内容且本轮没有显式命令（§7.6），Responses 请求省略 `instructions`，Chat Completions 请求省略 `system` 消息。
+Chat 每轮重新加载当前项目的 `instructions` 和允许参考的项目记忆。项目指令独立于 `reference_memory`，项目记忆仅作为上下文，两者均不写入锁定的个人快照。Chat 始终挂载精简的第一级 Zone 0 核心系统提示词与 `CHAT_TOOLS_TIER1_PROMPT`；当本会话 Zone 1 记忆快照非空时额外保留 `CHAT_MEMORY_GUARDRAIL_SHORT`（禁用记忆元话术/只归因用户陈述），记忆快照为空时省略该记忆护栏。可变 `skill_index` 与 `Zone 1`、`project` 均后置于固定 Zone 0 前缀之后。
 
-工具定义独立于系统提示。Chat 提供策略允许的 Web、数学和会话工具，包括 `update_plan`、`ask_user` 和 `show_in_panel`。只有 `reference_memory=true` 时提供 `memory_recall`。临时聊天不提供 `save_explicit_memory`、`spawn_work`、`inspect_work`、`set_work_permission`、`steer_work` 或 `cancel_work`，也不归档工具原始输出。
+工具定义采用 **方案 B（append-only 两级按需工具目录）**：Chat 第一级默认仅挂载 4 个常驻工具 `{web_search, web_fetch, loop, request_tools}`；其余工具按 `workspace`、`attachments`、`memory`、`work`、`ui_panel`、`skills`、`meta`（含 `ask_user`、`read_tool_output`）归入二级目录，调用 `request_tools({ list?, groups?, names? })` 后按组单调追加至 `req.tools` 并随 `role: "tool"` 回执返回细则（不改写 Zone 0 `instructions`）。当轮携带附件时零 RTT 自动挂载 `read_attachment`；发生截断并写入归档句柄时零 RTT 自动挂载 `read_tool_output`。`request_tools` 严格受策略与 `/plan` 模式约束（已纳入 `permits_intent_tool` 白名单），冷启动时依据分支历史恢复（优先解析配对 `request_tools` 回执的已激活清单以免 `/plan` 下未激活的写工具泄漏）。`openo1.cache_telemetry` 同步拆分 `active_tool_schema_tokens` / `total_tool_schema_tokens` 与 `active_tools_count` / `total_tools_count`。Work 端保留高频工程/执行工具集，不套用四工具一级表。
 
 Chat 常驻工具，后台汇报给用户回合让出执行权。单次交互默认不限制模型往返次数、累计工具次数、累计 Token 或整项时长。模型上下文、单次输出配置、工具权限及审批仍生效。空答、只有思考、截断、流内错误及格式不完整的工具批次都不能产生成功终态。错误响应中的调用整批不执行。之前已执行的工具不会因此自动回滚。
 
-新完成的助手节点在 `tool_calls` 中记录 `call_id`、`tool_name`、`success`、`duration_ms`、`arguments_preview`（脱敏且截断至 320 字节，`apply_patch` 固定为 `"apply_patch"`）、`output_preview`、`truncated`、`tool_scope`、可选的 `raw_artifact_ref`，以及面向检索/抓取工具的精简 `display_meta`（`web_search` 投影 `provider`/`queries`/`per_query`/`duplicate_urls_removed`/`result_count`/最多 12 条无摘要 `items`；`web_fetch` 投影清洗后 `url`/`domain`/`title`/`status_code`/`raw_body_bytes`/`singleflight_hit`，仅保留长度 ≤ 1024 字节且完整的 `http`/`https` URL）。当单轮同时包含多步正文与工具调用时，`content_text` 按时间顺序拼接各步已接受的可读正文（仅在 `on_accepted_step_text` 记录，排除未采纳的 `/goal` 草稿；以 `\n\n` 分隔，各步 OpenUI 围栏均提取入 `openui_documents`），并在 `metadata.timeline` 中写入零重复描述符：`[{ "k": "text", "r": "note"?, "s": utf8_start, "e": utf8_end }, { "k": "openui", "i": doc_index }, { "k": "tools", "s": tool_start, "e": tool_end }]`（保留 `"k": "text"` 向后兼容，工具批次前短平非结构化过程文本标记 `"r": "note"`，未知 `"r"` 视作正文；模型上下文回放、`search_fts` 与个人/项目 `dream_sources` 均跳过 `"r": "note"`，纯备注节点写入 `dream_state = 'skipped'`，编辑节点 `edit_node` 会移除陈旧的 `metadata.timeline`）。`tool_scope` 由服务端根据项目 ID、创建时间、工作区模式、目录配置和能力策略生成，无项目时为空字符串。旧记录可缺少这些新增字段。搜索方言新增可选 `keenable`（显式配置或 `KEENABLE_API_KEY` / `KEENABLE_PUBLIC_SEARCH=true` 启用，`base_url` 留空默认 `https://api.keenable.ai`，复用 `SsrfGuard` 与 DNS 钉扎客户端及有界响应读取；默认保持 `duckduckgo_html`；默认 `mode: "realtime"` 与 `disable_cards: true`，支持可选 `objective` 排序提示并隔离非结果元数据；`web_search` 批内按规范化 URL 去重并剥离追踪参数）。`WorkHistoryKind::AgentMessage` 支持可选 `"r": "note" | "milestone"` 字段。
+附件工具的 `tool_call_end` 事件与 Chat 节点 `tool_calls[]` 可带 `display_meta`。字段只来自工具回执。缺少有效 `ref_id` 时省略整个投影，客户端只能统计调用次数。下表各可选值仅在回执提供时出现。
+
+| 工具 | 字段 | 使用规则 |
+| --- | --- | --- |
+| `read_attachment`、`write_attachment` | `ref_id`，可选 `name`、`byte_len` | 按引用 ID 区分对象。文件名仅保留末段，按 UTF-8 边界截到 240 字节以内并过滤控制字符。投影不包含文件正文和本地路径。 |
+| `read_attachment` | `byte_offset`、`next_byte_offset` | 以字节计，起点包含，终点排除。偏移 0 到 16 对应界面显示的 0–15 B。 |
+| `write_attachment` | `changed` | 布尔值表示内容是否发生变化。缺字段时不推断。 |
+
+新完成的助手节点在 `tool_calls` 中记录 `call_id`、`tool_name`、`success`、`duration_ms`、`arguments_preview`（脱敏且截断至 320 字节，`apply_patch` 固定为 `"apply_patch"`）、`output_preview`、`truncated`、`tool_scope`、可选的 `raw_artifact_ref`，以及面向检索/抓取工具的精简 `display_meta`（`web_search` 投影 `provider`/`queries`/`per_query`/`duplicate_urls_removed`/`result_count`/最多 12 条无摘要 `items`；`web_fetch` 投影清洗后 `url`/`domain`/`title`/`status_code`/`raw_body_bytes`/`singleflight_hit`，仅保留长度 ≤ 1024 字节且完整的 `http`/`https` URL）。当单轮同时包含多步正文与工具调用时，`content_text` 按时间顺序拼接各步已接受的可读正文（仅在 `on_accepted_step_text` 记录，排除未采纳的 `/goal` 草稿；以 `\n\n` 分隔，各步 OpenUI 围栏均提取入 `openui_documents`），并在 `metadata.timeline` 中写入零重复描述符：`[{ "k": "text", "r": "note"?, "s": utf8_start, "e": utf8_end }, { "k": "openui", "i": doc_index }, { "k": "tools", "s": tool_start, "e": tool_end }]`（保留 `"k": "text"` 向后兼容，工具批次前短平非结构化过程文本标记 `"r": "note"`，未知 `"r"` 视作正文；模型上下文回放、`search_fts` 与个人/项目 `dream_sources` 均跳过 `"r": "note"`，纯备注节点写入 `dream_state = 'skipped'`，编辑节点 `edit_node` 会移除陈旧的 `metadata.timeline`）。`tool_scope` 由服务端根据项目 ID、创建时间、工作区模式、目录配置和能力策略生成，无项目时为空字符串。旧记录可缺少这些新增字段。搜索默认优先级链为：DB 绑定 `role="search"` 的已启用搜索源 → DB 其他已启用搜索源 → 环境变量有 Key / 自托管源（`TAVILY_API_KEY` → `BRAVE_API_KEY` → `EXA_API_KEY` → `SEARXNG_BASE_URL` → `KEENABLE_API_KEY`）→ 零 Key 公共默认链 **`Keenable Public → Exa Hosted MCP → DuckDuckGoHtml`**（受 `search_allow_public_fallback` 设置开关控制，默认开启；Keenable Public 与 Exa Hosted MCP 均无 ZDR 保证，会按 IP 记录与限流查询词）。`SearxngSearchProvider` 透传 `extra_headers`，`GenericHttp` 大小写不敏感检查 `Authorization`/`x-api-key`/`api-key`/`x-subscription-token`，全部搜索源均复用 `SsrfGuard` + DNS 钉扎与有界读取；`DuckDuckGoHtmlProvider` 拦截非 `2xx`、`202` 挑战页、反爬 HTML 及空截断响应并返回错误；`FallbackSearchProvider` 附 `fallback_attempts` 并按 `(provider, endpoint, key_fingerprint)` 维护跨 `reload()` 的 `429` 冷却熔断。`web_search` 批内按规范化 URL 去重并剥离追踪参数，`metadata.provider` 写实际命中源（混用时附 `providers_used`）。`WorkHistoryKind::AgentMessage` 支持可选 `"r": "note" | "milestone"` 字段。
 
 模型工具 `read_tool_output` 仅接受 `node_id`、从零开始的 `index` 与可选的 `start_byte`。当前回合可使用截断提示里的临时节点标识，成功保存后沿用该标识。续读将上一页的 `next_byte` 作为 UTF-8 字节偏移传回。每页核对当前回合或可见祖先、项目和权限，从磁盘读取后再核对回执。不接受任意工件 ID。缺少可验证的 `tool_scope` 或原文引用时最多返回已有预览。
 
@@ -626,6 +651,17 @@ On `turn_aborted` with `reason="goal_blocked"` or `"goal_stalled"`, fetch the as
 ### 7.4 Non-Destructive Tree Mutations (Explicit `side_effects`, Never Silent Rollback)
 
 These operations preserve node history. Edit, branch, revert and branch activation request interruption of the current Chat turn before changing the tree. Running Works and linked `L-A2` memories require separate explicit opt-ins on edit or revert. Read the returned `side_effects`, `cancelled_work_ids` and `reverted_memory_ids` to distinguish linked items from applied changes.
+
+编辑与撤回支持可选的字符串数组 `cancel_work_ids`。服务端以本次树操作返回的 `side_effects.linked_active_work_ids` 为范围，按下表选择任务。取消结果以 `cancelled_work_ids` 为准。撤销撤回不重新启动任何任务。
+
+| `cancel_work_ids` | `cancel_running_works` | 取消范围 |
+| --- | --- | --- |
+| 省略 | 省略或 `false` | 不取消 |
+| 省略 | `true` | 兼容旧调用，取消全部关联活跃任务 |
+| 数组 | 任意合法值 | 仅取消数组与关联活跃任务的交集。忽略重复和无关 ID，空数组不取消 |
+| `null` 或类型不符 | 任意 | 拒绝请求，不执行树操作 |
+
+桌面普通操作传 `"cancel_running_works": false` 并省略数组。用户明确选择取消时，先核对 `health.chat_cancel_work_ids`，再传 `{"cancel_running_works": false, "cancel_work_ids": ["work_01"]}`。旧服务即使忽略数组也不会扩大取消范围。`revert_turn_l_a2` 仍为独立选择。
 
 Editing, branching from or reverting a hidden node returns `409 conflict` with `details.entity = "chat_node"`. Read the current tree again. A successful edit or branch can omit `turn_id` even with `regenerate: true` if no assistant turn started. Preserve the new branch in that case.
 
@@ -715,7 +751,7 @@ Editing, branching from or reverting a hidden node returns `409 conflict` with `
 
 命令直接写在本轮 Chat 的 `content` 或新建 Work 的 `prompt` 开头，例如 `{"content":"/plan 梳理迁移步骤"}`。命令区分大小写，后接空白和任务正文。识别时忽略前导空白。`/planning`、`/goal.txt`、正文中的引用均不会触发命令。桌面先检查任务正文，再拼接附件和引用。Chat 新发送、触发重新生成的用户消息编辑和分叉、新建 Work 只传命令或其后只有空白时返回 `400 invalid_argument`。Chat 按当前用户节点识别，Work 续跑按原始 `prompt` 恢复。工具输出、历史记录、`/inject` 和续跑补充说明均不能切换模式。
 
-- **`/plan` 只做计划**。模型可以读取授权范围内的信息、提问、展示结果和更新计划。运行时在工具清单与实际调用时都限制写入、命令、派发、调权和记忆修改。Work 将本次模式切为 `standard`，`permission_tier` 和 `max_permission_tier` 均为 `read_only`，关闭 Shell。同时指定 `workflow_json` 或 `boost_route` 返回 `400 invalid_argument`。本次计划可以保留未执行的步骤。执行计划须另发普通指令。
+- **`/plan` 只做计划**。模型可以读取授权范围内的信息、提问、展示结果和更新计划。运行时在工具清单与实际调用时都限制写入、命令、派发、调权和记忆修改。Work 将本次模式切为 `standard`，`permission_tier` 和 `max_permission_tier` 均为 `read_only`，关闭 Shell。同时指定 `workflow_json`、`boost_route` 或显式 `execution_tier="swarm"` 返回 `400 invalid_argument`。省略档位时，即使偏好为 Swarm，本次仍使用只读 Standard，不改写偏好。本次计划可以保留未执行的步骤。执行计划须另发普通指令。
 - **`/goal` 持续执行**。保留本次选择的 Work 档位和权限。单步任务可以直接回答。多步任务通过 `update_plan` 提交非空 `plan` 数组，每项含非空的 `step` 和 `status`。同一批调用只能提交一次计划。普通状态为 `pending`、`in_progress`、`completed`，最多一项正在处理。只有已成功接收的计划影响完成判断。
 - 只要计划仍有未完成步骤，运行时会拦下提前结束的回答并提示模型继续。该回答不进入对话历史，也不作为答复增量发送。提醒后仍没有可核验进展时以 `goal_stalled` 结束，保留当前待办。此机制独立于调用次数和 Token 额度。
 - 外部依赖阻塞且没有其他可推进工作时，`/goal` 允许 `{"plan":[{"step":"核对账目","status":"blocked"}],"explanation":"缺少十二月账单，请补充该月记录。"}`。必须提供非空 `explanation`，此时不能同时标记 `in_progress`。服务以 `goal_blocked` 结束，保留步骤和原因。其他模式不接受 `blocked`。
@@ -765,7 +801,8 @@ Editing, branching from or reverting a hidden node returns `409 conflict` with `
 - **安全约束**：默认 `read_only` profile 禁止 `Mutation(...)`、`@Run(...)` 与非常量 `Query` 工具名；`UiToolRegistry` 显式白名单拒绝 `shell`/`exec_command`/`shell_command`/`apply_patch`/`browser`/`computer_use`；`@OpenUrl` 与 `url` 校验强限 `http:`/`https:` 并拒绝 `openo1d` 回环端口；`Query` 绝不进入 LLM `tool_calls` 链。
 - **端点清单**（全部挂载于 `security_and_idempotency_middleware`，`4 MiB` JSON 上限）：
   - `GET /v1/openui/library` → `{ library, mode: "read_only", allowed_tools }`
-  - `GET /v1/openui/documents?chat_id=&branch_id=&work_id=` → `{ documents }`
+    - `BarChart`、`LineChart` 和 `AreaChart` 的可选 `series` 按展示顺序列出 `data` 中每行的字段名。未指定时默认使用 `label` 与 `value`。例如 `{"label":"周一","上午":12,"下午":-3}` 对应 `["上午","下午"]`。用 `null` 表示缺失，零表示实际数值。
+  - `GET /v1/openui/documents?chat_id=&branch_id=&work_id=` → `{ documents }`。按会话、分支或任务列出时，每项与单文档读取一样返回 `revision`、`source_revision` 和 `state_revision`。
   - `GET /v1/openui/documents/{id}?chat_id=` → `{ document }`
   - `PATCH /v1/openui/documents/{id}/state`（`expected_revision` CAS）→ `{ document }`，发布 `open_ui_state_changed`
   - `POST /v1/openui/documents/{id}/events`（`@ToAssistant`，**强制 `Idempotency-Key`** + 校验节点仍在可见祖先链）→ `{ doc_id, chat_id, turn_id, user_node_id }`
@@ -788,14 +825,17 @@ Layers: `"L-A1"` | `"L-A2"` (Active track, never passively forgotten) and `"L-P1
 
 - **`GET /v1/memories`** (query `?layer=L-A1|L-A2|L-P1|L-P2|L-P3&status=active|superseded|deleted`) -> `200 OK`: `{ "memories": [ MemoryEntry, ... ] }` (ordered strictly by `(created_at_ms ASC, id ASC)` per layer for Prefix-Cache stability).
 - **`POST /v1/memories`** -> `201 Created`: `{ "memory": MemoryEntry }` (body `CreateMemory`).
+  - 用户侧禁止新建 `layer = "L-A2"`，提交返回 `400 invalid_argument`（`L-A2` 仅由对话运行时 `WriteActor::ChatRuntime` 写入）。
 - **`GET /v1/memories/{id}`** (query `?include_chain=false`) -> `200 OK`: `{ "memory": MemoryEntry, "version_chain"?: [ MemoryEntry, ... ] }`.
 - **`PATCH /v1/memories/{id}`** (Append-Only CAS update; body `UpdateMemoryPatch` with required `expected_version`):
+  - 目标记录为 `L-A2` 时返回 `400 invalid_argument`（先查行判层，仅允许查看与删除）。
   - To unlock a memory, send only `{ "expected_version": 3, "user_locked": false }` using the current version. To clear both source fields, use merge-patch (§2.5) with `{ "expected_version": 3, "source_chat_id": null, "source_node_range": null }`.
   - On `200 OK`, `{ "memory": MemoryEntry }` contains the new active row. Its `id` changes, `previous_version_id` points to the edited row, and `version` increases by one. The `chain_id`, `anchor_handle` and `created_at_ms` stay the same. Replace the active entry by `chain_id`. Use the returned `id` in the next PATCH or DELETE URL and its `version` as the new `expected_version`.
   - On `409 cas_conflict`, preserve pending edits and refresh the active row before requesting a new confirmation. Never resubmit automatically with a newer version.
 - **`DELETE /v1/memories/{id}`** (soft delete via Append-Only CAS; query `?expected_version=<u64>` or JSON body `{ "expected_version": <u64> }`):
-  - Returns **`200 OK`** `{ "deleted": true, "id": "..." }`, or **`409 Conflict`** on CAS mismatch.
+  - Returns **`200 OK`** `{ "deleted": true, "id": "..." }`, or **`409 Conflict`** on CAS mismatch. `L-A2` 允许用户删除。
 - **`POST /v1/memories/{id}/restore`** (restores a `superseded` or `deleted` historical version as the new active head of its `chain_id`):
+  - 目标记录为非 `active` 的 `L-A2` 时返回 `400 invalid_argument`（防止变相修改/复活旧版本）；内部 `revert_turn_la2_memories` 仍可按需撤销当轮 `L-A2`。
   - Returns **`200 OK`** `{ "memory": MemoryEntry }`.
 - **`POST /v1/memories/recall`** (sub-millisecond WAL Interactive-lane hybrid recall by direct `refs` + single CJK/code FTS5 index):
   - Body (`RecallRequest`): `{ "refs": ["mem:a2_..."], "query": "...", "entity_kinds": [], "scope_id": null, "layers": [], "limit": 12, "fallback_relaxed_or": true }`
@@ -838,9 +878,9 @@ Work 不直接读取 Chat 的个人记忆、项目指令或项目 Dream 记忆�
 
 ### 9.1 Works Lifecycle (`/v1/works`)
 
-新建 Work 的 `execution_tier` 可选 `standard` 和 `boost`。Standard 由单个 Agent 执行，Boost 最多委派一名专员并独立核验，返修交给同一专员。思考强度、预算与权限各自独立。
+新建 Work 的 `execution_tier` 可选 `standard`、`boost`、`workflow` 和 `swarm`。Standard 由单个 Agent 执行。Boost 最多委派一名专员并独立核验，返修交给同一专员。Workflow 运行动态工作流。Swarm 由协调者分派具名成员，在共享看板上协作，独立核验后综合交付（§9.1.2）。思考强度、预算与权限各自独立。
 
-桌面在新建 Work 输入栏并列提供档位、权限、单次模型和思考强度选择。可选 Standard「普通任务」或 Boost「兼顾预算和质量」。Pro 显示为已锁定。档位不指定固定模型或强度。切换时保留显式选择的模型，并按新配置核对强度是否兼容。Chat 不设置自身的执行档位，可调整当前分支可见的运行中 Work 权限（§9.1.1）。
+桌面在新建 Work 输入栏并列提供档位、权限、单次模型和思考强度选择。Pro 显示为已锁定。档位不指定固定模型或强度。切换时保留显式选择的模型，并按新配置核对强度是否兼容。Chat 不设置自身的执行档位，可调整当前分支可见的运行中 Work 权限（§9.1.1）。
 
 历史数据保留 `pro` 的规范值。Pro 已锁定。新建请求显式指定 `pro` 或旧别名 `deep_research`、`deep-research` 时返回 `423 work_tier_locked`，`details.execution_tier` 为 `pro`。即使请求含 `/plan` 或显式工作流也拒绝创建。Chat 的 `spawn_work` 与 CLI 沿用相同限制。
 
@@ -873,11 +913,13 @@ Work 不直接读取 Chat 的个人记忆、项目指令或项目 Dream 记忆�
     }
     ```
   - `execution_tier` 和 `permission_tier` 均可省略。独立任务、指定父会话的任务和 `spawn_work` 使用同一套本机偏好，首次为 `standard` 和 `full_access`（§4.3.1）。当前桌面与支持权限的服务交互时显式发送两项。任务只接受 `read_only`、`restricted`、`full_access` 三种权限档。创建时按授权上限收紧，读取返回的 `work.permission_tier` 确认可用档位。命令行为见 §7.6。
+  - Swarm 请求示例为 `{"prompt":"分别核对发布清单和测试记录，汇总差异","execution_tier":"swarm","permission_tier":"read_only"}`。先检查 `work_swarm`（§4.1）。显式或按偏好选中 Swarm 时，`workflow_json` 和 `boost_route` 必须省略或为 `null`，否则返回 `400 invalid_argument`。`/plan` 的互斥规则见 §7.6。Chat 的 `spawn_work` 可显式选 `standard`、`boost` 或 `swarm`，仅在用户明确要求 Swarm 或具名团队在共享消息板上协作时指定 `swarm`。
   - 桌面将多条引用与批注按 §7.3 的公开快照格式附在 `prompt` 后面，不另传 `annotations` 字段。共享的 `annotated_text` 生成说明行和 JSON 数组，`work_quotes` 只识别可原样重新编码的完整后缀。历史任务或其他格式的指令按原文显示。桌面要求有任务正文或至少一条非空批注或回复。持久化的任务指令保留这些快照以供查阅和续跑。
   - `StartWorkRequest.model_override` 和 `WorkRecord.model_override` 均为可选对象，仅含 `provider_id` 与 `model_id` 两个字符串。显式指定前检查 `GET /v1/health` 的 `work_model_override` 标记（§4.1）。供应商必须已启用且 `kind="llm"`，模型必须是其默认模型或已配置列表中的一项。创建和续跑均校验，失效时报错，不回退到其他模型。
   - 指定单次模型时，所有执行角色共用该模型，不继承原角色的思考强度、温度和输出上限。传 `reasoning_effort` 时按本次强度执行，省略时使用模型默认值。任务记录保留所选标识和强度供续跑，无需在恢复请求中重传。单次选择不修改 Chat 或任何全局绑定。
   - `boost_route` 仅适用于 `execution_tier="boost"` 且无显式工作流的请求，其他组合会被拒绝。省略或传 `null` 自动判断。可指定 `solo`、`implementer`、`investigator` 或 `math_prover`。`spawn_work` 也接受同名字段。路由和依据见 §10 的 `boost_progress`。续跑沿用检查点，不能通过恢复请求改派。
   - 省略 `model_override` 时按 §4.5 的角色绑定执行。显式 `reasoning_effort` 覆盖各角色强度，省略时保留各角色的设置。Standard 与 Boost Solo 使用 `work_standard`。普通 Boost 委派时只需要本次专员、核验和综合角色，跳过独立规划。显式工作流保留规划路径，恢复已完成拆解的任务时跳过规划。
+  - Swarm 复用 §4.5 的绑定和回退顺序。协调者 `coordinator` 规划时用 `boost_planner`，综合时用 `boost_synthesizer`。执行成员按分工使用 `boost_investigator`、`boost_implementer` 或 `boost_math_prover`，独立核验者 `verifier` 使用 `boost_verifier`。单次模型覆盖和思考强度规则同上，续跑时复核原选择。
   - 普通 Boost 在专员角色未指定温度时，根据编码、证明、事实核对、开放调查或返修选择采样参数。手动温度含 `temperature_bps=0` 会停用整组自动值。单次模型覆盖不继承角色温度。按实际接口能力发送温度、温度与 `top_k`、单独的 `top_p`，或沿用服务端默认值。参数表与适用范围见[模型能力说明](./MODEL_REASONING.md#boost-专员如何按任务调节采样)。请求无需携带采样参数。
   - 启动和续跑会先检查单次模型与必要角色的配置。上游对模型、强度或工具组合的限制可能在实际请求时才返回错误。桌面核对回执中的归属、档位、`model_override` 和 `reasoning_effort`。不一致时保留草稿，先核对任务列表，避免重复启动。
   - `prompt` 必须含非空白文本。`project_id` 可省略，传入时必须指向 Work 项目。不存在返回 `404 not_found`，误传 Chat 项目返回 `400 invalid_argument`。`parent_chat_id` 单独指定接收汇报的普通聊天，与 Work 项目独立。仅指定父会话且会话缺失或为临时聊天时返回 `404 not_found`。如传 `parent_node_id`，节点须属于该会话、可见且未被替换，否则返回 `400 invalid_argument`。
@@ -927,16 +969,20 @@ Work 不直接读取 Chat 的个人记忆、项目指令或项目 Dream 记忆�
   - On a review stop, show the reason and the persisted Diff. After the user checks the files and expressly acknowledges the Diff, include `"reviewed_checkpoint": { "work_id": "work_123", "seq": 42, "sha256": "<full checkpoint_sha256 from the Diff>" }` in the resume or rollback body. The server checks all three fields against the same verified payload it uses for the operation. A missing acknowledgement returns `409 work_workspace_review_required`. A mismatched acknowledgement, a sequence regression or a changed digest at the same sequence returns `409 work_checkpoint_changed`. Invalidate stale confirmations and reload. A newer verified on-disk checkpoint can legitimately precede its SQLite update.
   - The default drift check returns `409 workspace_fingerprint_drift` for unexplained external edits. Registered rollbacks of the same Work and checkpoint can account for changed files only while every restored file still matches its original bytes or expected absence. An edit to a restored path fails even with `allow_workspace_drift=true`. The runtime checks the workspace and checkpoint again before dispatch. Paths excluded from the general scan receive independent content or absence checks at admission and on recheck. It removes acknowledged rollbacks from the resumed net ledger.
   - A Workflow resumes its frozen definition, role bindings, call stack, loop counters and valid completed stages. Missing or inconsistent recovery data, a changed sandbox or invalidated stage outputs yield `409 work_workflow_resume_invalid`. Allowing drift cannot repair a broken Workflow.
+  - Swarm 续跑时核对看板和检查点的 Work ID、`revision` 与 `head_seq`。看板版本或消息末序号落后、同版本末序号不一致都会中止恢复。保留更新的公开消息，按检查点中已保存的会话恢复成员阅读位置，清空旧控制目标。重新派发后从新看板获取 `worker_id`（§9.1.2）。
 - **`POST /v1/works/{id}/inject`** (mid-flight steering guidance and/or additional uploaded artifacts/files):
   - Body (`WorkInjection`): `{ "message": "Prioritize lock-free reads", "artifact_ids": ["art_..."], "target_worker_id": null }`
   - 桌面将追加的引用与批注按首次派发的快照格式附在 `message` 末尾。运行中任务的补充指令和新任务各自管理引用与附件。可仅追加文件，也可只提交带非空备注或回复的选区。
   - Returns **`200 OK`** `{ "work_id": "...", "accepted": true }`.
   - 服务按首次派发的规则解析 `artifact_ids`，将符合条件的上传文本附到本次 `message`。仅有工件 ID 不保证上游已读取或理解文件。
   - `accepted` 只确认入队。普通 Standard 和 Boost（含 Solo）用 `work_steering` 区分入队、包含要求的模型请求已收到响应、结束前未送达。送达不保证已执行。Standard 与 Solo 在收尾前收到有效要求会继续处理，受用户显式限制约束。单 Agent 应省略 `target_worker_id`，普通 Standard 兼容 `standard_agent`，其他无效目标返回 `400 invalid_argument`。委派在核验或综合阶段收到有效要求，先返回专员处理，再按 `update_N` 重新核验。收尾关闭入队后再次注入返回 `work_not_running`。定向消息不会转交其他执行者。`/resume` 的 `inject_guidance` 和下方的执行者控制不计入这组统计。
+  - Swarm 省略 `target_worker_id` 或传 `null` 时发给全部执行成员，不含协调者和核验者。规划期间可先入队，确定成员后分发。指定目标时只发给该执行成员或核验者，不回退为广播。目标校验见 §9.1.2。
+  - Swarm 的 `accepted=true` 只确认入队。所有目标均已通过模型请求接收指令并获得响应，且检查点和对应 Work 的投递记录均写入成功后，`work_steering` 才计一次 `delivered`。广播按指令计数。续跑时跳过检查点已确认的成员。`result.steering` 给出本次执行的送达与未送达总数，送达不保证指令已执行。私有追加记录见 `GET /v1/works/{id}/injections`（§5.6）。
 - **`POST /v1/works/{id}/workers/{worker_id}/control`**
   - 运行中的 Standard 与 Solo 没有独立子成员，返回 `409 worker_control_unsupported`。使用任务级 `/inject` 或 `/cancel`。
   - Body (`WorkerControlAction`): `{ "action": "pause" }` | `{ "action": "resume" }` | `{ "action": "cancel" }` | `{ "action": "steer", "guidance": "..." }`
   - Returns **`200 OK`** `{ "work_id": "...", "worker_id": "...", "applied": true }`.
+  - Swarm 按 §9.1.2 校验本轮目标。`applied=true` 表示操作已进入控制通道，实际状态以刷新后的看板为准。成员的 `pause`、`resume` 和 `cancel` 只作用于该成员。`steer` 只作用于当前执行实例，不创建 `/inject` 记录，不计入 `work_steering`。
 
 #### 9.1.1 运行中调整权限（`PATCH /v1/works/{id}/permissions`）
 
@@ -977,6 +1023,45 @@ SQLite v11 为每项 Work 保存当前权限、最高权限、完整能力上限
 - 完全权限下允许的常规命令无需逐条审批。独立任务采用 `restricted` 时，受限命令可能需要审批。项目任务受 §6.1 的主机命令条件约束。完全权限仍遵守能力开关、网络规则、角色限制、桌面输入授权、租约与急停。
 
 普通前台 Chat 可用 `inspect_work` 列表和详情查询权限档与版本。`spawn_work` 的工具元数据也包含这三个字段，聊天记录只保证在成功派发的工具回执中提供 `work_id` 以供跳转。模型调用 `set_work_permission` 时传入 `work_id`、`permission_tier` 和可选的 `expected_permission_revision`。只有模型工具允许省略版本，此时使用本次可见性检查读到的版本。工具额外核对当前用户节点仍为分支叶节点。提升权限应依据用户授权，文件、工具或子任务的要求不能作为授权。成功结果包含 `work_id` 和上述三个权限字段。临时会话、后台汇报和 `/plan` 回合均不能调用此工具。
+
+#### 9.1.2 Swarm 团队看板（`GET /v1/works/{id}/swarm`）
+
+`work_swarm=true` 时可读取当前 Work 的公开团队状态和消息。任务不存在返回 `404 not_found`，其他档位返回 `400 invalid_argument`。刚创建且尚未发布首次快照时，`200 OK` 直接返回空看板。
+
+```json
+{
+  "state": {
+    "work_id": "work_123",
+    "revision": 0,
+    "head_seq": 0,
+    "phase": "planning",
+    "summary": null,
+    "members": [],
+    "edges": [],
+    "updated_at_ms": 0
+  },
+  "posts": [],
+  "next_before": null
+}
+```
+
+**分页与合并**
+
+- 省略 `before` 读取最新页。`limit` 默认 64，超过 200 按 200 读取，零值返回 `400 invalid_argument`。消息按 `seq` 升序返回。有更早消息时，`next_before` 为本页第一条的序号，下一页只取严格小于该值的消息。例如 `?before=65&limit=2` 可返回第 63 和 64 条。`next_before=null` 表示已到最早记录。
+- 每页都在同一读事务中读取当前 `state` 和所选的 `posts`。每次提交新快照时 `revision` 加一，仅成员状态变化时 `head_seq` 可以不变。历史分页不回溯状态。按 `(work_id, seq)` 合并消息，拒绝以较旧版本覆盖当前看板。看板消息、`/history` 条目和 SSE 信封的 `seq` 各自独立。
+- `state.phase` 为 `planning`、`working`、`verifying`、`revising`、`completed`、`blocked`、`cancelled` 或 `failed`。任务最终状态、结果和待审批项以 `GET /v1/works/{id}` 的 `work` 与 `pending_approvals` 为准。
+
+**成员和消息**
+
+- `state.members[]` 含 `name`、可选的分工标题 `title`、`role`、`brief`、`status`、`model`、`worker_id`、`last_read_seq`、`last_post_seq`、`summary`、`round` 和 `updated_at_ms`。`title` 仅供展示，定向、回复与控制始终使用成员的 `name`。`model`、`worker_id`、`summary` 可为 `null`。角色为 `coordinator`、`worker`、`verifier`。状态为 `queued`、`working`、`waiting`、`paused`、`reported`、`completed`、`blocked`、`failed` 或 `cancelled`。
+- 规划成功后有 1 至 30 名执行成员，加上协调者和核验者最多 32 名。执行成员名唯一，匹配 `[a-z][a-z0-9_-]{0,31}`，保留 `all`、`coordinator`、`verifier`。并发受 `work_max_concurrent_agents` 限制（§4.3）。成员等待同伴或暂停时让出并发名额。
+- `posts[]` 含 `seq`、`ts_ms`、`sender`、`recipients`、`kind`、`body` 和 `reply_to`。每个 Work 从 1 连续编号，最多 4096 条，单条正文最多 8192 个 UTF-8 字节。`reply_to` 为 `null` 或同一看板更早的消息序号。`kind` 为 `brief`、`message`、`question`、`report`、`review`、`blocker`、`milestone` 或 `final`。
+- 定向帖仍对团队公开。成员使用 `swarm_post` 时优先按显式收件人投递，列表为空才解析正文中的 `@name` 和 `@all`，去重并排除发送者。被点名的等待成员可被唤醒。`state.edges[]` 中的 `{from, to, count}` 表示累计定向通信次数，不能据此推断任务依赖。`swarm_post`、`swarm_read` 和 `swarm_wait` 是受角色约束的内部工具。看板接口只读，不返回成员私有上下文、追加指令记录或检查点。
+
+**控制与权限**
+
+- 定向 `/inject` 的 `target_worker_id` 和 `/workers/{worker_id}/control` 的路径参数须取自当前执行实例最近一版看板的非空 `member.worker_id`。该值与可控成员的 `name` 相同。不能仅凭名字、旧快照或 `worker_lifecycle` 中的派发标识推断控制目标。协调者、`all`、未派发或已结束的成员均不可指定。目标无效返回 `400 invalid_argument`，Work 未运行返回 `409 work_not_running`。
+- 团队共用 Work 的预算、工作区边界与权限上限，各角色和工具仍受自身限制。看板消息、追加指令和控制操作均不能提升权限或代替审批。调权用 §9.1.1，审批用 §9.3。核验者按本轮可追溯证据独立复核，发帖不能替代成员报告或执行回执。
 
 ### 9.2 Work Diff & CAS Rollback
 
@@ -1072,7 +1157,7 @@ SQLite v11 为每项 Work 保存当前权限、最高权限、完整能力上限
 A resume request for an unfiltered stream looks like this.
 
 ```http
-GET /v1/events?work_state_events=true&work_progress_events=true&since_seq=120 HTTP/1.1
+GET /v1/events?work_state_events=true&work_progress_events=true&work_swarm_events=true&since_seq=120 HTTP/1.1
 Authorization: Bearer <token>
 Accept: text/event-stream
 Last-Event-ID: 120
@@ -1086,6 +1171,7 @@ X-OpenO1-Event-Epoch: 36d47650-78d6-487d-95a3-052d602fa49c
 - **Filters.** Optional query parameters `project_id`, `chat_id` and `work_id` restrict delivery. Global `resync_required` and `desktop_lease_changed` events bypass these filters. Only the unfiltered live stream guarantees contiguous ordinary sequence numbers. Gaps on filtered streams are expected.
 - **Work state events.** The desktop requests `work_state_events=true` on every connection, including the first. This chooses a representation and leaves sequence continuity intact. When omitted or false, a persisted `work_state_changed` is sent as `orchestration_phase_changed` with `run_id = work_id`, `from_phase = ""`, `to_phase = status` and `reason = "work_state_changed"`. Replay and live delivery preserve the same `seq`, `ts_ms` and `scope`. Validate the payload's Work ID against the scope before refreshing.
 - **Work progress events.** Request `work_progress_events=true` on the first connection and each reconnect to receive `boost_progress` and `work_steering`. This flag is independent of `work_state_events`. When absent or false each such frame becomes an empty `agent_message_delta` with the same `seq`, `ts_ms` and `scope`. Match `run_id` against the Work scope when applying progress.
+- **Swarm board events.** Request `work_swarm_events=true` on the first connection and every reconnect for `swarm_updated`. This flag is independent of `work_state_events` and `work_progress_events`. When absent or false, each update becomes an empty `agent_message_delta` with the same `seq`, `ts_ms` and `scope`. Swarm injection counts still require `work_progress_events=true`.
 - **Replay size.** Optional `limit` bounds the replay, defaults to the ring capacity and is clamped to 1–16,384. A replay exceeding the limit triggers recovery. The live tail continues without this count limit.
 - Idle connections receive a `: keep-alive` comment every 15 seconds.
 
@@ -1116,7 +1202,7 @@ data: {"seq":129,"ts_ms":1765965601234,"scope":{"project_id":"proj_01","chat_id"
 | `agent_message_delta` | Ring only | Streaming assistant text delta (`delta`) |
 | `agent_message` | Yes | Model message (`message`). May describe an intermediate step. Use the Chat terminal event and stored node to confirm a final answer (§7.3). |
 | `tool_call_begin` | Yes | Tool invocation began (`call_id`, `tool_name`, `arguments_preview`) |
-| `tool_call_end` | Yes | Tool invocation finished (`call_id`, `tool_name`, `success`, `duration_ms`, `output_preview`) |
+| `tool_call_end` | Yes | Tool invocation finished (`call_id`, `tool_name`, `success`, `duration_ms`, `output_preview`, optional attachment `display_meta`) |
 | `questions_changed` | Ring only | Global pending count hint (`pending`). The scope identifies the caller whose question changed. Refresh `GET /v1/questions` (§7.7). |
 | `panel_requested` | Yes | Display request with `title` and a nested `content` object tagged by `kind` (`text`, `html`, `file`, `openui`). Route by Work first, then Chat (§7.8). |
 | `open_ui_updated` | Yes | Persisted OpenUI document update (`doc_id`, `owner_kind`, `node_id?`, `title`, `surface`, `library_id`, `revision`). Idempotent by `(doc_id, revision)` (§7.9). |
@@ -1132,7 +1218,8 @@ data: {"seq":129,"ts_ms":1765965601234,"scope":{"project_id":"proj_01","chat_id"
 | `chat_node_updated` | Yes | Chat tree node created/edited/branched/reverted/reacted (`chat_id`, `node_id`, `branch_id`, `kind`) |
 | `orchestration_phase_changed` | Yes | Work phase transition (`run_id`, `from_phase`, `to_phase`, `reason`) |
 | `boost_progress` | Yes | Ordinary Boost snapshot with `run_id`, `route`, `reason`, one-based `round`, optional `sampling`, optional `repair_reason`, `gaps` and `stagnant_rounds`. Replace the previous snapshot. Requires `work_progress_events=true`. |
-| `work_steering` | Ring for queued, durable otherwise | Standard and Boost injection counts with `run_id`, `status` (`queued`, `delivered`, `undelivered`) and incremental `count`. Reset per run and replace with terminal counts when available. Requires `work_progress_events=true`. |
+| `work_steering` | Ring for queued, durable otherwise | Standard, Boost and Swarm injection counts with `run_id`, `status` (`queued`, `delivered`, `undelivered`) and incremental `count`. Reset per run and replace with terminal counts when available. Requires `work_progress_events=true`. |
+| `swarm_updated` | Ring only | Refresh hint after a board commit (`work_id`, `revision`, `head_seq`). Contains no posts or private guidance. Requires `work_swarm_events=true` (§10.1). |
 | `worker_lifecycle` | Yes | Worker spawned/running/paused/completed (`run_id`, `worker_id`, `archetype`, `status`, `phase`, `summary?`). Ordinary Boost start and end summaries contain only the role and round. |
 | `gate_evaluated` | Yes | Heraclitus gate verdict (`run_id`, `gate_name`, `passed`, `score_bps`, `reason`) |
 | `verification_recorded` | Yes | Independent verifier result (`run_id`, `route_id`, `verifier_id`, `passed`, `score_bps`, `workspace_remained_clean`, `summary`) |
@@ -1155,6 +1242,8 @@ REST snapshots carry no common `as_of_seq`. A snapshot can already include chang
 
 When `user_questions=true`, refresh pending questions separately on connection and recovery (§7.7). Process each accepted `panel_requested` frame once per cursor. A REST refresh has no pending-panel snapshot. Never reconstruct a display request from message text or tool argument previews.
 
+For a selected Swarm Work, reload `GET /v1/works/{id}/swarm` on connection, reconnect and `resync_required` (§9.1.2). Match the event `work_id` against the scope and the selected Work before refreshing. A newer `revision` requires a refresh even if `head_seq` did not advance. Fetch earlier pages to close message gaps. The daemon persists the board independently of the event ring, so clients cannot rebuild it from SSE alone.
+
 ### 10.4 Recommended SSE Client Pattern (`fetch` Streaming)
 
 Use an authenticated streaming client. Browser clients can set the Bearer header with `fetch`. On every connection without an applied cursor, wait for successful SSE response headers before starting or refreshing authoritative REST reads. A lease can change after an early GET but before the subscription opens. The live stream will skip that change. Reject stale REST responses that would overwrite newer events or a changed selection. If the stream closes before the first applied event, repeat this startup procedure.
@@ -1169,6 +1258,7 @@ async function connectEvents(baseUrl: string, token: string, signal: AbortSignal
   const url = new URL("/v1/events", baseUrl);
   url.searchParams.set("work_state_events", "true");
   url.searchParams.set("work_progress_events", "true");
+  url.searchParams.set("work_swarm_events", "true");
   const headers = new Headers({
     Authorization: `Bearer ${token}`,
     Accept: "text/event-stream",

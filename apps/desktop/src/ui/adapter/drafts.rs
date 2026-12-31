@@ -49,6 +49,7 @@ fn park_edit(root: &mut Root) {
 
 pub fn begin_edit(root: &mut Root, node: &str) {
     bind(root);
+    root.ui.node_menu_open = None;
     if root.ui.editing_node.as_deref() == Some(node) { return; }
     let Some((chat, branch)) = root.app.draft_owner.clone() else { return };
     if !root.app.chat.node(node).is_some_and(|n| n.chat_id == chat && n.role == ChatRole::User && n.visibility == NodeVisibility::Visible) {
@@ -57,6 +58,7 @@ pub fn begin_edit(root: &mut Root, node: &str) {
     park_edit(root);
     let key = (chat, branch, node.to_owned());
     let operation = root.app.next_operation();
+    root.ui.message_action_id = operation;
     if let Some(previous) = root.app.edit_retries.get_mut(&key) {
         previous.reopened = true;
         previous.replay.invalidate_review(operation);
@@ -102,6 +104,7 @@ fn reset_message_view(root: &mut Root) {
     crate::ui::slash::Field::Chat.close(root);
     root.ui.pending_quote = None;
     root.ui.hover_node = None;
+    root.ui.node_menu_open = None;
     root.ui.editing_node = None;
     root.ui.edit_draft = TextEdit::new("");
     root.ui.visible_message_rows = 0..0;
@@ -164,10 +167,10 @@ fn reconcile_sending(root: &mut Root) -> bool {
     }
     let sending = app.composer.sending.take().unwrap();
     app.finish_chat_write(&sending.key, sending.operation);
-    if let Some(draft) = root.ui.first_turn.posting.remove(&sending.operation)
+    if let Some(post) = root.ui.first_turn.posting.remove(&sending.operation)
         && let Some(owner) = app.draft_owner.clone()
     {
-        super::first_turn::restore(root, owner, draft);
+        super::first_turn::restore(root, owner, post.submitted);
     }
     unconfirmed(&mut root.app.composer, sending.attempt);
     true
@@ -275,6 +278,7 @@ impl ConnectionStamp {
 /// acceptance without wiping edits made while the HTTP request was in flight.
 struct PendingSend {
     owner: (String,String),
+    temporary: bool,
     generation: u64,
     turn_generation: u64,
     connection: ConnectionStamp,
@@ -435,7 +439,9 @@ fn prepare(root: &mut Root) -> Option<PendingSend> {
         },
     }));
     app.composer.error = None;
-    Some(PendingSend { owner, generation: app.chat.generation, turn_generation: app.chat.turn_generation,
+    let temporary = app.nav.temporary || app.active_chat().is_some_and(|c| c.temporary);
+    Some(PendingSend { owner, temporary,
+        generation: app.chat.generation, turn_generation: app.chat.turn_generation,
         connection: ConnectionStamp::new(&app.conn), operation, idem, parent, request, legacy, untrimmed, attachment_ids, inline })
 }
 
@@ -523,26 +529,16 @@ fn settle(root: &mut Root, sent: PendingSend, result: Result<Accepted,ApiError>)
         && validated.as_ref().is_err_and(ApiError::is_missing_provider);
     let first = root.ui.first_turn.posting.remove(&sent.operation);
     let independent = first.is_some();
-    if (!same_daemon || validated.is_err()) && let Some(first) = first {
-        super::first_turn::restore(root, sent.owner.clone(), first);
-    }
+    let entrance = first.and_then(|post| {
+        if !same_daemon || validated.is_err() {
+            super::first_turn::restore(root, sent.owner.clone(), post.submitted);
+            None
+        } else {
+            post.entrance
+        }
+    });
     if same_daemon && current_connection && let Ok(Accepted::Message(response)) = &validated {
         super::navigation::accepted_title(root, response);
-        if root.app.health.as_ref().is_some_and(|h| h.library_v2)
-            && let Some(client) = root.app.client.clone()
-        {
-            let owner_key = format!("chat:{}:{}", sent.owner.0, sent.owner.1);
-            let new_key = independent.then(|| match root.app.nav.project_id.as_deref() {
-                Some(pid) if !pid.is_empty() => format!("new:project:{pid}"),
-                _ => "new:global".to_owned(),
-            });
-            let _ = rune::task::spawn("openo1-draft-clear", move || {
-                let _ = artifacts::delete_composer_draft(&client, &owner_key);
-                if let Some(nk) = new_key {
-                    let _ = artifacts::delete_composer_draft(&client, &nk);
-                }
-            });
-        }
     }
     let app = &mut root.app;
     if same_daemon && !rejected_before_append
@@ -618,19 +614,24 @@ fn settle(root: &mut Root, sent: PendingSend, result: Result<Accepted,ApiError>)
         .is_some_and(|(artifact, text)| a.artifact_id == *artifact && a.inline_text == *text));
     let clear_content = !independent
         && content.as_str() == sent.untrimmed.as_deref().unwrap_or(&sent.request.content);
+    if clear_content {
+        if !active {
+            content.clear();
+        } else if !root.ui.composer.is_composing() {
+            root.ui.composer = TextEdit::new("");
+        }
+    }
+    if !sent.temporary && current_connection {
+        persist_chat_draft(root, &sent.owner);
+        if let Some(key) = entrance {
+            delete_draft(root, key);
+        }
+    }
     if !active {
-        if clear_content { content.clear(); }
-        if composer.attachments.is_empty() && composer.annotations.is_empty() && content.is_empty() {
-            app.saved_drafts.remove(&sent.owner);
+        if root.app.saved_drafts.get(&sent.owner).is_some_and(|d| !has_content(d)) {
+            root.app.saved_drafts.remove(&sent.owner);
         }
         return UiHint::None;
-    }
-    if clear_content && !root.ui.composer.is_composing() { root.ui.composer = TextEdit::new(""); }
-    // If another attachment remained (e.g. still uploading), persist the trimmed draft instead of leaving it deleted.
-    let persist_remaining = (!app.composer.attachments.is_empty() || !root.ui.composer.text.trim().is_empty())
-        && app.health.as_ref().is_some_and(|h| h.library_v2);
-    if persist_remaining {
-        persist_composer_draft_immediate(root);
     }
     let app = &mut root.app;
     // A validated acceptance settles only the matching draft. Never reapply
@@ -716,7 +717,7 @@ pub(super) fn post_first(root: &mut Root, submitted: SavedDraft, mut next: Compo
         }
         return;
     };
-    root.ui.first_turn.posting.insert(sent.operation, snapshot);
+    track_first(root, &sent, snapshot);
     submit(root, sent, client, handle);
 }
 
@@ -733,10 +734,10 @@ fn submit(root: &mut Root, sent: PendingSend, client: crate::api::Client, handle
         if root.app.composer.sending.as_ref().map(|s| s.operation) != Some(operation) { return; }
         let sending = root.app.composer.sending.take().unwrap();
         root.app.finish_chat_write(&sending.key, operation);
-        if let Some(first) = root.ui.first_turn.posting.remove(&operation)
+        if let Some(post) = root.ui.first_turn.posting.remove(&operation)
             && let Some(owner) = root.app.draft_owner.clone()
         {
-            super::first_turn::restore(root, owner, first);
+            super::first_turn::restore(root, owner, post.submitted);
         }
         if let Some(previous) = &mut root.app.composer.retry {
             previous.replay.invalidate_review(operation);
@@ -757,34 +758,43 @@ fn begin_attachment(root: &mut Root, name: String, mime: String) -> u64 {
 
 pub fn attach_files(root: &mut Root, paths: &[PathBuf]) {
     if root.app.is_preview() { return; }
-    let steering = workdesk::in_conversation(root);
-    let work = match root.app.nav.screen {
-        crate::app::Screen::Chat => { bind(root); false }
-        crate::app::Screen::Work if steering => {
-            root.bind_injection();
-            let selection = root.app.works.selection_generation();
-            if !root.app.injection_target(selection)
-                || !root.app.selected_work().is_some_and(|w| w.status == crate::api::dto::WorkStatus::Running)
-            {
-                root.app.toast(ToastKind::Info, "只有运行中的任务可以补充附件。可在右栏单独打开文件。");
-                return;
-            }
-            root.ui.workspace.files_for = Some(selection);
-            true
-        }
-        crate::app::Screen::Work => { workdesk::drafts::bind(root); true }
+    if workdesk::in_conversation(root) {
+        return attach_injection_files(root, paths, root.app.works.selection_generation());
+    }
+    let target = match root.app.nav.screen {
+        crate::app::Screen::Chat => { bind(root); editor::FileTarget::Chat }
+        crate::app::Screen::Work => { workdesk::drafts::bind(root); editor::FileTarget::NewWork }
         _ => {
             root.app.toast(ToastKind::Info, "请在 Chat 或 Work 中添加附件。");
             return;
         }
     };
+    attach_to_draft(root, paths, target);
+}
+
+pub(in crate::ui) fn attach_injection_files(root: &mut Root, paths: &[PathBuf], selection: u64) {
+    if root.app.is_preview() { return; }
+    if !root.app.injection_target(selection)
+        || !root.app.selected_work().is_some_and(|w| w.status == crate::api::dto::WorkStatus::Running)
+    {
+        root.app.toast(ToastKind::Info, "只有运行中的任务可以补充附件。可在右栏单独打开文件。");
+        return;
+    }
+    root.ui.workspace.files_for = Some(selection);
+    attach_to_draft(root, paths, editor::FileTarget::Injection);
+}
+
+fn attach_to_draft(root: &mut Root, paths: &[PathBuf], target: editor::FileTarget) {
+    use editor::FileTarget;
+    let work = target != FileTarget::Chat;
+    let temporary = !work && (root.app.nav.temporary || root.app.active_chat().is_some_and(|chat| chat.temporary));
     for path in paths {
         let Some(name) = path.file_name() else { continue };
         let name = name.to_string_lossy().into_owned();
         let mime = super::guess_mime(&name);
         let id = if work {
             let draft_id = root.app.next_operation();
-            let files = if steering {
+            let files = if target == FileTarget::Injection {
                 &mut root.app.works.injections.active.uploads
             } else {
                 let owner = editor::work_owner(root);
@@ -798,11 +808,10 @@ pub fn attach_files(root: &mut Root, paths: &[PathBuf]) {
         } else {
             begin_attachment(root, name, mime)
         };
-        let temporary = !work && (root.app.nav.temporary || root.app.active_chat().is_some_and(|chat| chat.temporary));
         if !temporary { root.app.upload_queue.push_back((id, path.clone())); }
         let file_len = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
         let use_external_ref = !temporary
-            && root.app.health.as_ref().is_some_and(|h| h.library_v2)
+            && root.app.health.as_ref().is_none_or(|h| h.library_v2)
             && file_len.is_some_and(|len| {
                 root.app
                     .prefs
@@ -810,55 +819,137 @@ pub fn attach_files(root: &mut Root, paths: &[PathBuf]) {
                     .library_storage_policy
                     .choose_external(len, false, temporary)
             });
-        if use_external_ref && let Some(len) = file_len {
-            editor::register_external_ref_tab(root, id, path.clone(), len, work);
-        } else {
-            editor::register(root, id, path.clone(), work, temporary);
-        }
+        editor::register_document(root, id, path.clone(), target, temporary, file_len.filter(|_| use_external_ref));
     }
-    persist_composer_draft_immediate(root);
+    if !work {
+        persist_composer_draft_immediate(root);
+    }
     pump_uploads(root);
 }
 
-pub(in crate::ui) fn persist_composer_draft_immediate(root: &mut Root) {
-    if root.app.is_preview()
-        || !root.app.health.as_ref().is_some_and(|h| h.library_v2)
-        || root.app.nav.temporary
-        || root.app.active_chat().is_some_and(|c| c.temporary)
+mod persistence;
+pub(super) use persistence::{DraftStore, load_drafts};
+use persistence::{DraftWrite, queue_draft_write};
+
+fn delete_draft(root: &mut Root, key: String) {
+    if root.app.health.as_ref().is_some_and(|h| h.library_v2) {
+        queue_draft_write(root, DraftWrite::Delete(key));
+    }
+}
+
+fn new_draft_key(project: &str) -> String {
+    if project.is_empty() { "new:global".into() } else { format!("new:project:{project}") }
+}
+
+pub(super) struct Posting {
+    pub(super) submitted: SavedDraft,
+    daemon: u64,
+    entrance: Option<String>,
+}
+
+// A later draft may reuse the same entrance while the first POST is in flight.
+fn release_entrance(root: &mut Root, key: &str) {
+    if key.starts_with("new:") {
+        for post in root.ui.first_turn.posting.values_mut() {
+            if post.entrance.as_deref() == Some(key) {
+                post.entrance = None;
+            }
+        }
+    }
+}
+
+fn track_first(root: &mut Root, sent: &PendingSend, submitted: SavedDraft) {
+    let entrance = (!sent.temporary).then(|| {
+        let key = new_draft_key(root.app.nav.project_id.as_deref().unwrap_or_default());
+        release_entrance(root, &key);
+        key
+    });
+    root.ui.first_turn.posting.insert(sent.operation, Posting {
+        submitted, daemon: sent.connection.daemon, entrance,
+    });
+}
+
+type ChatOwner = (String, String);
+
+fn chat_file_owner(root: &Root, id: u64) -> Option<&ChatOwner> {
+    let has = |c: &Composer| c.attachments.iter().any(|a| a.draft_id == id);
+    if has(&root.app.composer) {
+        return Some(super::first_turn::displayed(root));
+    }
+    root.app.saved_drafts.iter().find_map(|(owner, draft)| has(&draft.composer).then_some(owner))
+}
+
+fn upload_source(root: &Root, id: u64) -> artifacts::UploadSource {
+    let app = &root.app;
+    let mut source = artifacts::UploadSource::default();
+    if let Some((chat, branch)) = chat_file_owner(root, id) {
+        if chat.is_empty() {
+            source.project_id = branch.strip_prefix("project:").map(str::to_owned);
+        } else {
+            source.project_id = app.chats.iter().find(|c| c.id == *chat).and_then(|c| c.project_id.clone());
+            source.source_chat_id = Some(chat.clone());
+        }
+    } else if let Some((project, _)) = app.work_attachments.iter()
+        .find_map(|(owner, files)| files.iter().any(|a| a.draft_id == id).then_some(owner))
     {
+        source.project_id = project.clone();
+    } else if let Some((project, _, work)) = app.works.injections.upload_owner(id) {
+        source.project_id = project.clone();
+        source.source_work_id = Some(work.clone());
+    }
+    source
+}
+
+pub(in crate::ui) fn persist_composer_draft_immediate(root: &mut Root) {
+    if root.app.nav.screen == crate::app::Screen::Chat {
+        let owner = super::first_turn::displayed(root).clone();
+        persist_chat_draft(root, &owner);
+    }
+}
+
+pub(in crate::ui) fn persist_attachment(root: &mut Root, id: u64) {
+    if let Some(owner) = chat_file_owner(root, id).cloned() {
+        persist_chat_draft(root, &owner);
+    }
+}
+
+fn persist_chat_draft(root: &mut Root, owner: &ChatOwner) {
+    if root.app.is_preview() || !root.app.health.as_ref().is_some_and(|h| h.library_v2) {
         return;
     }
-    let Some(client) = root.app.client.clone() else { return };
-    let (draft_key, scope_kind, scope_id) = match (&root.app.draft_owner, root.app.nav.screen) {
-        (Some((chat_id, branch_id)), crate::app::Screen::Chat) => {
-            (format!("chat:{chat_id}:{branch_id}"), "chat", chat_id.clone())
-        }
-        (None, crate::app::Screen::Chat) => {
-            let pid = root.app.nav.project_id.clone().unwrap_or_default();
-            let key = if pid.is_empty() {
-                "new:global".to_owned()
-            } else {
-                format!("new:project:{pid}")
-            };
-            (key, "new_chat", pid)
-        }
-        _ => return,
+    let (chat, branch) = owner;
+    let (composer, content) = if super::first_turn::displayed(root) == owner {
+        if root.app.nav.temporary || root.app.active_chat().is_some_and(|c| c.temporary) { return; }
+        (&root.app.composer, &root.ui.composer.text)
+    } else if let Some(saved) = root.app.saved_drafts.get(owner) {
+        (&saved.composer, &saved.content)
+    } else {
+        return;
     };
-    if root.app.composer.attachments.is_empty() && root.ui.composer.text.trim().is_empty() {
-        let _ = rune::task::spawn("openo1-draft-delete", move || {
-            let _ = artifacts::delete_composer_draft(&client, &draft_key);
-        });
+    let (draft_key, scope_kind, scope_id) = if chat.is_empty() {
+        let project = match branch.as_str() {
+            "" => "",
+            key if key.starts_with("project:") => &key["project:".len()..],
+            _ => return,
+        };
+        (new_draft_key(project), "new_chat", project.to_owned())
+    } else {
+        if branch.is_empty() || chat.starts_with("chat_tmp_")
+            || root.app.chats.iter().any(|c| c.id == *chat && c.temporary)
+        {
+            return;
+        }
+        (format!("chat:{chat}:{branch}"), "chat", chat.clone())
+    };
+    if composer.attachments.is_empty() && content.trim().is_empty() {
+        delete_draft(root, draft_key);
         return;
     }
-    let attachments: Vec<serde_json::Value> = root
-        .app
-        .composer
-        .attachments
+    let attachments: Vec<serde_json::Value> = composer.attachments
         .iter()
         .map(|a| {
-            let source = root.ui.editor.source_info(a.draft_id);
-            let editor_draft_key = source.as_ref().and_then(|(_, key, _)| key.clone());
-            let path = source.map(|(_, _, p)| p.to_string_lossy().into_owned());
+            let editor_draft_key = root.ui.editor.draft_key(a.draft_id);
+            let path = root.ui.editor.source_path(a.draft_id).map(|p| p.to_string_lossy());
             serde_json::json!({
                 "draft_id": a.draft_id,
                 "artifact_id": a.artifact_id,
@@ -874,16 +965,13 @@ pub(in crate::ui) fn persist_composer_draft_immediate(root: &mut Root) {
         draft_key,
         scope_kind: scope_kind.to_owned(),
         scope_id,
-        content_text: root.ui.composer.text.clone(),
+        content_text: content.clone(),
         attachments: serde_json::Value::Array(attachments),
         annotations: serde_json::json!([]),
-        reasoning_effort: root.app.composer.effort.map(|e| format!("{e:?}").to_ascii_lowercase()),
+        reasoning_effort: composer.effort.map(|e| format!("{e:?}").to_ascii_lowercase()),
         updated_at_ms: 0,
     };
-    // 0ms immediate durable write on drop/attach so a crash before send keeps the handle.
-    let _ = rune::task::spawn("openo1-draft-save", move || {
-        let _ = artifacts::put_composer_draft(&client, &draft);
-    });
+    queue_draft_write(root, DraftWrite::Save(draft));
 }
 
 /// Restores durable `composer_drafts` after daemon connect without overwriting any
@@ -906,139 +994,72 @@ pub(in crate::ui) fn restore_composer_drafts(
         if draft.content_text.is_empty() && items.is_empty() {
             continue;
         }
-        // Decide whether this draft slot is eligible BEFORE opening tabs or queueing uploads.
-        enum Target {
-            Active,
-            Parked((String, String)),
-        }
-        let target = if draft.scope_kind == "chat" {
-            let Some(rest) = draft.draft_key.strip_prefix("chat:") else {
-                continue;
-            };
-            let Some((chat_id, branch_id)) = rest.split_once(':') else {
-                continue;
-            };
-            if chat_id.is_empty() || branch_id.is_empty() {
-                continue;
-            }
-            let owner = (chat_id.to_owned(), branch_id.to_owned());
-            if root.app.draft_owner.as_ref() == Some(&owner) {
-                if !root.ui.composer.text.is_empty() || !root.app.composer.attachments.is_empty() {
+        let owner = match draft.scope_kind.as_str() {
+            "chat" => {
+                let Some((chat, branch)) = draft.draft_key.strip_prefix("chat:")
+                    .and_then(|rest| rest.split_once(':')) else { continue };
+                if chat.is_empty() || branch.is_empty() || chat != draft.scope_id
+                    || chat.starts_with("chat_tmp_")
+                    || root.app.chats.iter().any(|c| c.id == chat && c.temporary)
+                {
                     continue;
                 }
-                Target::Active
-            } else if !root.app.saved_drafts.contains_key(&owner) {
-                Target::Parked(owner)
-            } else {
-                continue;
+                (chat.to_owned(), branch.to_owned())
             }
-        } else if draft.scope_kind == "new_chat"
-            && root.app.draft_owner.is_none()
-            && root.app.nav.screen == crate::app::Screen::Chat
-            && root.app.nav.project_id.as_deref().unwrap_or("") == draft.scope_id
-            && root.ui.composer.text.is_empty()
-            && root.app.composer.attachments.is_empty()
-        {
-            Target::Active
-        } else {
-            continue;
-        };
-
-        let is_active = matches!(target, Target::Active);
-        let mut restored_attachments = Vec::with_capacity(items.len());
-        for item in items {
-            let aid = item
-                .get("artifact_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let name = item
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("附件")
-                .to_owned();
-            let mime = item
-                .get("mime_type")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("application/octet-stream")
-                .to_owned();
-            let byte_len = item
-                .get("byte_len")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let path = item
-                .get("path")
-                .and_then(serde_json::Value::as_str)
-                .map(PathBuf::from)
-                .filter(|p| p.is_file());
-            if let Some(artifact_id) = aid {
-                let draft_id = root.app.next_operation();
-                restored_attachments.push(AttachmentDraft {
-                    draft_id,
-                    artifact_id: Some(artifact_id),
-                    inline_text: None,
-                    name,
-                    mime,
-                    byte_len,
-                    width: None,
-                    height: None,
-                    uploading: false,
-                    error: None,
-                });
-            } else if is_active && let Some(local_path) = path {
-                let draft_id = root.app.next_operation();
-                let len = std::fs::metadata(&local_path).ok().map(|m| m.len());
-                let use_external_ref = len.is_some_and(|l| {
-                    root.app
-                        .prefs
-                        .display
-                        .library_storage_policy
-                        .choose_external(l, false, false)
-                });
-                if use_external_ref && let Some(l) = len {
-                    editor::register_external_ref_tab(root, draft_id, local_path.clone(), l, false);
-                } else {
-                    editor::register(root, draft_id, local_path.clone(), false, false);
+            "new_chat" if draft.draft_key == new_draft_key(&draft.scope_id) => {
+                let project = ((!draft.scope_id.is_empty()).then_some(draft.scope_id), false, 0);
+                let state = &root.ui.first_turn;
+                if super::first_turn::creating(state, &project)
+                    || state.posting.values().any(|post| post.daemon == root.app.conn.daemon_generation
+                        && post.entrance.as_deref() == Some(&draft.draft_key))
+                {
+                    continue;
                 }
-                root.app.upload_queue.push_back((draft_id, local_path));
-                restored_attachments.push(AttachmentDraft {
-                    draft_id,
-                    artifact_id: None,
-                    inline_text: None,
-                    name,
-                    mime,
-                    byte_len: len.unwrap_or(byte_len),
-                    width: None,
-                    height: None,
-                    uploading: true,
-                    error: None,
-                });
+                super::first_turn::entrance(&project)
             }
-        }
-        if draft.content_text.is_empty() && restored_attachments.is_empty() {
+            _ => continue,
+        };
+        let is_active = super::first_turn::displayed(root) == &owner;
+        if root.ui.first_turn.drafts.pending(&draft.draft_key)
+            || root.app.saved_drafts.contains_key(&owner)
+            || is_active && (!root.ui.composer.text.is_empty() || root.ui.composer.is_composing()
+                || !root.app.composer.attachments.is_empty() || !root.app.composer.annotations.is_empty()
+                || root.app.composer.sending.is_some() || root.app.composer.retry.is_some()
+                || root.app.composer.branch_from.is_some())
+        {
             continue;
         }
-        match target {
-            Target::Active => {
-                root.ui.composer = TextEdit::new(draft.content_text);
-                root.app.composer.attachments = restored_attachments;
+        // A path alone cannot identify the version that was pending before exit.
+        let restored_attachments = items.iter().map(|item| {
+            let artifact_id = item["artifact_id"].as_str()
+                .filter(|id| openo1_protocol::event::is_attachment_ref(id))
+                .map(str::to_owned);
+            AttachmentDraft {
+                draft_id: root.app.next_operation(),
+                error: artifact_id.is_none().then(|| "未恢复，请重新添加".into()),
+                artifact_id,
+                inline_text: None,
+                name: item["name"].as_str().unwrap_or("附件").to_owned(),
+                mime: item["mime_type"].as_str().unwrap_or("application/octet-stream").to_owned(),
+                byte_len: item["byte_len"].as_u64().unwrap_or(0),
+                width: None,
+                height: None,
+                uploading: false,
             }
-            Target::Parked(owner) => {
-                root.app.saved_drafts.insert(
-                    owner,
-                    SavedDraft {
-                        content: draft.content_text,
-                        composer: Composer {
-                            attachments: restored_attachments,
-                            ..Default::default()
-                        },
-                    },
-                );
-            }
+        }).collect();
+        if is_active {
+            root.ui.composer = TextEdit::new(draft.content_text);
+            root.app.composer.attachments = restored_attachments;
+        } else {
+            root.app.saved_drafts.insert(owner, SavedDraft {
+                content: draft.content_text,
+                composer: Composer {
+                    attachments: restored_attachments,
+                    ..Default::default()
+                },
+            });
         }
     }
-    pump_uploads(root);
 }
 
 fn finish_upload(
@@ -1071,6 +1092,69 @@ fn finish_upload(
     }
 }
 
+fn register_local_reference(
+    client: &crate::api::Client,
+    path: &std::path::Path,
+    name: String,
+    mime: String,
+    source: artifacts::UploadSource,
+) -> Result<ArtifactUploadResponse, ApiError> {
+    let resp = artifacts::register_external_ref(
+        client,
+        &crate::api::dto::RegisterExternalRefRequest {
+            path: path.to_string_lossy().into_owned(),
+            display_name: Some(name),
+            mime_type: Some(mime),
+            project_id: source.project_id,
+            source_chat_id: source.source_chat_id,
+            source_node_id: None,
+            source_work_id: source.source_work_id,
+            add_to_library: true,
+        },
+    )?;
+    let xref = resp.external_ref;
+    let artifact = crate::api::dto::ArtifactMetadata {
+        artifact_id: xref.id,
+        sha256: xref.content_sha256.unwrap_or_default(),
+        byte_len: xref.byte_len,
+        kind: "external_ref".into(),
+        mime_type: xref.mime_type,
+        original_name: Some(xref.display_name),
+        width: None,
+        height: None,
+        vision_caption: None,
+        perceptual_hash: None,
+        project_id: None,
+        source_chat_id: None,
+        source_node_id: None,
+        archived: false,
+        external_source: Some("local_ref".into()),
+        metadata: serde_json::json!({ "storage_mode": "external_ref" }),
+        created_at_ms: xref.created_at_ms,
+        last_accessed_at_ms: xref.updated_at_ms,
+    };
+    Ok(ArtifactUploadResponse {
+        artifact,
+        deduplicated: resp.deduplicated,
+    })
+}
+
+fn finish_file_upload(
+    root: &mut Root,
+    id: u64,
+    revision: u64,
+    connection: ConnectionStamp,
+    result: Result<ArtifactUploadResponse, ApiError>,
+) {
+    root.app.uploads_in_flight -= 1;
+    if root.ui.editor.current(id, revision) && root.app.pending_attachment(id).is_some() {
+        finish_upload(root, id, connection, result);
+        if connection.matches(&root.app.conn) {
+            persist_attachment(root, id);
+        }
+    }
+}
+
 pub(super) fn pump_uploads(root: &mut Root) -> bool {
     if root.app.upload_queue.is_empty() || root.app.conn.phase != ConnPhase::Ready
         || root.app.conn.resync_pending.is_some()
@@ -1083,164 +1167,57 @@ pub(super) fn pump_uploads(root: &mut Root) -> bool {
         let Some((id, path)) = root.app.upload_queue.pop_front() else { break };
         let Some(slot) = root.app.pending_attachment(id) else { continue };
         let (name, mime) = (slot.name.clone(), slot.mime.clone());
-        let source_info = root.ui.editor.source_info(id);
-        let dirty_or_scratch = source_info.as_ref().is_none_or(|(d, _, _)| *d);
-        let file_len = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len());
-        let policy = root.app.prefs.display.library_storage_policy;
-        let use_v2 = root.app.health.as_ref().is_some_and(|h| h.library_v2);
-        let wants_external_ref = use_v2
-            && !dirty_or_scratch
-            && file_len.is_some_and(|len| policy.choose_external(len, false, false));
-
-        let is_work = root.app.nav.screen == crate::app::Screen::Work;
-        let project_id = if is_work {
-            match root.app.selected_work() {
-                Some(w) => w.project_id.clone(),
-                None => root.app.nav.project_id.clone(),
-            }
+        let mut source = upload_source(root, id);
+        let local_ref = root.ui.editor.external_revision(id);
+        let (revision, payload) = if let Some(revision) = local_ref {
+            (revision, None)
+        } else if let Some((revision, payload)) = root.ui.editor.payload(id) {
+            (revision, Some(payload))
         } else {
-            match root.app.active_chat() {
-                Some(c) => c.project_id.clone(),
-                None => root.app.nav.project_id.clone(),
-            }
-        };
-        let source_chat_id = (!is_work).then(|| root.app.chat.chat_id.clone()).flatten();
-        let source_work_id = is_work.then(|| root.app.works.selected.clone()).flatten();
-        let connection = ConnectionStamp::new(&root.app.conn);
-        if wants_external_ref {
-            let path_str = path.to_string_lossy().into_owned();
-            let name_clone = name.clone();
-            let mime_clone = mime.clone();
-            let result = rune::task::spawn("openo1-external-ref", move || {
-                let res = super::worker_result(|| {
-                    let resp = artifacts::register_external_ref(
-                        &client,
-                        &crate::api::dto::RegisterExternalRefRequest {
-                            path: path_str,
-                            display_name: Some(name_clone),
-                            mime_type: Some(mime_clone),
-                            project_id,
-                            source_chat_id,
-                            source_node_id: None,
-                            source_work_id,
-                            add_to_library: true,
-                        },
-                    )?;
-                    let xref = resp.external_ref;
-                    // Synthesize an upload receipt carrying `xref_...` so downstream composer
-                    // and message send paths work identically without copying bytes.
-                    let fake_meta = crate::api::dto::ArtifactMetadata {
-                        artifact_id: xref.id,
-                        sha256: xref.content_sha256.unwrap_or_default(),
-                        byte_len: xref.byte_len,
-                        kind: "external_ref".into(),
-                        mime_type: xref.mime_type,
-                        original_name: Some(xref.display_name),
-                        width: None,
-                        height: None,
-                        vision_caption: None,
-                        perceptual_hash: None,
-                        project_id: None,
-                        source_chat_id: None,
-                        source_node_id: None,
-                        archived: false,
-                        external_source: Some("local_ref".into()),
-                        metadata: serde_json::json!({ "storage_mode": "external_ref" }),
-                        created_at_ms: xref.created_at_ms,
-                        last_accessed_at_ms: xref.updated_at_ms,
-                    };
-                    Ok(ArtifactUploadResponse {
-                        artifact: fake_meta,
-                        deduplicated: resp.deduplicated,
-                    })
-                });
-                handle.update(move |root, tx| {
-                    root.app.uploads_in_flight -= 1;
-                    finish_upload(root, id, connection, res);
-                    persist_composer_draft_immediate(root);
-                    tx.request_poll();
-                });
-            });
-            if result.is_ok() {
-                root.app.uploads_in_flight += 1;
-            } else {
-                apply::upload(&mut root.app, id, Err(ApiError::Invalid("无法启动本地引用注册任务".into())));
-            }
-            changed = true;
+            root.app.upload_queue.push_back((id, path));
             continue;
+        };
+        let use_v2 = root.app.health.as_ref().is_some_and(|h| h.library_v2);
+        if let Some(path) = root.ui.editor.source_path(id) {
+            source.source_path = Some(path.to_string_lossy().into_owned());
         }
-
-        // Streaming `upload_file` when unmodified on disk; `upload_bytes` for dirty/in-memory buffers.
-        let (revision, payload) = if !dirty_or_scratch && file_len.is_some() {
-            (0u64, None)
-        } else {
-            let Some((rev, data)) = root.ui.editor.payload(id) else {
-                root.app.upload_queue.push_back((id, path));
-                continue;
-            };
-            (rev, Some(data))
-        };
-        let path_for_stream = path.clone();
-        let upload_source = artifacts::UploadSource {
-            project_id,
-            source_chat_id,
-            source_work_id,
-            source_path: (!dirty_or_scratch && file_len.is_some())
-                .then(|| path_for_stream.to_string_lossy().into_owned()),
-        };
+        let connection = ConnectionStamp::new(&root.app.conn);
         let result = rune::task::spawn("openo1-upload", move || {
             let response = super::worker_result(|| {
-                let (response, expected_len) = match payload {
-                    Some(data) => {
-                        let resp = artifacts::upload_bytes_with_source(
-                            &client,
-                            data.bytes(),
-                            &name,
-                            &mime,
-                            &upload_source,
-                        )?;
-                        (resp, Some(data.bytes().len() as u64))
-                    }
-                    None => {
-                        let len = std::fs::metadata(&path_for_stream).ok().map(|m| m.len());
-                        let resp = artifacts::upload_file(
-                            &client,
-                            &path_for_stream,
-                            &name,
-                            &mime,
-                            &upload_source,
-                        )?;
-                        (resp, len)
-                    }
+                let (response, expected_len) = if let Some(data) = payload {
+                    let bytes = data.bytes();
+                    let resp = artifacts::upload_bytes_with_source(&client, bytes, &name, &mime, &source)?;
+                    (resp, bytes.len() as u64)
+                } else if use_v2 {
+                    return register_local_reference(&client, &path, name, mime, source);
+                } else {
+                    // Reference-only tabs have no editable buffer. Older services accept only blobs.
+                    let len = std::fs::metadata(&path)
+                        .map_err(|e| ApiError::Invalid(format!("无法读取本地引用：{e}")))?.len();
+                    (artifacts::upload_file(&client, &path, &name, &mime, &source)?, len)
                 };
                 let meta = &response.artifact;
-                if expected_len.is_some_and(|n| meta.byte_len != n)
+                if meta.byte_len != expected_len
                     || (artifacts::is_text_mime(&mime)
                         && (meta.kind != "upload" || !artifacts::is_text_mime(&meta.mime_type)))
                     || (mime.starts_with("image/")
                         && mime != "image/svg+xml"
                         && !meta.mime_type.starts_with("image/"))
                 {
-                    return Err(ApiError::Invalid("附件回执类型或大小与当前内容不符，请核对后重新添加。".into()));
+                    return Err(ApiError::Invalid("附件回执类型或大小与当前内容不符，请核对后重试。".into()));
                 }
                 Ok(response)
             });
             handle.update(move |root, tx| {
-                root.app.uploads_in_flight -= 1;
-                if dirty_or_scratch {
-                    if root.ui.editor.current(id, revision) {
-                        finish_upload(root, id, connection, response);
-                        persist_composer_draft_immediate(root);
-                    }
-                } else {
-                    finish_upload(root, id, connection, response);
-                    persist_composer_draft_immediate(root);
-                }
+                finish_file_upload(root, id, revision, connection, response);
                 tx.request_poll();
             });
         });
-        if result.is_ok() { root.app.uploads_in_flight += 1; }
-        else { apply::upload(&mut root.app, id, Err(ApiError::Invalid("无法启动上传任务".into()))); }
+        if result.is_ok() {
+            root.app.uploads_in_flight += 1;
+        } else {
+            apply::upload(&mut root.app, id, Err(ApiError::Invalid("无法启动上传任务".into())));
+        }
         changed = true;
     }
     changed
@@ -1287,6 +1264,9 @@ where
         handle.update(move |root, tx| {
             root.app.capture_pending = false;
             finish_upload(root, id, connection, response);
+            if connection.matches(&root.app.conn) {
+                persist_attachment(root, id);
+            }
             tx.request_poll();
         });
     }).is_err() {
@@ -2127,6 +2107,81 @@ mod tests {
         accept(&mut root, pending);
         assert_eq!(root.app.composer.attachments.len(), 1);
         assert_eq!(root.app.composer.attachments[0].draft_id, new_id);
+    }
+
+    #[test]
+    fn pending_first_message_cannot_reopen_or_erase_the_next_entrance_draft() {
+        let mut root = Root::new();
+        select(&mut root, "a", "main");
+        root.ui.composer = TextEdit::new("第一条消息");
+        let sent = prepare(&mut root).unwrap();
+        track_first(&mut root, &sent, SavedDraft::default());
+
+        let row = |project: &str, text: &str| serde_json::from_value(serde_json::json!({
+            "draft_key": new_draft_key(project), "scope_kind": "new_chat",
+            "scope_id": project, "content_text": text, "attachments": []
+        })).unwrap();
+        restore_composer_drafts(&mut root, vec![row("", "第一条消息"), row("p", "项目草稿")]);
+        assert!(!root.app.saved_drafts.contains_key(&Default::default()));
+        assert!(root.app.saved_drafts.contains_key(&(String::new(), "project:p".into())));
+        queue_draft_write(&mut root, DraftWrite::Save(row("", "另一条带附件的消息")));
+        assert!(root.ui.first_turn.posting[&sent.operation].entrance.is_none());
+        accept(&mut root, sent);
+    }
+
+    #[test]
+    fn restored_attachments_cannot_change_owner_or_silently_disappear() {
+        let mut root = Root::new();
+        let draft = |key: &str, kind: &str, scope: &str| {
+            serde_json::from_value(serde_json::json!({
+                "draft_key": key, "scope_kind": kind, "scope_id": scope,
+                "content_text": "请核对附件",
+                "attachments": [{"name":"集合计划.txt", "mime_type":"text/plain", "byte_len":21}]
+            })).unwrap()
+        };
+        select(&mut root, "a", "main");
+        restore_composer_drafts(&mut root, vec![
+            draft("chat:a:main", "chat", "b"),
+            draft("chat:chat_tmp_1:main", "chat", "chat_tmp_1"),
+            draft("new:project:p", "new_chat", "p"),
+        ]);
+        assert!(root.ui.composer.text.is_empty());
+        assert!(!root.app.saved_drafts.contains_key(&("chat_tmp_1".into(), "main".into())));
+        let project = &root.app.saved_drafts[&(String::new(), "project:p".into())];
+        assert_eq!(project.composer.attachments.len(), 1);
+        assert!(project.composer.attachments[0].error.is_some());
+        let mut incomplete = draft("chat:a:main", "chat", "a");
+        incomplete.attachments[0]["path"] = serde_json::json!(std::env::temp_dir().join("changed.txt"));
+        restore_composer_drafts(&mut root, vec![incomplete]);
+        assert_eq!(root.ui.composer.text, "请核对附件");
+        assert!(root.app.composer.attachments[0].error.is_some());
+        assert!(prepare(&mut root).is_none());
+        assert!(root.app.upload_queue.is_empty());
+    }
+
+    #[test]
+    fn uploads_follow_the_parked_draft_and_reject_late_revisions() {
+        let mut root = Root::new();
+        select(&mut root, "a", "main");
+        let id = begin_attachment(&mut root, "plan.txt".into(), "text/plain".into());
+        editor::register(&mut root, id, "plan.txt".into(), false, false);
+        let connection = ConnectionStamp::new(&root.app.conn);
+        root.app.uploads_in_flight = 2;
+        select(&mut root, "b", "main");
+        assert_eq!(upload_source(&root, id).source_chat_id.as_deref(), Some("a"));
+        let previous = 0;
+        editor::reload_test_text(&mut root, id, "新版");
+        finish_file_upload(&mut root, id, previous, connection, Ok(uploaded("old")));
+        assert!(root.app.pending_attachment(id).is_some());
+        root.app.uploads_in_flight += 1;
+        finish_file_upload(&mut root, id, 1, connection, Ok(uploaded("new")));
+        finish_file_upload(&mut root, id, previous, connection,
+            Err(ApiError::Http { status: 401, body: String::new() }));
+        assert_eq!(root.app.uploads_in_flight, 0);
+        assert_eq!(root.app.conn.phase, ConnPhase::Ready);
+        assert!(root.app.composer.attachments.is_empty());
+        select(&mut root, "a", "main");
+        assert_eq!(prepare(&mut root).unwrap().request.attachments, ["new"]);
     }
 
     #[test]

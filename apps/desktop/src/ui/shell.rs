@@ -2,7 +2,9 @@
 //! the width of the inspector and the placement of the sidebar are derived
 //! from the available logical size, including Rune's UI zoom.
 use crate::api::dto::DesktopLeaseState;
+use crate::app::state::{DisplayPreferences, PanelWidths};
 use crate::app::{Command, ConnPhase, Screen, ToastKind};
+use crate::ui::right_panel::Placement;
 use crate::ui::{
     Root, adapter, icons, motion, right_panel, sidebar, stage, tokens, widgets, workdesk,
 };
@@ -12,13 +14,14 @@ use std::path::PathBuf;
 mod navigation;
 mod toolbar;
 use navigation::{History, travel};
+pub(crate) use navigation::go_settings;
 pub(super) use navigation::{
-    go, new_chat, temporary_chat, new_work, open_chat, open_work, open_work_in_panel, remember,
-    restoring_chat, select_scope, select_task_in_panel, select_work_scope, show_panel,
+    go, new_chat, temporary_chat, new_work, open_chat, open_work, open_work_in_panel,
+    remember, restoring_chat, select_scope, select_task_in_panel, select_work_scope, show_panel,
     toggle_right, work_started,
 };
 use toolbar::Menu;
-pub(super) use toolbar::{preferences_menu, scope_menu};
+pub(super) use toolbar::scope_menu;
 #[cfg(all(test, debug_assertions))]
 mod layout_tests;
 
@@ -43,8 +46,88 @@ pub struct ShellUi {
     pub(super) searching: bool,
     pub(super) moving_chat: bool,
     pub(super) drag_width: Option<f32>,
-    panel_drag_width: Option<f32>,
+    panel_drag_width: Option<(PanelKind, f32)>,
+    pub(super) dock_outline: bool,
     pub(super) mode_drag: Option<f32>,
+    pub(super) row_actions: sidebar::RowActions,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelKind {
+    Tasks,
+    Detail,
+    Approvals,
+    Diff,
+    Editor,
+    Canvas,
+}
+
+impl PanelKind {
+    fn current(root: &Root) -> Self {
+        use crate::app::RightTab;
+        match root.app.nav.right_tab {
+            RightTab::Work
+                if !workdesk::in_conversation(root)
+                    && root.app.works.selected.is_some()
+                    && root.ui.workspace.list_for != Some(root.app.works.selection_generation())
+                    && (root.app.works.detail_loading || root.app.selected_work().is_some()) =>
+            {
+                Self::Detail
+            }
+            RightTab::Work => Self::Tasks,
+            RightTab::Approvals => Self::Approvals,
+            RightTab::Diff => Self::Diff,
+            RightTab::Editor => Self::Editor,
+            RightTab::Canvas => Self::Canvas,
+        }
+    }
+
+    fn automatic(self) -> f32 {
+        match self {
+            Self::Tasks => 320.0,
+            Self::Detail => 400.0,
+            Self::Approvals => 340.0,
+            Self::Diff => 520.0,
+            Self::Editor => 600.0,
+            Self::Canvas => 560.0,
+        }
+    }
+
+    fn minimum(self) -> f32 {
+        match self {
+            Self::Tasks | Self::Approvals => tokens::RIGHT_MIN_W,
+            Self::Detail => 360.0,
+            Self::Diff | Self::Editor | Self::Canvas => 392.0,
+        }
+    }
+
+    fn slot(self, widths: &mut PanelWidths) -> &mut Option<u16> {
+        match self {
+            Self::Tasks => &mut widths.tasks,
+            Self::Detail => &mut widths.task_detail,
+            Self::Approvals => &mut widths.approvals,
+            Self::Diff => &mut widths.diff,
+            Self::Editor => &mut widths.editor,
+            Self::Canvas => &mut widths.canvas,
+        }
+    }
+
+    fn preferred(self, prefs: &DisplayPreferences) -> f32 {
+        self.slot(&mut prefs.panel_widths())
+            .map_or_else(|| self.automatic(), f32::from)
+    }
+
+    fn set_width(self, prefs: &mut DisplayPreferences, width: Option<u16>) -> bool {
+        let mut widths = prefs.panel_widths();
+        let entry = self.slot(&mut widths);
+        if *entry == width {
+            return false;
+        }
+        *entry = width;
+        prefs.right_panel_widths = widths;
+        prefs.right_panel_width = None;
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -53,12 +136,20 @@ struct Layout {
     stage: f32,
     panel: f32,
     drawer: bool,
+    focused: bool,
+    panel_kind: PanelKind,
+    hide_outline: bool,
     swapped: bool,
     compact: bool,
     left_limit: f32,
+    caption_width: f32,
 }
 
 impl Layout {
+    fn rail(self) -> bool {
+        self.left > 0.0 && self.left < tokens::SIDEBAR_W
+    }
+
     fn for_window(root: &Root, width: f32, caption_width: f32) -> Self {
         use tokens::*;
         let prefs = &root.app.prefs;
@@ -73,46 +164,58 @@ impl Layout {
             .or_else(|| prefs.display.sidebar_width.map(f32::from))
             .unwrap_or(SIDEBAR_W)
             .clamp(SIDEBAR_W, left_limit);
-        let mut left =
-            if prefs.sidebar_collapsed || width < SIDEBAR_W + min_stage {
-                0.0
-            } else {
-                desired
-            };
-        // All tabs share the same preferred width. A smaller window may
-        // temporarily constrain it or show a drawer without changing it.
-        let room = width - left - DOCK_STAGE_W;
-        let drawer = !prefs.right_collapsed && room < RIGHT_MIN_W;
-        if drawer {
+        let panel_kind = PanelKind::current(root);
+        let minimum = panel_kind.minimum();
+        let focused = !prefs.right_collapsed && width < PANEL_FOCUS_BELOW;
+        let mut left = if prefs.sidebar_collapsed {
+            SIDEBAR_RAIL_W
+        } else if width >= SIDEBAR_W + min_stage {
+            desired
+        } else {
+            0.0
+        };
+        let drawer = !prefs.right_collapsed && (focused || width - left < DOCK_STAGE_W + minimum);
+        if drawer && !focused {
             left = 0.0;
         }
-        let compact = width < COMPRESS_COLLAPSE_BELOW || drawer;
+        let room = width - left - DOCK_STAGE_W;
         let panel = if prefs.right_collapsed {
             0.0
-        } else if drawer {
-            (width * 0.44).round().clamp(340.0, RIGHT_MAX_W)
-                .min((width - STAGE_MIN_W - COMPRESS_ICON_W).max(0.0))
+        } else if focused {
+            width
         } else {
             root.ui.shell.panel_drag_width
-                .or_else(|| prefs.display.right_panel_width.map(f32::from))
-                .unwrap_or_else(|| (width * 0.36).round().clamp(RIGHT_MIN_W, RIGHT_MAX_W))
-                .clamp(RIGHT_MIN_W, room)
+                .filter(|(kind, _)| *kind == panel_kind)
+                .map_or_else(|| panel_kind.preferred(&prefs.display), |(_, width)| width)
+                .clamp(minimum, room.max(minimum))
         };
+        let stage = (width - left - if focused { 0.0 } else { panel }).max(0.0);
+        let hide_outline = !prefs.right_collapsed
+            && !focused
+            && !root.ui.shell.dock_outline
+            && matches!(panel_kind, PanelKind::Tasks | PanelKind::Approvals)
+            && stage < COLUMN_W + 2.0 * S4 + COMPRESS_ICON_W;
+        let compact = width < COMPRESS_COLLAPSE_BELOW || panel > 0.0;
         let swapped = !drawer && prefs.display.panel_swapped;
         Self {
             left,
             panel,
             drawer,
+            focused,
+            panel_kind,
+            hide_outline,
             swapped,
             compact,
-            stage: (width - left - panel).max(0.0),
+            stage,
             left_limit,
+            caption_width,
         }
     }
 }
 
 pub fn view(root: &Root, cx: &mut Cx<Root>) -> El {
     let display = motion::apply_preferences(root, cx);
+    cx.help_look(rune::HelpLook::system(false).on_focus(true));
     tokens::with_display_preferences(display, || {
         // This window uses light surfaces even when Windows is in dark mode.
         cx.caption_color(tokens::tokens().text);
@@ -140,12 +243,27 @@ fn shell(root: &Root, width: f32, height: f32, insets: rune::ChromeInsets) -> El
         .grow(1.0)
         .min_h(0.0)
         .motion(motion::container());
-    if layout.left > 0.0 {
+    if layout.rail() {
+        panes = panes.child(sidebar::rail(root, layout.left));
+    } else if layout.left > 0.0 {
         panes = panes.child(sidebar::view(root, layout.left));
     }
-    let stage_el = stage::view(root, layout.stage, layout.compact, height);
-    if layout.panel > 0.0 && layout.swapped {
-        let pane = right_panel::view(root, layout.panel, height, false, true);
+    let stage_el = stage::view(root, layout.stage, layout.compact, layout.hide_outline, height);
+    if layout.focused {
+        // Preserve the document's measured rows, scroll anchor and draft under the inspector.
+        let pane = right_panel::view(root, width, height, Placement::Focused);
+        panes = panes.child(stage_el).child(
+            pane.key("right-drawer")
+                .role("region")
+                .label("工作面板")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .modal(false, toggle_right)
+                .modal_scope("panes")
+                .hit()
+                .raise(),
+        );
+    } else if layout.panel > 0.0 && layout.swapped {
+        let pane = right_panel::view(root, layout.panel, height, Placement::Swapped);
         panes = panes
             .child(motion::drawer(pane))
             .child(stage_el)
@@ -153,7 +271,8 @@ fn shell(root: &Root, width: f32, height: f32, insets: rune::ChromeInsets) -> El
     } else {
         panes = panes.child(stage_el);
         if layout.panel > 0.0 {
-            let pane = right_panel::view(root, layout.panel, height, layout.drawer, false);
+            let placement = if layout.drawer { Placement::Drawer } else { Placement::Docked };
+            let pane = right_panel::view(root, layout.panel, height, placement);
             panes = if layout.drawer {
                 panes
                     .child(el().key("drawer-reserved").w(layout.panel).h_full())
@@ -172,9 +291,19 @@ fn shell(root: &Root, width: f32, height: f32, insets: rune::ChromeInsets) -> El
             };
         }
     }
-    if layout.left > 0.0 {
+    if !layout.focused && layout.left >= tokens::SIDEBAR_W {
         panes = panes.child(resizer(root, layout));
     }
+    let chrome_layout = if layout.focused {
+        Layout {
+            left: 0.0,
+            stage: width,
+            panel: 0.0,
+            ..layout
+        }
+    } else {
+        layout
+    };
     let mut shell = col()
         .key("root")
         .w_full()
@@ -183,7 +312,7 @@ fn shell(root: &Root, width: f32, height: f32, insets: rune::ChromeInsets) -> El
         .on_menu_shortcut(move |root: &mut Root, event, tx| {
             let basic = !event.mods.shift && !event.mods.alt;
             match event.key {
-                Key::Command('b') if basic => toggle_sidebar(root, layout.drawer),
+                Key::Command('b') if basic => toggle_sidebar(root, layout.drawer, layout.caption_width, false, tx),
                 Key::Command('\\') if basic => toggle_right(root),
                 Key::Command('n') if basic && root.app.nav.screen == Screen::Work => new_work(root, tx),
                 Key::Command('n') if basic => new_chat(root),
@@ -197,28 +326,43 @@ fn shell(root: &Root, width: f32, height: f32, insets: rune::ChromeInsets) -> El
                 Key::Command('o') if event.mods.shift && !event.mods.alt => crate::ui::editor::pick_folder(root, tx),
                 Key::Command('f') if event.mods.shift && !event.mods.alt => crate::ui::editor::search(root, tx),
                 Key::Command('`') if basic => crate::ui::editor::terminal(root, tx),
-                Key::Command('k') if basic => sidebar::search(root, tx),
+                Key::Command('k') if basic => sidebar::search_with_caption(root, layout.caption_width, tx),
                 Key::Command('f')
                     if basic
                         && root.app.nav.screen == Screen::Chat
                         && root.app.has_chat_surface() =>
                 {
+                    if layout.focused {
+                        toggle_right(root);
+                    }
                     toggle_find(root)
                 }
                 Key::Command('1') if basic => go(root, Screen::Chat, tx),
                 Key::Command('2') if basic => go(root, Screen::Work, tx),
                 Key::Command(',') if basic => go(root, Screen::Settings, tx),
                 Key::Escape if event.mods == rune::Mods::NONE && crate::ui::slash::dismiss(root) => {}
-                Key::Escape => return handle_escape(root, layout.drawer),
+                Key::Escape => return handle_escape(root, layout.drawer, tx),
                 _ => return false,
             }
             true
         })
         .on_drop_files(|root: &mut Root, paths: &[PathBuf], tx: &mut Tx| {
             root.ui.file_drag = false;
+            if tx.drop_point().is_none()
+                && !workdesk::in_conversation(root)
+                && workdesk::steering_visible(root)
+            {
+                root.app.toast(ToastKind::Info, "请将文件拖到要接收的输入框，或用附件按钮选择文件。");
+                return;
+            }
             crate::ui::editor::drop_paths(root, paths, tx);
         })
-        .child(toolbar::chrome(root, layout, insets));
+        .on_window_focus(|root: &mut Root, focused: bool, tx: &mut Tx| {
+            if focused {
+                crate::ui::editor::window_focused(root, tx);
+            }
+        })
+        .child(toolbar::chrome(root, chrome_layout, insets));
     if let Some(notice) = notice(root) {
         shell = shell.child(notice);
     }
@@ -226,10 +370,10 @@ fn shell(root: &Root, width: f32, height: f32, insets: rune::ChromeInsets) -> El
         shell = shell.child(lease_bar(root));
     }
     shell = shell.child(panes).child(overlays(root));
-    if let Some(commands) = crate::ui::slash::popup(root) {
+    if !layout.focused && let Some(commands) = crate::ui::slash::popup(root) {
         shell = shell.child(commands);
     }
-    if let Some(tooltip) = crate::ui::composer::context_tooltip(root) {
+    if !layout.focused && let Some(tooltip) = crate::ui::composer::context_tooltip(root) {
         shell = shell.child(tooltip);
     }
     if let Some(tooltip) = crate::ui::composer::work_context_tooltip(root) {
@@ -237,10 +381,6 @@ fn shell(root: &Root, width: f32, height: f32, insets: rune::ChromeInsets) -> El
     }
     if let Some(popup) = workdesk::permissions::popup(root) {
         shell = shell.child(popup);
-    }
-    if root.ui.shortcuts_open {
-        shell = shell
-            .child(shortcuts_panel(root, height).modal(true, |root: &mut Root| root.ui.shortcuts_open = false));
     }
     if root.ui.screenshot_menu_open {
         shell = shell.child(
@@ -257,8 +397,11 @@ fn shell(root: &Root, width: f32, height: f32, insets: rune::ChromeInsets) -> El
     if root.ui.shell.project_form {
         shell = shell.child(sidebar::project_form(root, width, height));
     }
+    if let Some(menu) = sidebar::active_menu(root) {
+        shell = shell.child(menu);
+    }
     if let Some(menu) = root.ui.shell.menu {
-        shell = shell.child(toolbar::popup(root, menu, layout, insets, height));
+        shell = shell.child(toolbar::popup(root, menu, chrome_layout, insets, height));
     }
     shell
 }
@@ -330,7 +473,7 @@ fn panel_resizer(root: &Root, layout: Layout) -> El {
     } else {
         grip.pin(None, Some(0.0), Some(layout.panel - 6.0), Some(0.0))
     };
-    if root.ui.shell.panel_drag_width.is_some() {
+    if root.ui.shell.panel_drag_width.is_some_and(|(kind, _)| kind == layout.panel_kind) {
         grip = grip.child(el().w(2.0).h_full().fill(t.accent));
     }
     grip.on_drag(move |root: &mut Root, drag, tx| {
@@ -341,16 +484,25 @@ fn panel_resizer(root: &Root, layout: Layout) -> El {
         if drag.phase == Phase::Down {
             drag.data = layout.panel;
         }
-        let limit = (layout.stage + layout.panel - tokens::DOCK_STAGE_W).max(tokens::RIGHT_MIN_W);
+        let kind = layout.panel_kind;
+        if root.app.prefs.right_collapsed
+            || kind != PanelKind::current(root)
+            || (drag.phase != Phase::Down
+                && !root.ui.shell.panel_drag_width.is_some_and(|(active, _)| active == kind))
+        {
+            root.ui.shell.panel_drag_width = None;
+            return;
+        }
+        let limit = (layout.stage + layout.panel - tokens::DOCK_STAGE_W).max(kind.minimum());
         let delta = if layout.swapped { drag.dx } else { -drag.dx };
-        let next = (drag.data + delta).clamp(tokens::RIGHT_MIN_W, limit);
+        let next = (drag.data + delta).clamp(kind.minimum(), limit);
         tx.instant();
         if drag.phase != Phase::Up {
-            root.ui.shell.panel_drag_width = Some(next);
+            root.ui.shell.panel_drag_width = Some((kind, next));
             return;
         }
         root.ui.shell.panel_drag_width = None;
-        if drag.cancelled() || root.app.prefs.right_collapsed {
+        if drag.cancelled() {
             return;
         }
         let end = if drag.clicks == 2 && drag.dx.abs() <= 4.0 {
@@ -362,8 +514,7 @@ fn panel_resizer(root: &Root, layout: Layout) -> El {
         } else {
             Some(next.round() as u16)
         };
-        if root.app.prefs.display.right_panel_width != end {
-            root.app.prefs.display.right_panel_width = end;
+        if kind.set_width(&mut root.app.prefs.display, end) {
             adapter::display::save(root);
         }
     })
@@ -374,25 +525,46 @@ pub(super) fn toggle_find(root: &mut Root) {
     root.ui.find_match_index = 0;
 }
 
-fn toggle_sidebar(root: &mut Root, drawer: bool) {
-    if drawer {
-        crate::ui::editor::stop_preview(root);
-        root.app.prefs.right_collapsed = true;
-        root.app.prefs.sidebar_collapsed = false;
-    } else {
-        root.app.prefs.sidebar_collapsed = !root.app.prefs.sidebar_collapsed;
+pub(super) fn reveal_sidebar(root: &mut Root, caption_width: f32, tx: &mut Tx) {
+    root.app.prefs.sidebar_collapsed = false;
+    if !root.app.prefs.right_collapsed {
+        // Rune reads the previous frame here. Test the expanded width, not the old sidebar node.
+        tx.read_layout("panes", move |root: &mut Root, rect, _| {
+            if rect.is_some_and(|r| Layout::for_window(root, r[2], caption_width).drawer) {
+                toggle_right(root);
+            }
+        });
     }
-    root.ui.shell.menu = None;
 }
 
-fn handle_escape(root: &mut Root, drawer: bool) -> bool {
+pub(super) fn collapse_sidebar(root: &mut Root) {
+    root.app.prefs.sidebar_collapsed = true;
+    root.ui.shell.menu = None;
+    root.ui.shell.searching = false;
+    sidebar::close_actions(root);
+}
+
+fn toggle_sidebar(root: &mut Root, drawer: bool, caption_width: f32, move_focus: bool, tx: &mut Tx) {
+    if drawer || root.app.prefs.sidebar_collapsed {
+        root.ui.shell.menu = None;
+        reveal_sidebar(root, caption_width, tx);
+        if move_focus {
+            tx.focus("chrome-sidebar", true);
+        }
+    } else {
+        collapse_sidebar(root);
+        if move_focus {
+            tx.focus("sidebar-expand-logo", true);
+        }
+    }
+}
+
+fn handle_escape(root: &mut Root, drawer: bool, tx: &mut Tx) -> bool {
     let ui = &mut root.ui;
     if ui.shell.menu.take().is_some() {
         return true;
     }
-    if ui.shortcuts_open {
-        ui.shortcuts_open = false;
-    } else if ui.tree_modal_open {
+    if ui.tree_modal_open {
         ui.tree_modal_open = false;
     } else if ui.screenshot_menu_open {
         ui.screenshot_menu_open = false;
@@ -403,18 +575,19 @@ fn handle_escape(root: &mut Root, drawer: bool) -> bool {
     } else if ui.shell.project_form {
         ui.shell.project_form = false;
     } else if ui.shell.searching {
-        ui.shell.searching = false;
+        sidebar::close_search(root, tx);
     } else if ui.editing_node.take().is_some() {
         ui.edit_draft = rune::TextEdit::new("");
     } else if ui.worker_steer_target.take().is_some() {
         return true;
     } else if ui.find_open && root.app.nav.screen == Screen::Chat {
         toggle_find(root);
+    } else if root.app.nav.screen == Screen::Library && crate::ui::library_view::dismiss(root, tx) {
+        return true;
     } else if crate::ui::questions::collapse(root) {
         return true;
     } else if drawer {
-        crate::ui::editor::stop_preview(root);
-        root.app.prefs.right_collapsed = true;
+        toggle_right(root);
     } else if root.ui.pending_quote.take().is_some() || root.ui.node_menu_open.take().is_some() {
         return true;
     } else if root.app.nav.screen == Screen::Chat
@@ -577,14 +750,25 @@ fn overlays(root: &Root) -> El {
         .gap(tokens::S2)
         .items_end()
         .raise();
-    if root.ui.file_drag && matches!(root.app.nav.screen, Screen::Chat | Screen::Work) {
-        layer = layer.child(
-            widgets::banner(
-                "松开以添加附件并在右侧打开",
-                widgets::Tone::Primary,
-            )
-            .key("overlay-file-drag"),
-        );
+    if let Some(work) = root.app.selected_work()
+        && root.ui.workspace.drop_for == Some(root.app.works.selection_generation())
+    {
+        let title = if work.title.trim().is_empty() { "当前任务" } else { &work.title };
+        let message = if work.status == crate::api::dto::WorkStatus::Running {
+            format!("补充给 · {title}")
+        } else {
+            "仅运行中的任务可以补充附件".to_owned()
+        };
+        layer = layer.child(widgets::banner(&message, widgets::Tone::Primary).key("overlay-file-drag"));
+    } else if root.ui.file_drag && matches!(root.app.nav.screen, Screen::Chat | Screen::Work) {
+        let message = if root.app.nav.screen == Screen::Chat {
+            "松开以添加到当前聊天"
+        } else if workdesk::in_conversation(root) {
+            "请拖到任务对话中补充附件"
+        } else {
+            "松开以添加到新任务草稿"
+        };
+        layer = layer.child(widgets::banner(message, widgets::Tone::Primary).key("overlay-file-drag"));
     }
     if !root.app.toasts.is_empty() {
         layer = layer.child(widgets::toasts(root));
@@ -806,79 +990,5 @@ fn tree_modal(root: &Root, left: f32, height: f32) -> El {
         ));
     }
     panel = panel.child(body);
-    motion::popover(panel)
-}
-
-fn shortcuts_panel(root: &Root, height: f32) -> El {
-    let t = tokens::tokens();
-    let key = root.app.prefs.display.send_key;
-    let rows = [
-        ("Ctrl + N", "新对话或新建任务"),
-        ("Ctrl + K", "查找会话"),
-        ("Ctrl + 1 / 2", "切换 Chat / Work"),
-        (key.shortcut(), "发送消息、指令或启动任务"),
-        ("Shift + Enter", if key.enter_newline() { "换行，也可直接按 Enter" } else { "换行" }),
-        ("Esc", "中断生成 / 关闭浮层"),
-        ("Ctrl + F", "会话内查找"),
-        ("Ctrl + O", "在工作区打开文件"),
-        ("Ctrl + Shift + O", "打开目录"),
-        ("Ctrl + Shift + F", "搜索目录"),
-        ("Ctrl + S", "保存编辑稿"),
-        ("Ctrl + Shift + S", "编辑稿另存为"),
-        ("Ctrl + Shift + T", "恢复最近关闭的草稿"),
-        ("Alt + Z", "切换自动换行"),
-        ("Ctrl + 反引号", "打开终端"),
-        ("Ctrl + B", "折叠左栏"),
-        ("Ctrl + \\", "折叠右栏"),
-        ("Ctrl + Alt + S", "全局截图"),
-        ("Ctrl + Alt + Esc", "全局急停"),
-        ("?", "快捷键面板"),
-    ];
-    let mut panel = col()
-        .key("shortcuts")
-        .role("dialog")
-        .label("快捷键")
-        .pin(
-            Some(tokens::S4),
-            Some(tokens::CHROME_H + tokens::S4),
-            None,
-            None,
-        )
-        .w(340.0)
-        .max_h((height - tokens::CHROME_H - 2.0 * tokens::S4).max(120.0))
-        .scroll(rune::ScrollSpec { stick_bottom: false })
-        .hit()
-        .raise()
-        .on_escape(|root: &mut Root, _| root.ui.shortcuts_open = false)
-        .padding(tokens::S4)
-        .gap(tokens::S2)
-        .radius(tokens::RADIUS_LG)
-        .fill(t.card)
-        .border(1.0, t.separator)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .child(widgets::section_title("快捷键"))
-                .child(el().grow(1.0))
-                .child(
-                    widgets::button("关闭", widgets::Tone::Ghost, |root| {
-                        root.ui.shortcuts_open = false;
-                    })
-                    .key("shortcuts-close")
-                    .label("关闭快捷键面板"),
-                ),
-        );
-    for (index, (keys, what)) in rows.into_iter().enumerate() {
-        panel = panel.child(motion::popover_item(
-            row()
-                .key(keys)
-                .w_full()
-                .gap(tokens::S3)
-                .child(text(keys).font(tokens::mono()).color(t.text).w(140.0))
-                .child(text(what).font(tokens::caption()).color(t.text_secondary)),
-            index,
-        ));
-    }
     motion::popover(panel)
 }

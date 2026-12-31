@@ -205,7 +205,8 @@ fn take_dream_refresh(app: &mut AppState) -> Vec<Command> {
         || app.conn.resync_pending.is_some()
         || app.client.is_none()
         || app.is_preview()
-        || app.nav.screen != Screen::Memory
+        || app.nav.screen != Screen::Settings
+        || app.nav.settings_tab != crate::app::state::SettingsTab::Memory
     {
         return commands;
     }
@@ -271,13 +272,18 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                 Write::Provider,
                 move |c| {
                     let r = models::upsert_provider(c, &req)?;
+                    let expected_url = if req.kind == crate::api::dto::ModelProviderKind::Llm {
+                        openo1_protocol::normalize_provider_base_url(&req.base_url)
+                    } else {
+                        req.base_url.trim().to_owned()
+                    };
                     verify(
                         !r.provider.id.is_empty()
                             && req.id.as_ref().is_none_or(|id| id == &r.provider.id)
                             && r.provider.name == req.name.trim()
                             && r.provider.kind == req.kind
                             && r.provider.dialect == req.dialect
-                            && r.provider.base_url == req.base_url.trim(),
+                            && r.provider.base_url == expected_url,
                     )?;
                     Ok(r)
                 },
@@ -316,6 +322,79 @@ pub(super) fn dispatch(root: &mut Root, client: Client, cmd: Command) {
                 }
                 hint
             },
+        ),
+        C::UpsertModelProfile {
+            provider_id,
+            model_id,
+            req,
+        } => {
+            let pid = provider_id.clone();
+            let mid = model_id.clone();
+            write(
+                root,
+                client,
+                Write::ModelProfile,
+                move |c| {
+                    let r = models::upsert_model_profile(c, &pid, &mid, &req)?;
+                    verify(r.profile.provider_id == pid && r.profile.model_id == mid)?;
+                    Ok(r)
+                },
+                move |root, result| {
+                    let reload = result.is_ok();
+                    if result.is_ok() {
+                        models_view::profile_saved(root, &provider_id, &model_id);
+                    }
+                    let hint = apply::model_profile_saved(&mut root.app, result);
+                    if reload {
+                        super::dispatch(root, C::LoadProviders);
+                    }
+                    hint
+                },
+            );
+        }
+        C::DeleteModelProfile {
+            provider_id,
+            model_id,
+        } => {
+            let pid = provider_id.clone();
+            let mid = model_id.clone();
+            write(
+                root,
+                client,
+                Write::ModelProfile,
+                move |c| {
+                    let r = models::delete_model_profile(c, &pid, &mid)?;
+                    verify(r.deleted && r.provider_id == pid && r.model_id == mid)?;
+                    Ok(r)
+                },
+                move |root, result| {
+                    if result.is_ok() {
+                        models_view::profile_saved(root, &provider_id, &model_id);
+                    }
+                    apply::model_profile_deleted(&mut root.app, result)
+                },
+            );
+        }
+        C::LoadSettings => read(
+            root,
+            client,
+            Read::Settings,
+            models::settings,
+            apply::settings,
+        ),
+        C::SetSearchPublicFallback { enabled } => write(
+            root,
+            client,
+            Write::SearchFallback,
+            move |c| {
+                crate::features::system::put_setting(
+                    c,
+                    "search_allow_public_fallback",
+                    serde_json::json!(enabled),
+                )?;
+                models::settings(c)
+            },
+            |root: &mut Root, res| apply::settings(&mut root.app, res),
         ),
         C::TestProvider { id } => {
             root.app.models.test_results.remove(&id);

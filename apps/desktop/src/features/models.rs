@@ -2,12 +2,51 @@
 
 use crate::api::Client;
 use crate::api::dto::{
-    ModelBindingDeleteResponse, ModelBindingsResponse, ModelProviderDeleteResponse,
-    ModelProviderResponse, ModelProvidersResponse, ProviderTestResult, PutModelBindingsRequest,
-    SettingsResponse, UpsertModelProvider,
+    ModelBindingDeleteResponse, ModelBindingsResponse, ModelProfileDeleteResponse,
+    ModelProfileResponse, ModelProviderDeleteResponse, ModelProviderResponse,
+    ModelProvidersResponse, ProviderTestResult, PutModelBindingsRequest, SettingsResponse,
+    UpsertModelProfile, UpsertModelProvider,
 };
 use crate::api::error::ApiError;
 use crate::features::wire;
+
+fn encode_model_path(model_id: &str) -> String {
+    let mut out = String::with_capacity(model_id.len());
+    for byte in model_id.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+pub fn upsert_model_profile(
+    client: &Client,
+    provider_id: &str,
+    model_id: &str,
+    req: &UpsertModelProfile,
+) -> Result<ModelProfileResponse, ApiError> {
+    let path = format!(
+        "/v1/models/providers/{provider_id}/models/{}",
+        encode_model_path(model_id)
+    );
+    client.put_json(&path, &[], req)
+}
+
+pub fn delete_model_profile(
+    client: &Client,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<ModelProfileDeleteResponse, ApiError> {
+    let path = format!(
+        "/v1/models/providers/{provider_id}/models/{}",
+        encode_model_path(model_id)
+    );
+    client.delete(&path, &[])
+}
 
 pub fn providers(
     client: &Client,

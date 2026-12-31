@@ -11,8 +11,8 @@ use std::sync::mpsc::Receiver;
 use rune::{Image, ImageCache, TextEdit};
 
 use crate::api::dto::{
-    MemoryLayer, ModelProviderKind, ModelProviderView, PermissionTier,
-    ReasoningEffort, StoredProviderDialect,
+    AuthMode, MemoryLayer, ModelProviderKind, ModelProviderView, OutputTokenField, PermissionTier,
+    ReasoningEffort, ReasoningReplayMode, StoredProviderDialect, TemperaturePolicy,
 };
 use crate::api::event_io::StreamStop;
 use crate::api::sse::SseItem;
@@ -116,6 +116,7 @@ pub struct ProviderForm {
     pub results_field: TextEdit,
     pub kind: ModelProviderKind,
     pub dialect: StoredProviderDialect,
+    pub auth_mode: AuthMode,
     pub supports_vision: bool,
     pub supports_reasoning: bool,
     pub enabled: bool,
@@ -138,9 +139,89 @@ impl Default for ProviderForm {
             results_field: TextEdit::new("results"),
             kind: ModelProviderKind::Llm,
             dialect: StoredProviderDialect::OpenAiCompatible,
+            auth_mode: AuthMode::Bearer,
             supports_vision: false,
             supports_reasoning: true,
             enabled: true,
+        }
+    }
+}
+
+/// Editable per-model override row inside `models_view`.
+/// `override_api_key` is write-only and cleared on save/cancel/switch.
+pub struct ModelProfileForm {
+    pub provider_id: String,
+    pub model_id: String,
+    pub original_base_url: Option<String>,
+    pub had_override_api_key: bool,
+    pub had_non_empty_headers: bool,
+    pub override_base_url: TextEdit,
+    pub override_api_key: TextEdit,
+    pub override_extra_headers: TextEdit,
+    pub original_headers_text: String,
+    pub key_removal: KeyRemoval,
+    pub clear_headers_override: bool,
+    pub inherit_headers_override: bool,
+    pub auth_mode: Option<AuthMode>,
+    pub dialect_override: Option<openo1_protocol::ProviderDialect>,
+    pub reasoning_replay_mode: ReasoningReplayMode,
+    pub temperature_policy: TemperaturePolicy,
+    pub output_token_field: OutputTokenField,
+    pub supports_vision: Option<bool>,
+    pub supports_documents: Option<bool>,
+    pub supports_reasoning: Option<bool>,
+    pub supports_tool_role_images: Option<bool>,
+    pub enabled: bool,
+}
+
+impl ModelProfileForm {
+    pub fn from_existing(
+        provider_id: String,
+        model_id: String,
+        existing: Option<&crate::api::dto::ModelProfileView>,
+    ) -> Self {
+        let had_non_empty_headers = existing
+            .and_then(|p| p.override_extra_headers.as_ref())
+            .is_some_and(|m| !m.is_empty());
+        let headers_text = existing
+            .and_then(|p| p.override_extra_headers.as_ref())
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        Self {
+            provider_id,
+            model_id,
+            original_base_url: existing.and_then(|p| p.override_base_url.clone()),
+            had_override_api_key: existing.is_some_and(|p| p.has_override_api_key),
+            had_non_empty_headers,
+            override_base_url: TextEdit::new(
+                existing
+                    .and_then(|p| p.override_base_url.clone())
+                    .unwrap_or_default(),
+            ),
+            override_api_key: TextEdit::new(""),
+            override_extra_headers: TextEdit::new(&headers_text),
+            original_headers_text: headers_text,
+            key_removal: KeyRemoval::Keep,
+            clear_headers_override: false,
+            inherit_headers_override: existing
+                .is_some_and(|p| p.override_extra_headers.is_none()),
+            auth_mode: existing.and_then(|p| p.auth_mode),
+            dialect_override: existing.and_then(|p| p.dialect_override),
+            reasoning_replay_mode: existing
+                .map(|p| p.reasoning_replay_mode)
+                .unwrap_or_default(),
+            temperature_policy: existing.map(|p| p.temperature_policy).unwrap_or_default(),
+            output_token_field: existing.map(|p| p.output_token_field).unwrap_or_default(),
+            supports_vision: existing.and_then(|p| p.supports_vision),
+            supports_documents: existing.and_then(|p| p.supports_documents),
+            supports_reasoning: existing.and_then(|p| p.supports_reasoning),
+            supports_tool_role_images: existing.and_then(|p| p.supports_tool_role_images),
+            enabled: existing.is_none_or(|p| p.enabled),
         }
     }
 }
@@ -200,6 +281,7 @@ pub struct UiState {
     pub new_project_name: TextEdit,
     pub provider_form: ProviderForm,
     pub provider_form_generation: u64,
+    pub model_profile_form: Option<ModelProfileForm>,
     /// Stable annotation ids survive removal or reordering of adjacent quotes.
     pub annotation_notes: HashMap<String, TextEdit>,
     /// Only the active quote and review page, never a second copy of its text.
@@ -221,8 +303,11 @@ pub struct UiState {
     // Sidebar project & chat management.
     pub sidebar_menu_project: Option<String>,
     pub sidebar_menu_chat: Option<String>,
+    pub sidebar_renaming: bool,
     pub sidebar_rename_draft: TextEdit,
     pub sidebar_confirm_delete: Option<String>,
+    pub model_manual_id: bool,
+    pub chat_windows: std::collections::BTreeMap<String, super::chat_window::ChatWindowState>,
     pub(super) project_editor: super::sidebar::ProjectEditor,
     pub new_project_instructions: TextEdit,
     pub new_project_workspace: TextEdit,
@@ -310,15 +395,15 @@ pub struct UiState {
     // Transient UI flags.
     pub file_drag: bool,
     pub palette_open: bool,
-    pub shortcuts_open: bool,
     /// Narrow-window drawer visibility is independent of the docked pane preference.
     pub find_open: bool,
     pub find_match_index: usize,
     pub tree_modal_open: bool,
     pub pending_quote: Option<PendingQuote>,
     pub node_menu_open: Option<String>,
-    pub revert_cancel_works: bool,
     pub editing_node: Option<String>,
+    /// Reject a queued press after closing and reopening the same message.
+    pub message_action_id: u64,
     /// The user has confirmed a manual check; gates the emergency-stop reset.
     pub reset_ack: Option<u64>,
     /// Hovered chat node id (hover actions).
@@ -369,6 +454,7 @@ impl UiState {
             new_project_name: TextEdit::new(""),
             provider_form: ProviderForm::default(),
             provider_form_generation: 0,
+            model_profile_form: None,
             annotation_notes: HashMap::new(),
             expanded_quote: None,
             launch_quotes: Vec::new(),
@@ -383,8 +469,11 @@ impl UiState {
             binding_params_explicit: None,
             sidebar_menu_project: None,
             sidebar_menu_chat: None,
+            sidebar_renaming: false,
             sidebar_rename_draft: TextEdit::new(""),
             sidebar_confirm_delete: None,
+            model_manual_id: false,
+            chat_windows: std::collections::BTreeMap::new(),
             project_editor: Default::default(),
             new_project_instructions: TextEdit::new(""),
             new_project_workspace: TextEdit::new(""),
@@ -451,14 +540,13 @@ impl UiState {
             stream_readers: Vec::new(),
             file_drag: false,
             palette_open: false,
-            shortcuts_open: false,
             find_open: false,
             find_match_index: 0,
             tree_modal_open: false,
             pending_quote: None,
             node_menu_open: None,
-            revert_cancel_works: false,
             editing_node: None,
+            message_action_id: 0,
             reset_ack: None,
             hover_node: None,
         }

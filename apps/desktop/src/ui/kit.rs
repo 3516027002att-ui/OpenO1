@@ -27,18 +27,18 @@ pub(super) fn serif(size: f32, line: f32, weight: f32) -> TextStyle {
 
 /// The preview and transcript use the same metrics. Keep interface text
 /// and the standalone diff viewer independent of the reading preference.
-pub(super) fn reply_font() -> TextStyle {
-    let (size, line) = match tokens::display_preferences().local.reply_size {
-        ReplySize::Small => (14.0, 20.0),
-        ReplySize::Normal => (15.0, 21.0),
-        ReplySize::Large => (18.0, 26.0),
+pub(super) fn reply_font(size: ReplySize) -> TextStyle {
+    let (size, line) = match size {
+        ReplySize::Small => (14.0, 22.0),
+        ReplySize::Normal => (15.0, 24.0),
+        ReplySize::Large => (18.0, 28.0),
     };
     serif(size, line, 400.0)
 }
 
 pub fn markdown_block(scope: &str, src: &str, width: f32, streaming: bool, animate: bool) -> El {
     let t = tokens::tokens();
-    let body = reply_font();
+    let body = reply_font(tokens::display_preferences().local.reply_size);
     let scale = body.size / 15.0;
     let heading = |size: f32, line: f32| serif(size * scale, line * scale, 650.0);
     let style = MarkdownStyle::from_kit(neutral_kit())

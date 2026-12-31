@@ -503,6 +503,24 @@ pub fn inspect_file_identity(path: &Path) -> StorageResult<FileIdentity> {
     }
 }
 
+/// Resolves the current canonical path of a file by its Windows volume GUID and
+/// 128-bit `FileId` without hydrating cloud placeholders.
+/// Returns `None` on non-Windows platforms, when absent, or when the volume is offline.
+pub fn resolve_file_by_id(volume_guid_path: &str, file_id_128: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        open_by_file_id_windows(volume_guid_path, file_id_128)
+            .ok()
+            .flatten()
+            .and_then(|id| id.resolved_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (volume_guid_path, file_id_128);
+        None
+    }
+}
+
 /// L1 lookup using Windows `OpenFileById` against `\\?\Volume{GUID}\`.
 /// Returns `Ok(Some(identity))` when found, `Ok(None)` when absent on an online volume,
 /// or `Err` with `is_offline_volume` signaled via `ErrorKind::NotFound` / `NotConnected`.

@@ -14,7 +14,9 @@ mod workspace;
 pub(in crate::ui) use preview::flush_preview;
 pub(crate) use workspace::drop_paths;
 use workspace::{locate, open_local};
-pub(super) use workspace::{pick_files, pick_folder, receiving, search, terminal};
+pub(super) use workspace::{
+    injection_drop_zone, pick_files, pick_folder, receiving, receiving_injection, search, terminal,
+};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -25,7 +27,7 @@ use crate::api::dto::WorkDispatchSpec;
 use crate::app::{AttachmentDraft, RightTab, Screen, ToastKind};
 use crate::ui::{Root, adapter, shell};
 use rune::{TextEdit, Tx};
-pub(super) use view::work_chips;
+pub(super) use view::{retry_button, work_chips};
 pub(super) use workspace::panel;
 pub(in crate::ui) use terminal::{poll_work_commands, work_commands_view};
 
@@ -36,7 +38,21 @@ enum Space {
     #[default]
     Edit,
     Preview,
+    Swarm,
     Terminal,
+}
+
+fn has_swarm(root: &Root) -> bool {
+    root.app
+        .selected_work()
+        .is_some_and(|w| w.execution_tier == crate::api::dto::OrchestrationProfileKind::Swarm)
+}
+
+pub(in crate::ui) fn swarm_visible(root: &Root) -> bool {
+    !root.app.prefs.right_collapsed
+        && root.app.nav.right_tab == RightTab::Editor
+        && root.ui.editor.space == Space::Swarm
+        && has_swarm(root)
 }
 
 #[derive(Default)]
@@ -55,6 +71,9 @@ pub struct Editor {
     panel_files: BTreeMap<u64, panels::FileRequest>,
     reading: usize,
     reveal: Option<u64>,
+    seen_disk_change_epoch: u64,
+    next_external_poll: Option<Instant>,
+    external_checking: bool,
 }
 
 #[derive(Clone)]
@@ -90,6 +109,7 @@ struct Document {
     // Independent from edits: a later Work display can supersede a read
     // without invalidating references to the currently visible document.
     panel_refresh: u64,
+    disk_check: DiskCheck,
     upload_after: Option<Instant>,
     saving: bool,
     error: Option<String>,
@@ -98,6 +118,14 @@ struct Document {
     modified: bool,
     visible: bool,
     caret: (usize, usize),
+    external_change: bool,
+    external_dirty_check: bool,
+    external_bypass_stamp: bool,
+    /// Disk stamp observed when `external_change` was last raised (`Some(None)` means missing/non-file).
+    external_pending_stamp: Option<Option<file::DiskStamp>>,
+    /// Disk stamp explicitly dismissed via「继续编辑」so the banner does not re-pop every poll
+    /// until the file changes again; `source.original` stays untouched for save CAS checks.
+    dismissed_external_stamp: Option<Option<file::DiskStamp>>,
 }
 
 enum Buffer {
@@ -108,7 +136,14 @@ enum Buffer {
         source: file::Source,
     },
     Image(Arc<[u8]>),
+    External(String),
     Failed(String),
+}
+
+#[derive(Default)]
+struct DiskCheck {
+    generation: u64,
+    manual: bool,
 }
 
 impl Document {
@@ -163,16 +198,49 @@ pub(crate) fn show(root: &mut Root, id: u64) {
     editor.drafts.confirm_remove = None;
     editor.drafts.closed.retain(|prev| *prev != id);
     if was_closed && doc.dirty() && !doc.temporary && !doc.backup.error { doc.backup.schedule(true); }
+    if !doc.scratch && doc.artifact.is_none() && matches!(doc.buffer, Buffer::Text { .. }) {
+        doc.external_dirty_check = true;
+    }
     shell::show_panel(root, RightTab::Editor);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileTarget {
+    Chat,
+    NewWork,
+    Injection,
+}
+
 pub(super) fn register(root: &mut Root, id: u64, path: PathBuf, work: bool, temporary: bool) {
-    let wrap = path.extension().and_then(|v| v.to_str()).is_none_or(|ext| {
+    let target = if work { FileTarget::NewWork } else { FileTarget::Chat };
+    register_document(root, id, path, target, temporary, None);
+}
+
+pub(super) fn register_document(
+    root: &mut Root,
+    id: u64,
+    path: PathBuf,
+    target: FileTarget,
+    temporary: bool,
+    external_len: Option<u64>,
+) {
+    let background = target == FileTarget::Injection && crate::ui::workdesk::in_panel_conversation(root);
+    let wrap = external_len.is_some() || path.extension().and_then(|v| v.to_str()).is_none_or(|ext| {
         matches!(
             ext.to_ascii_lowercase().as_str(),
             "txt" | "md" | "markdown" | "log"
         )
     });
+    let (kind, buffer) = if let Some(len) = external_len {
+        let message = format!(
+            "本地引用文件（{}）\n路径：{}\n未复制到资料库，避免占用双份空间。",
+            crate::ui::tokens::human_bytes(len),
+            path.display(),
+        );
+        ("xref", Buffer::External(message))
+    } else {
+        ("file", Buffer::Loading)
+    };
     let editor = &mut root.ui.editor;
     editor.docs.insert(
         id,
@@ -181,70 +249,40 @@ pub(super) fn register(root: &mut Root, id: u64, path: PathBuf, work: bool, temp
             path,
             scratch: false,
             artifact: None,
-            origin: format!("file:{}", crate::api::client::idempotency_key()),
+            origin: format!("{kind}:{}", crate::api::client::idempotency_key()),
             locate: None,
-            work,
+            work: target != FileTarget::Chat,
             temporary,
             temporary_serial: temporary.then_some(root.app.nav.temporary_serial),
-            buffer: Buffer::Loading,
+            buffer,
             revision: 0,
             panel_refresh: 0,
+            disk_check: DiskCheck::default(),
             upload_after: None,
             saving: false,
             error: None,
             wrap,
             preview: None,
             modified: false,
-            visible: false,
+            visible: background,
             caret: (1, 1),
+            external_change: false,
+            external_dirty_check: false,
+            external_bypass_stamp: false,
+            external_pending_stamp: None,
+            dismissed_external_stamp: None,
         },
     );
-    editor.queued.push_back(id);
-    show(root, id);
-    pump_reads(root);
-}
-
-/// Registers a lightweight reference tab for large unmodified local files (`> 1 MiB`)
-/// without eagerly loading up to 64 MiB into editor RAM.
-pub(super) fn register_external_ref_tab(
-    root: &mut Root,
-    id: u64,
-    path: PathBuf,
-    byte_len: u64,
-    work: bool,
-) {
-    let message = format!(
-        "本地引用文件（{}）\n路径：{}\n未复制到资料库，避免占用双份空间。",
-        crate::ui::tokens::human_bytes(byte_len),
-        path.display(),
-    );
-    let editor = &mut root.ui.editor;
-    editor.docs.insert(
-        id,
-        Document {
-            backup: Default::default(),
-            path,
-            scratch: false,
-            artifact: None,
-            origin: format!("xref:{}", crate::api::client::idempotency_key()),
-            locate: None,
-            work,
-            temporary: false,
-            temporary_serial: None,
-            buffer: Buffer::Failed(message),
-            revision: 0,
-            panel_refresh: 0,
-            upload_after: None,
-            saving: false,
-            error: None,
-            wrap: true,
-            preview: None,
-            modified: false,
-            visible: false,
-            caret: (1, 1),
-        },
-    );
-    show(root, id);
+    if background {
+        editor.tabs.push(id);
+        editor.active.get_or_insert(id);
+    } else {
+        show(root, id);
+    }
+    if external_len.is_none() {
+        root.ui.editor.queued.push_back(id);
+        pump_reads(root);
+    }
 }
 
 pub(super) fn scratch(root: &mut Root, name: &str, text: String) {
@@ -269,6 +307,7 @@ pub(super) fn scratch(root: &mut Root, name: &str, text: String) {
             },
             revision: 0,
             panel_refresh: 0,
+            disk_check: DiskCheck::default(),
             upload_after: None,
             saving: false,
             error: None,
@@ -277,6 +316,11 @@ pub(super) fn scratch(root: &mut Root, name: &str, text: String) {
             modified: true,
             visible: false,
             caret: (1, 1),
+            external_change: false,
+            external_dirty_check: false,
+            external_bypass_stamp: false,
+            external_pending_stamp: None,
+            dismissed_external_stamp: None,
         },
     );
     show(root, id);
@@ -372,6 +416,7 @@ pub(in crate::ui) fn open_artifact(root: &mut Root, req: ArtifactOpenRequest) {
                 buffer: initial_buffer,
                 revision: 0,
                 panel_refresh: 0,
+                disk_check: DiskCheck::default(),
                 upload_after: None,
                 saving: false,
                 error: None,
@@ -380,6 +425,11 @@ pub(in crate::ui) fn open_artifact(root: &mut Root, req: ArtifactOpenRequest) {
                 modified: false,
                 visible: false,
                 caret: (1, 1),
+                external_change: false,
+                external_dirty_check: false,
+                external_bypass_stamp: false,
+                external_pending_stamp: None,
+                dismissed_external_stamp: None,
             },
         );
         id
@@ -547,10 +597,10 @@ fn loaded_file(root: &mut Root, id: u64, loaded: Result<file::Loaded, String>) {
                 if !crate::features::artifacts::is_text_mime(&slot.mime) {
                     slot.mime = "text/plain".into();
                 }
+                slot.byte_len = saved.len() as u64;
                 if doc.temporary {
                     slot.inline_text = Some(saved.clone());
                     slot.uploading = false;
-                    slot.byte_len = text.len() as u64;
                 }
             }
             let mut edit = TextEdit::new(text);
@@ -587,7 +637,7 @@ fn loaded_file(root: &mut Root, id: u64, loaded: Result<file::Loaded, String>) {
 }
 
 pub(super) enum Payload {
-    Text(String),
+    Text(Arc<str>),
     Image(Arc<[u8]>),
 }
 
@@ -634,24 +684,37 @@ impl Editor {
 
     pub(super) fn payload(&self, id: u64) -> Option<(u64, Payload)> {
         let doc = self.docs.get(&id)?;
-        if doc.temporary || doc.upload_after.is_some() {
+        if doc.temporary || doc.upload_after.is_some() || doc.disk_check.manual {
             return None;
         }
         let data = match &doc.buffer {
-            Buffer::Text { edit, .. } if !edit.is_composing() => Payload::Text(edit.text.clone()),
+            Buffer::Text { edit, saved, .. } if !edit.is_composing() => {
+                Payload::Text(if doc.modified { edit.text.as_str().into() } else { Arc::clone(saved) })
+            }
             Buffer::Image(bytes) => Payload::Image(Arc::clone(bytes)),
             _ => return None,
         };
         Some((doc.revision, data))
     }
 
-    /// Returns `(is_dirty_or_scratch, editor_draft_key, path)` so attach logic
-    /// chooses streaming `upload_file`, in-memory `upload_bytes`, or `external_ref`.
-    pub(super) fn source_info(&self, id: u64) -> Option<(bool, Option<String>, PathBuf)> {
+    pub(super) fn external_revision(&self, id: u64) -> Option<u64> {
         let doc = self.docs.get(&id)?;
-        let dirty_or_scratch = doc.scratch || doc.dirty();
-        let draft_key = doc.backup.key().map(str::to_owned);
-        Some((dirty_or_scratch, draft_key, doc.path.clone()))
+        matches!(doc.buffer, Buffer::External(_)).then_some(doc.revision)
+    }
+
+    pub(super) fn updating(&self, file: &AttachmentDraft) -> bool {
+        self.docs.get(&file.draft_id).is_some_and(|doc| {
+            doc.disk_check.manual || (file.uploading && doc.revision != 0)
+        })
+    }
+
+    pub(super) fn source_path(&self, id: u64) -> Option<&std::path::Path> {
+        let doc = self.docs.get(&id)?;
+        (!doc.scratch && !doc.dirty()).then_some(&doc.path)
+    }
+
+    pub(super) fn draft_key(&self, id: u64) -> Option<&str> {
+        self.docs.get(&id)?.backup.key()
     }
 
     pub(super) fn current(&self, id: u64, revision: u64) -> bool {
@@ -662,7 +725,7 @@ impl Editor {
 
     pub(super) fn settled(&self, id: u64) -> bool {
         self.docs.get(&id).is_none_or(|doc| {
-            doc.upload_after.is_none()
+            !doc.disk_check.manual && doc.upload_after.is_none()
                 && !matches!(&doc.buffer, Buffer::Text { edit, .. } if edit.is_composing())
         })
     }
@@ -679,9 +742,321 @@ impl Editor {
         self.docs.get(&id).is_some_and(Document::dirty)
     }
 
+    #[cfg(all(test, debug_assertions))]
     pub(super) fn tab_count(&self) -> usize {
         self.tabs.len()
     }
+}
+
+const EXTERNAL_POLL_INTERVAL: Duration = Duration::from_millis(2500);
+
+enum ExternalCheckOutcome {
+    TouchOnly(Option<file::DiskStamp>),
+    Changed(Option<file::DiskStamp>, Result<file::Loaded, String>),
+}
+
+/// Marks visible local text tabs for an immediate metadata check when the window regains focus.
+pub(in crate::ui) fn window_focused(root: &mut Root, tx: &mut Tx) {
+    let mut any = false;
+    for doc in root.ui.editor.docs.values_mut() {
+        if doc.visible
+            && !doc.scratch
+            && doc.artifact.is_none()
+            && !doc.saving
+            && matches!(doc.buffer, Buffer::Text { .. })
+        {
+            doc.external_dirty_check = true;
+            any = true;
+        }
+    }
+    if any {
+        tx.request_poll();
+    }
+}
+
+pub(super) fn reload_from_disk(root: &mut Root, id: u64, force: bool, tx: &mut Tx) {
+    let Some(handle) = root.ui.handle.clone() else {
+        return;
+    };
+    let Some(doc) = root.ui.editor.docs.get_mut(&id) else {
+        return;
+    };
+    if doc.scratch || doc.artifact.is_some() || doc.saving || doc.disk_check.manual {
+        return;
+    }
+    // Manual check/reload supersedes any previous banner dismissal.
+    doc.dismissed_external_stamp = None;
+    let Buffer::Text { edit, source, .. } = &doc.buffer else {
+        return;
+    };
+    if force && edit.is_composing() {
+        root.app.toast(ToastKind::Info, "请先确认正在输入的文字，再重新加载。");
+        return;
+    }
+    let path = doc.path.clone();
+    let expected_revision = doc.revision;
+    let prev_source = source.clone();
+    doc.disk_check.generation = doc.disk_check.generation.wrapping_add(1);
+    let generation = doc.disk_check.generation;
+    doc.disk_check.manual = true;
+    if rune::task::spawn("openo1-reload-document", move || {
+        let observed_stamp = file::Source::read_disk_stamp(&path);
+        let loaded = file::load(&path);
+        let outcome = match loaded {
+            Ok(file::Loaded::Text(next_source, _)) if !force && prev_source.matches_loaded(&next_source) => {
+                ExternalCheckOutcome::TouchOnly(next_source.disk_stamp().cloned())
+            }
+            other => ExternalCheckOutcome::Changed(observed_stamp, other),
+        };
+        handle.update(move |root, tx| {
+            let Some(doc) = root.ui.editor.docs.get_mut(&id) else { return };
+            if doc.disk_check.generation != generation { return; }
+            doc.disk_check.manual = false;
+            apply_external_check(root, id, expected_revision, force, outcome);
+            tx.request_poll();
+        });
+    })
+    .is_err()
+    {
+        doc.disk_check.manual = false;
+        root.app.toast(ToastKind::Warning, "无法启动文件重载任务。");
+    } else {
+        tx.request_poll();
+    }
+}
+
+fn apply_external_check(
+    root: &mut Root,
+    id: u64,
+    expected_revision: u64,
+    force: bool,
+    outcome: ExternalCheckOutcome,
+) {
+    let Some(doc) = root.ui.editor.docs.get_mut(&id) else {
+        return;
+    };
+    if doc.scratch || doc.artifact.is_some() || doc.saving {
+        return;
+    }
+    if doc.revision != expected_revision && (force || matches!(&outcome, ExternalCheckOutcome::TouchOnly(_))) {
+        doc.external_dirty_check = true;
+        return;
+    }
+    match outcome {
+        ExternalCheckOutcome::TouchOnly(stamp) => {
+            if let Buffer::Text { source, .. } = &mut doc.buffer {
+                source.set_stamp(stamp);
+            }
+            doc.external_pending_stamp = None;
+            doc.dismissed_external_stamp = None;
+            if force {
+                doc.external_change = false;
+            }
+        }
+        ExternalCheckOutcome::Changed(observed_stamp, Ok(file::Loaded::Text(next_source, next_text))) => {
+            let is_composing =
+                matches!(&doc.buffer, Buffer::Text { edit, .. } if edit.is_composing());
+            let can_replace = if force {
+                !is_composing
+            } else {
+                !doc.dirty() && doc.revision == expected_revision
+            };
+            if !can_replace {
+                let effective_stamp = next_source.disk_stamp().cloned().or(observed_stamp);
+                if !force && doc.dismissed_external_stamp.as_ref() == Some(&effective_stamp) {
+                    return;
+                }
+                doc.external_pending_stamp = Some(effective_stamp);
+                doc.external_change = true;
+                return;
+            }
+            let saved: Arc<str> = next_text.as_str().into();
+            if let Buffer::Text {
+                edit,
+                saved: old_saved,
+                source,
+            } = &mut doc.buffer
+            {
+                let prev_anchor = edit.anchor;
+                let prev_focus = edit.focus;
+                let prev_focused = edit.focused;
+                let mut next_edit = TextEdit::new(next_text);
+                let new_anchor = next_edit
+                    .text
+                    .floor_char_boundary(prev_anchor.min(next_edit.text.len()));
+                let new_focus = next_edit
+                    .text
+                    .floor_char_boundary(prev_focus.min(next_edit.text.len()));
+                next_edit.set_selection(new_anchor, new_focus);
+                next_edit.focused = prev_focused;
+                *edit = next_edit;
+                *old_saved = saved;
+                *source = next_source;
+            } else {
+                return;
+            }
+            let name = doc.name();
+            doc.modified = false;
+            doc.external_change = false;
+            doc.external_pending_stamp = None;
+            doc.dismissed_external_stamp = None;
+            doc.error = None;
+            doc.revision = doc.revision.wrapping_add(1);
+            doc.update_caret();
+            if !doc.temporary {
+                doc.backup.schedule(true);
+            }
+            root.ui.editor.drafts.closed.retain(|prev| *prev != id);
+            if root.ui.editor.active == Some(id) {
+                root.ui.editor.proposal = None;
+            }
+            if refresh_attachment(&mut root.app, id, doc, None) {
+                adapter::persist_attachment(root, id);
+            }
+            root.app.toast(
+                ToastKind::Info,
+                if force {
+                    format!("已重新加载 {name}")
+                } else {
+                    format!("已随磁盘更新重载 {name}")
+                },
+            );
+        }
+        ExternalCheckOutcome::Changed(observed_stamp, Ok(file::Loaded::Image(_, _))) => {
+            if !force && doc.dismissed_external_stamp.as_ref() == Some(&observed_stamp) {
+                return;
+            }
+            doc.external_pending_stamp = Some(observed_stamp);
+            doc.external_change = true;
+        }
+        ExternalCheckOutcome::Changed(observed_stamp, Err(err)) => {
+            if doc.dirty() {
+                if !force && doc.dismissed_external_stamp.as_ref() == Some(&observed_stamp) {
+                    return;
+                }
+                doc.external_pending_stamp = Some(observed_stamp);
+                doc.external_change = true;
+            } else if force {
+                root.app
+                    .toast(ToastKind::Warning, format!("无法重新加载：{err}"));
+            } else {
+                doc.error = Some(format!("原文件已变化或无法读取：{err}"));
+            }
+        }
+    }
+}
+
+fn pump_external_checks(root: &mut Root, tx: &mut Tx) -> bool {
+    let Some(handle) = root.ui.handle.clone() else {
+        return false;
+    };
+    let now = Instant::now();
+    let epoch = root.app.disk_change_epoch;
+    let editor_visible = !root.app.prefs.right_collapsed
+        && root.app.nav.right_tab == RightTab::Editor
+        && root.ui.editor.space == Space::Edit;
+
+    let ed = &mut root.ui.editor;
+    let epoch_bumped = epoch != ed.seen_disk_change_epoch;
+    if epoch_bumped {
+        ed.seen_disk_change_epoch = epoch;
+        for doc in ed.docs.values_mut() {
+            if doc.visible
+                && !doc.scratch
+                && doc.artifact.is_none()
+                && !doc.saving
+                && matches!(doc.buffer, Buffer::Text { .. })
+            {
+                doc.external_dirty_check = true;
+                // Tool completions / turn ends bypass the mtime+size shortcut so
+                // same-tick, same-length writes are never missed.
+                doc.external_bypass_stamp = true;
+            }
+        }
+    }
+
+    let due_periodic = editor_visible
+        && ed.next_external_poll.is_none_or(|due| due <= now);
+    if due_periodic {
+        ed.next_external_poll = Some(now + EXTERNAL_POLL_INTERVAL);
+        for doc in ed.docs.values_mut() {
+            if doc.visible
+                && !doc.scratch
+                && doc.artifact.is_none()
+                && !doc.saving
+                && matches!(doc.buffer, Buffer::Text { .. })
+            {
+                doc.external_dirty_check = true;
+            }
+        }
+    }
+
+    if editor_visible
+        && let Some(due) = ed.next_external_poll
+        && due > now
+    {
+        tx.wake_after(due - now);
+    }
+
+    if ed.external_checking {
+        return false;
+    }
+
+    let mut targets = Vec::new();
+    for (&id, doc) in &mut ed.docs {
+        if !doc.external_dirty_check {
+            continue;
+        }
+        doc.external_dirty_check = false;
+        let bypass_stamp = std::mem::take(&mut doc.external_bypass_stamp);
+        if !doc.visible || doc.scratch || doc.artifact.is_some() || doc.saving || doc.disk_check.manual {
+            continue;
+        }
+        if let Buffer::Text { source, .. } = &doc.buffer {
+            targets.push((id, doc.path.clone(), doc.revision, doc.disk_check.generation, source.clone(), bypass_stamp));
+        }
+    }
+    if targets.is_empty() {
+        return false;
+    }
+
+    ed.external_checking = true;
+    let spawned = rune::task::spawn("openo1-check-external", move || {
+        let mut results = Vec::new();
+        for (id, path, revision, generation, prev_source, bypass_stamp) in targets {
+            let current_stamp = file::Source::read_disk_stamp(&path);
+            let stamp_matches = !bypass_stamp
+                && current_stamp.is_some()
+                && prev_source.disk_stamp().is_some()
+                && current_stamp.as_ref() == prev_source.disk_stamp();
+            if stamp_matches {
+                continue;
+            }
+            let outcome = match file::load(&path) {
+                Ok(file::Loaded::Text(next_source, _))
+                    if prev_source.matches_loaded(&next_source) =>
+                {
+                    ExternalCheckOutcome::TouchOnly(next_source.disk_stamp().cloned())
+                }
+                other => ExternalCheckOutcome::Changed(current_stamp, other),
+            };
+            results.push((id, revision, generation, outcome));
+        }
+        handle.update(move |root, tx| {
+            root.ui.editor.external_checking = false;
+            for (id, revision, generation, outcome) in results {
+                if root.ui.editor.docs.get(&id).is_some_and(|doc| doc.disk_check.generation == generation) {
+                    apply_external_check(root, id, revision, false, outcome);
+                }
+            }
+            tx.request_poll();
+        });
+    });
+    if spawned.is_err() {
+        root.ui.editor.external_checking = false;
+        return false;
+    }
+    true
 }
 
 fn changed(root: &mut Root, id: u64, tx: &mut Tx) {
@@ -702,25 +1077,75 @@ fn changed(root: &mut Root, id: u64, tx: &mut Tx) {
     if let Buffer::Text { edit, saved, .. } = &doc.buffer {
         doc.modified = edit.text != saved.as_ref();
     }
-    if root.app.works.injections.invalidate_file(id) {
-        root.app.toast(ToastKind::Info, "文件已修改，已取消旧版本的全文选择。上传完成后可重新添加。");
+    if refresh_attachment(&mut root.app, id, doc, Some(tx)) {
+        adapter::persist_attachment(root, id);
     }
-    if let Some(slot) = root.app.attachment_mut(id) {
-        slot.uploading = true;
-        slot.artifact_id = None;
-        // Invalidate the submitted inline snapshot immediately. An acceptance
-        // arriving during the debounce must leave this newly edited draft alone.
-        slot.inline_text = None;
-        slot.error = None;
+}
+
+fn refresh_attachment(
+    app: &mut crate::app::AppState,
+    id: u64,
+    doc: &mut Document,
+    tx: Option<&mut Tx>,
+) -> bool {
+    if app.works.injections.invalidate_file(id) {
+        app.toast(ToastKind::Info, "文件已修改，已取消旧版本的全文选择。上传完成后可重新添加。");
+    }
+    let Some(slot) = app.attachment_mut(id) else { return false };
+    let Buffer::Text { edit, saved, .. } = &doc.buffer else { return false };
+    slot.uploading = true;
+    let invalidated = slot.artifact_id.take().is_some();
+    slot.inline_text = None;
+    slot.error = None;
+    slot.byte_len = edit.text.len() as u64;
+    doc.upload_after = None;
+    if let Some(tx) = tx {
         let delay = Duration::from_millis(if doc.temporary { 120 } else { 450 });
         doc.upload_after = Some(Instant::now() + delay);
         tx.wake_after(delay);
         tx.request_poll();
+    } else if doc.temporary {
+        slot.inline_text = Some(Arc::clone(saved));
+        slot.uploading = false;
+    } else if !app.upload_queue.iter().any(|(queued, _)| *queued == id) {
+        app.upload_queue.push_back((id, doc.path.clone()));
+    }
+    invalidated && !doc.temporary
+}
+
+fn can_retry(doc: &Document) -> bool {
+    !doc.temporary && !doc.disk_check.manual
+        && matches!(doc.buffer, Buffer::Text { .. } | Buffer::Image(_) | Buffer::External(_))
+}
+
+fn retry_upload(root: &mut Root, id: u64, selection: Option<u64>) {
+    let Some(doc) = root.ui.editor.docs.get(&id).filter(|doc| can_retry(doc)) else { return };
+    let files = if let Some(selection) = selection {
+        if !root.app.injection_target(selection) { return; }
+        &root.app.works.injections.active.uploads[..]
+    } else if doc.work {
+        work_files(root)
+    } else {
+        &root.app.composer.attachments[..]
+    };
+    if !files.iter().any(|a| a.draft_id == id && !a.uploading && a.error.is_some()) {
+        return;
+    }
+    let Some(file) = root.app.attachment_mut(id) else { return };
+    file.error = None;
+    file.uploading = true;
+    if !root.app.upload_queue.iter().any(|(queued, _)| *queued == id) {
+        root.app.upload_queue.push_back((id, doc.path.clone()));
     }
 }
 
 pub(super) fn poll(root: &mut Root, tx: &mut Tx) -> bool {
     let mut changed = pump_reads(root);
+    if root.ui.editor.space == Space::Swarm && !has_swarm(root) {
+        root.ui.editor.space = Space::Edit;
+        changed = true;
+    }
+    changed |= pump_external_checks(root, tx);
     changed |= panels::poll(root, tx);
     changed |= collaboration::retire_stale(root);
     changed |= explorer::poll(root, tx);
@@ -910,7 +1335,7 @@ fn save(root: &mut Root, id: u64, copy_to: Option<PathBuf>) {
     let Some(doc) = root.ui.editor.docs.get_mut(&id) else {
         return;
     };
-    if doc.saving || ((doc.scratch || !doc.dirty()) && copy_to.is_none()) {
+    if doc.saving || doc.disk_check.manual || ((doc.scratch || !doc.dirty()) && copy_to.is_none()) {
         return;
     }
     let Buffer::Text { edit, source, .. } = &doc.buffer else {
@@ -924,6 +1349,7 @@ fn save(root: &mut Root, id: u64, copy_to: Option<PathBuf>) {
     let text = edit.text.clone();
     let copy = copy_to.is_some();
     let path = copy_to.unwrap_or_else(|| doc.path.clone());
+    doc.disk_check.generation = doc.disk_check.generation.wrapping_add(1);
     doc.saving = true;
     doc.error = None;
     if rune::task::spawn("openo1-save-document", move || {
@@ -933,6 +1359,7 @@ fn save(root: &mut Root, id: u64, copy_to: Option<PathBuf>) {
                 return;
             };
             doc.saving = false;
+            let next_doc_path = path.clone();
             match result {
                 Ok(next) => {
                     if let Buffer::Text {
@@ -945,9 +1372,13 @@ fn save(root: &mut Root, id: u64, copy_to: Option<PathBuf>) {
                         *source = next;
                         *saved = text.into();
                     }
-                    doc.path = path;
+                    doc.path = next_doc_path;
                     doc.scratch = false;
                     doc.artifact = None;
+                    doc.external_change = false;
+                    doc.external_pending_stamp = None;
+                    doc.dismissed_external_stamp = None;
+                    doc.error = None;
                     if !doc.temporary {
                         doc.backup.schedule(true);
                         doc.backup.error = false;
@@ -998,9 +1429,7 @@ pub(super) fn ready(root: &Root, files: &[AttachmentDraft]) -> bool {
                     .artifact_id
                     .as_deref()
                     .is_some_and(|id| !id.trim().is_empty()))
-            && !root.ui.editor.docs.get(&file.draft_id).is_some_and(
-                |doc| matches!(&doc.buffer, Buffer::Text { edit, .. } if edit.is_composing()),
-            )
+            && root.ui.editor.settled(file.draft_id)
     })
 }
 
@@ -1016,7 +1445,18 @@ pub(super) fn work_spec(root: &Root) -> Option<WorkDispatchSpec> {
 }
 
 pub(super) fn choose_work_files(root: &mut Root, tx: &mut Tx) {
-    let owner = workspace::Owner::new(root);
+    if root.app.nav.screen == Screen::Work {
+        pick_work_files(root, tx, workspace::Owner::new(root));
+    }
+}
+
+pub(super) fn choose_injection_files(root: &mut Root, selection: u64, tx: &mut Tx) {
+    if let Some(owner) = workspace::Owner::injection(root, selection) {
+        pick_work_files(root, tx, owner);
+    }
+}
+
+fn pick_work_files(root: &mut Root, tx: &mut Tx, owner: workspace::Owner) {
     let daemon = root.app.conn.daemon_generation;
     tx.open_files(
         rune::FileDialogOptions {
@@ -1024,12 +1464,8 @@ pub(super) fn choose_work_files(root: &mut Root, tx: &mut Tx) {
             ..Default::default()
         },
         move |root: &mut Root, result, _| match result {
-            Ok(Some(paths))
-                if root.app.nav.screen == Screen::Work
-                    && owner.matches(root)
-                    && root.app.conn.daemon_generation == daemon =>
-            {
-                adapter::attach_files(root, &paths)
+            Ok(Some(paths)) if owner.matches(root) && root.app.conn.daemon_generation == daemon => {
+                owner.attach(root, &paths)
             }
             Ok(Some(_)) => root
                 .app
@@ -1184,4 +1620,217 @@ fn editor_drop_opens_real_buffer_and_isolates_work_and_temporary_chat() {
         .unwrap()
         .join()
         .unwrap_or_else(|err| std::panic::resume_unwind(err));
+}
+
+#[cfg(test)]
+pub(super) fn reload_test_text(root: &mut Root, id: u64, text: &str) {
+    let load = |s: &str| Ok(file::Loaded::Text(file::Source::scratch(), s.into()));
+    loaded_file(root, id, load("初版"));
+    apply_external_check(root, id, 0, false, ExternalCheckOutcome::Changed(None, load(text)));
+}
+
+#[cfg(test)]
+#[test]
+fn reloaded_attachment_replaces_ready_snapshot_and_revokes_work_selection() {
+    use crate::app::work::injection::SelectedFile;
+
+    let mut root = Root::new();
+    let id = root.app.next_operation();
+    let mut file = AttachmentDraft {
+        draft_id: id, name: "集合计划.txt".into(), mime: "text/plain".into(),
+        artifact_id: Some("old".into()), inline_text: None, byte_len: 6,
+        width: None, height: None, uploading: false, error: None,
+    };
+    let path = PathBuf::from(&file.name);
+    register(&mut root, id, path.clone(), false, false);
+    let load = |s: &str| Ok(file::Loaded::Text(file::Source::scratch(), s.into()));
+    loaded_file(&mut root, id, load("北门"));
+    root.app.works.injections.active.files.push(SelectedFile {
+        draft_id: id, selection_id: 9, artifact_id: "old".into(),
+        name: file.name.clone(), byte_len: file.byte_len,
+    });
+    root.app.composer.attachments.push(file.clone());
+    let change = |s| ExternalCheckOutcome::Changed(None, load(s));
+    apply_external_check(&mut root, id, 0, false, change("南门"));
+    assert!(!ready(&root, &root.app.composer.attachments));
+    assert!(root.app.composer.attachments[0].artifact_id.is_none());
+    assert!(root.app.works.injections.active.files.is_empty());
+    assert_eq!(root.app.upload_queue.len(), 1);
+    let (rev, pending) = root.ui.editor.payload(id).unwrap();
+    assert_eq!(pending.bytes(), "南门".as_bytes());
+    apply_external_check(&mut root, id, rev, false, change("改在东门"));
+    assert!(!root.ui.editor.current(id, rev));
+    assert_eq!(root.app.upload_queue.len(), 1);
+    assert_eq!(root.app.composer.attachments[0].byte_len, "改在东门".len() as u64);
+    assert_eq!(pending.bytes(), "南门".as_bytes());
+    root.app.upload_queue.clear();
+    crate::app::apply::upload(&mut root.app, id, Err(crate::api::ApiError::Invalid("失败".into())));
+    assert!(!ready(&root, &root.app.composer.attachments));
+    retry_upload(&mut root, id, None);
+    retry_upload(&mut root, id, None);
+    assert_eq!(root.app.upload_queue.len(), 1);
+    assert!(root.app.pending_attachment(id).unwrap().error.is_none());
+    apply_external_check(&mut root, id, rev, true, change("过期重载"));
+    assert_eq!(root.ui.editor.payload(id).unwrap().1.bytes(), "改在东门".as_bytes());
+
+    let id = root.app.next_operation();
+    file.draft_id = id;
+    file.artifact_id = None;
+    file.inline_text = Some("北门".into());
+    root.app.composer.attachments = vec![file];
+    root.app.upload_queue.clear();
+    register(&mut root, id, path, false, true);
+    loaded_file(&mut root, id, load("北门"));
+    apply_external_check(&mut root, id, 0, false, change("南门"));
+    assert_eq!(root.app.composer.attachments[0].inline_text.as_deref(), Some("南门"));
+    assert!(ready(&root, &root.app.composer.attachments));
+    assert!(root.app.upload_queue.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn external_disk_change_auto_reloads_clean_and_protects_dirty_buffers() {
+    let dir = std::env::temp_dir().join(format!("openo1-ext-{}", crate::api::client::idempotency_key()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("note.md");
+    std::fs::write(&path, "第一行很长很长\n第二行很长很长\n第三行").unwrap();
+
+    let mut root = Root::new();
+    let id = 1u64;
+    register(&mut root, id, path.clone(), false, false);
+    loaded_file(&mut root, id, file::load(&path));
+    let initial_rev = root.ui.editor.docs.get(&id).unwrap().revision;
+    if let Buffer::Text { edit, .. } = &mut root.ui.editor.docs.get_mut(&id).unwrap().buffer {
+        let end = edit.text.len();
+        edit.set_selection(end, end);
+        edit.focused = true;
+    }
+
+    // 1. Clean buffer auto-reloads, preserves keyboard focus, and clamps caret safely when the file shrinks.
+    std::fs::write(&path, "短").unwrap();
+    let stamp1 = file::Source::read_disk_stamp(&path);
+    let reloaded = file::load(&path).unwrap();
+    apply_external_check(&mut root, id, initial_rev, false, ExternalCheckOutcome::Changed(stamp1, Ok(reloaded)));
+    let doc = root.ui.editor.docs.get(&id).unwrap();
+    assert!(!doc.external_change);
+    assert!(!doc.dirty());
+    let Buffer::Text { edit, saved, source } = &doc.buffer else { panic!() };
+    assert_eq!(edit.text, "短");
+    assert_eq!(saved.as_ref(), "短");
+    assert_eq!(edit.focus, "短".len());
+    assert!(edit.focused);
+    let saved_rev = doc.revision;
+    assert_ne!(saved_rev, initial_rev);
+    // Baseline source matches the new file so a subsequent save succeeds.
+    assert!(source.clone().save(&path, "短+", false).is_ok());
+
+    // 2. Touch-only updates stamp without triggering external_change.
+    let loaded_same = file::load(&path).unwrap();
+    let file::Loaded::Text(touch_src, _) = loaded_same else { panic!() };
+    apply_external_check(
+        &mut root,
+        id,
+        saved_rev,
+        false,
+        ExternalCheckOutcome::TouchOnly(touch_src.disk_stamp().cloned()),
+    );
+    assert!(!root.ui.editor.docs.get(&id).unwrap().external_change);
+
+    // 3. Stale revision (user started typing while worker read disk) refuses silent overwrite.
+    std::fs::write(&path, "外部更新A").unwrap();
+    let stamp_a = file::Source::read_disk_stamp(&path);
+    apply_external_check(
+        &mut root,
+        id,
+        saved_rev.wrapping_sub(1),
+        false,
+        ExternalCheckOutcome::Changed(stamp_a, Ok(file::load(&path).unwrap())),
+    );
+    assert!(root.ui.editor.docs.get(&id).unwrap().external_change);
+
+    // 4. Dirty buffer never gets overwritten silently.
+    {
+        let doc = root.ui.editor.docs.get_mut(&id).unwrap();
+        doc.modified = true;
+        doc.external_change = false;
+        doc.external_pending_stamp = None;
+        doc.dismissed_external_stamp = None;
+        if let Buffer::Text { edit, .. } = &mut doc.buffer {
+            *edit = TextEdit::new("用户未保存编辑");
+        }
+    }
+    let dirty_rev = root.ui.editor.docs.get(&id).unwrap().revision;
+    std::fs::write(&path, "外部更新B").unwrap();
+    let stamp_b = file::Source::read_disk_stamp(&path);
+    apply_external_check(
+        &mut root,
+        id,
+        dirty_rev,
+        false,
+        ExternalCheckOutcome::Changed(stamp_b.clone(), Ok(file::load(&path).unwrap())),
+    );
+    let doc = root.ui.editor.docs.get(&id).unwrap();
+    assert!(doc.external_change);
+    assert!(doc.dirty());
+    let Buffer::Text { edit, .. } = &doc.buffer else { panic!() };
+    assert_eq!(edit.text, "用户未保存编辑");
+
+    // 4b. Dismissing the banner via「继续编辑」suppresses re-alerting for the same stamp,
+    //     while a subsequent external change re-raises the banner.
+    {
+        let doc = root.ui.editor.docs.get_mut(&id).unwrap();
+        doc.external_change = false;
+        doc.dismissed_external_stamp = doc.external_pending_stamp.clone();
+    }
+    apply_external_check(
+        &mut root,
+        id,
+        dirty_rev,
+        false,
+        ExternalCheckOutcome::Changed(stamp_b, Ok(file::load(&path).unwrap())),
+    );
+    assert!(!root.ui.editor.docs.get(&id).unwrap().external_change);
+    std::fs::write(&path, "外部更新B2 — 更长").unwrap();
+    let stamp_b2 = file::Source::read_disk_stamp(&path);
+    apply_external_check(
+        &mut root,
+        id,
+        dirty_rev,
+        false,
+        ExternalCheckOutcome::Changed(stamp_b2.clone(), Ok(file::load(&path).unwrap())),
+    );
+    assert!(root.ui.editor.docs.get(&id).unwrap().external_change);
+
+    // 5. Explicit force reload replaces buffer, clears dirty, external_change & dismissal.
+    apply_external_check(
+        &mut root,
+        id,
+        dirty_rev,
+        true,
+        ExternalCheckOutcome::Changed(stamp_b2, Ok(file::load(&path).unwrap())),
+    );
+    let doc = root.ui.editor.docs.get(&id).unwrap();
+    assert!(!doc.external_change);
+    assert!(doc.dismissed_external_stamp.is_none());
+    assert!(!doc.dirty());
+    let Buffer::Text { edit, saved, .. } = &doc.buffer else { panic!() };
+    assert_eq!(edit.text, "外部更新B2 — 更长");
+    assert_eq!(saved.as_ref(), "外部更新B2 — 更长");
+
+    // 6. Active IME composition protects even a non-dirty buffer.
+    if let Buffer::Text { edit, .. } = &mut root.ui.editor.docs.get_mut(&id).unwrap().buffer {
+        let _ = edit.ime(&rune::Ime::Preedit("zhong".into(), None, vec![]));
+    }
+    let ime_rev = root.ui.editor.docs.get(&id).unwrap().revision;
+    std::fs::write(&path, "外部更新C").unwrap();
+    let stamp_c = file::Source::read_disk_stamp(&path);
+    apply_external_check(
+        &mut root,
+        id,
+        ime_rev,
+        true,
+        ExternalCheckOutcome::Changed(stamp_c, Ok(file::load(&path).unwrap())),
+    );
+    assert!(root.ui.editor.docs.get(&id).unwrap().external_change);
+    let _ = std::fs::remove_dir_all(&dir);
 }

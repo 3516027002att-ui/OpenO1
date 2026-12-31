@@ -108,6 +108,10 @@ pub fn build_router(state: DaemonState) -> Router {
             post(system::test_model_provider),
         )
         .route(
+            "/v1/models/providers/{id}/models/{*model_id}",
+            put(system::upsert_model_profile).delete(system::delete_model_profile),
+        )
+        .route(
             "/v1/models/bindings",
             get(system::list_model_bindings).put(system::put_model_bindings),
         )
@@ -150,6 +154,7 @@ pub fn build_router(state: DaemonState) -> Router {
                 .patch(chats::update_chat)
                 .delete(chats::delete_chat),
         )
+        .route("/v1/chats/{id}/fork", post(chats::fork_chat))
         .route("/v1/chats/{id}/tree", get(chats::get_chat_tree))
         .route("/v1/chats/{id}/outline", get(chats::get_chat_outline))
         .route("/v1/chats/{id}/nodes", get(chats::get_chat_nodes))
@@ -239,6 +244,7 @@ pub fn build_router(state: DaemonState) -> Router {
         .route("/v1/works/{id}/permissions", patch(works::set_work_permission))
         .route("/v1/works/{id}/commands", get(works::get_work_commands))
         .route("/v1/works/{id}/history", get(works::get_work_history))
+        .route("/v1/works/{id}/swarm", get(works::get_work_swarm))
         .route("/v1/works/{id}/cancel", post(works::cancel_work))
         .route("/v1/works/{id}/resume", post(works::resume_work))
         .route("/v1/works/{id}/inject", post(works::inject_work))

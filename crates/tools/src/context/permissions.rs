@@ -188,13 +188,14 @@ impl ToolContext {
         }
     }
 
-    /// Planning also applies to hosts without a mutable Work grant. Unknown
-    /// tools must opt in after review of their side effects.
-    pub fn permits_intent_tool(&self, name: &str) -> bool {
-        self.work_intent != Some(WorkIntent::Plan)
+    /// Single source of truth checking whether `name` is allowed under `intent`.
+    /// Unknown tools must opt in after review of their side effects.
+    pub fn permits_intent_tool_for(intent: Option<WorkIntent>, name: &str) -> bool {
+        intent != Some(WorkIntent::Plan)
             || matches!(
                 name,
                 "update_plan"
+                    | "request_tools"
                     | "ask_user"
                     | "show_in_panel"
                     | "read_file"
@@ -206,6 +207,7 @@ impl ToolContext {
                     | "memory_recall"
                     | "project_memory_recall"
                     | "inspect_work"
+                    | "read_attachment"
                     | "read_tool_output"
                     | "emit_milestone"
                     | "loop"
@@ -217,6 +219,12 @@ impl ToolContext {
                     | "desktop_list_windows"
                     | "desktop_ui_tree"
             )
+    }
+
+    /// Planning also applies to hosts without a mutable Work grant. Unknown
+    /// tools must opt in after review of their side effects.
+    pub fn permits_intent_tool(&self, name: &str) -> bool {
+        Self::permits_intent_tool_for(self.work_intent, name)
     }
 
     /// Filter both advertised specs and dispatch. A model can still emit a
@@ -237,7 +245,9 @@ impl ToolContext {
             return false;
         }
         match handler.name() {
-            "apply_patch" => !matches!(self.sandbox_policy, SandboxPolicy::ReadOnly),
+            "apply_patch" | "write_attachment" => {
+                !matches!(self.sandbox_policy, SandboxPolicy::ReadOnly)
+            }
             "web_fetch" | "web_search" => policy.allow_web_read,
             "browser_click" | "browser_type" => {
                 policy.permission_tier != PermissionTier::ReadOnly

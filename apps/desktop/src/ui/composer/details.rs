@@ -1,7 +1,7 @@
 //! Draft context is height-bounded independently of the editor and controls.
 use super::{INPUT, online};
 use crate::app::Command;
-use crate::ui::{Root, adapter, icons, motion, tokens, widgets};
+use crate::ui::{Root, adapter, editor, icons, motion, tokens, widgets};
 use rune::{El, ScrollSpec, SurfaceFit, Tx, col, el, row, text};
 
 pub(super) fn view(root: &Root, width: f32) -> Option<El> {
@@ -66,16 +66,13 @@ pub(super) fn view(root: &Root, width: f32) -> Option<El> {
                     .find(|n| n.id == parent)
                     .map(|n| crate::ui::inline_files::preview(root, &n.id, &n.preview_text))
             })
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(parent);
-        let mut strip = line(
-            "composer-fork",
-            &format!(
-                "从这里分叉 · {}",
-                preview.chars().take(48).collect::<String>()
-            ),
-        )
-        .help("新分支沿用会话的思考强度");
+            .filter(|s| !s.trim().is_empty());
+        let label = match preview {
+            Some(text) => format!("从这里分叉 · {}", text.chars().take(48).collect::<String>()),
+            None => "从所选消息分叉".to_owned(),
+        };
+        let mut strip = line("composer-fork", &label)
+            .help("新分支沿用会话的思考强度");
         if draft.sending.is_none() {
             strip = strip.child(action("取消分叉", adapter::cancel_fork));
         }
@@ -173,6 +170,23 @@ fn action(label: &str, f: impl Fn(&mut Root) + 'static) -> El {
         })
 }
 
+fn open_attachment(root: &mut Root, id: u64) {
+    let Some(file) = root.app.composer.attachments.iter().find(|file| file.draft_id == id) else {
+        return;
+    };
+    if root.ui.editor.contains(id) {
+        editor::show(root, id);
+    } else if let Some(artifact_id) = file.artifact_id.as_ref().filter(|key| key.starts_with("art_")) {
+        let request = editor::ArtifactOpenRequest {
+            artifact_id: artifact_id.clone(),
+            name: file.name.clone(),
+            mime_type: file.mime.clone(),
+            byte_len: file.byte_len,
+        };
+        editor::open_artifact(root, request);
+    }
+}
+
 fn attachments(root: &Root, width: f32) -> El {
     let t = tokens::tokens();
     let mut bar = row()
@@ -182,7 +196,11 @@ fn attachments(root: &Root, width: f32) -> El {
         .flex_wrap();
     for file in &root.app.composer.attachments {
         let id = file.draft_id;
-        let state = if file.uploading && (file.inline_text.is_some() || root.app.nav.temporary) {
+        let retry = crate::ui::editor::retry_button(root, file, None);
+        let reserve = if retry.is_some() { 142.0 } else { 80.0 };
+        let state = if root.ui.editor.updating(file) {
+            "正在更新".to_owned()
+        } else if file.uploading && (file.inline_text.is_some() || root.app.nav.temporary) {
             "准备中".to_owned()
         } else if file.uploading {
             if online(root) {
@@ -199,14 +217,31 @@ fn attachments(root: &Root, width: f32) -> El {
         } else {
             tokens::human_bytes(file.byte_len)
         };
-        let label = format!("{} · {}", file.name, state);
+        let local = root.ui.editor.contains(id);
+        let managed = file.artifact_id.as_deref().is_some_and(|key| key.starts_with("art_"));
+        let label = if !local && !managed && file.artifact_id.is_some() {
+            format!("{} · 本地引用 · {state}", file.name)
+        } else {
+            format!("{} · {state}", file.name)
+        };
+        let target = if local || managed {
+            row()
+                .key(format!("composer-open-{id}"))
+                .role("button")
+                .label(format!("打开 {label}"))
+                .focusable(true)
+                .press_on_return()
+                .on_press(move |root: &mut Root| open_attachment(root, id))
+        } else {
+            row()
+        };
         let icon = if let Some(image) = file
             .artifact_id
             .as_ref()
             .and_then(|key| root.ui.previews.get(key))
         {
             el().size(26.0, 26.0)
-                .radius(6.0)
+                .radius(tokens::RADIUS_SM)
                 .pixels_fit(image.pixels(), SurfaceFit::Fit)
         } else {
             icons::icon("file", 16.0, t.text_secondary)
@@ -226,13 +261,9 @@ fn attachments(root: &Root, width: f32) -> El {
                     t.sidebar_bg
                 })
                 .child(
-                    row()
+                    target
                         .items_center()
                         .gap(5.0)
-                        .role("button")
-                        .label(format!("打开 {}", file.name))
-                        .focusable(root.ui.editor.contains(id))
-                        .on_press(move |root: &mut Root| crate::ui::editor::show(root, id))
                         .child(icon)
                         .child(
                             text(&label)
@@ -242,16 +273,17 @@ fn attachments(root: &Root, width: f32) -> El {
                                 } else {
                                     t.text_secondary
                                 })
-                                .max_w((width.min(304.0) - 80.0).max(30.0))
+                                .max_w((width.min(304.0) - reserve).max(30.0))
                                 .truncate_middle()
                                 .help_when_truncated(label),
                         ),
                 )
+                .children(retry)
                 .child(icons::button("x", "移除附件", move |r| {
                     r.app.composer.attachments.retain(|a| a.draft_id != id);
                     r.app.upload_queue.retain(|(queued, _)| *queued != id);
                     crate::ui::adapter::persist_composer_draft_immediate(r);
-                })),
+                }).key(format!("composer-remove-file-{id}"))),
         );
     }
     bar

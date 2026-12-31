@@ -285,6 +285,7 @@ pub struct WorkerDispatchSpec {
 const WORKER_SCOPE_PREFIX: &str = "boost-worker:";
 
 struct ManagedWorker {
+    member: Option<std::sync::Weak<crate::swarm::Member>>,
     scope_id: Arc<str>,
     snapshot: Arc<StdMutex<WorkerSnapshot>>,
     cancel: CancellationToken,
@@ -305,6 +306,7 @@ struct WorkerCompletion {
     snapshot: Arc<StdMutex<WorkerSnapshot>>,
     phase: String,
     boost_round: Option<usize>,
+    swarm: bool,
     broker: Arc<ApprovalBroker>,
     client_tx: mpsc::UnboundedSender<Event>,
     event_tx: mpsc::UnboundedSender<SupervisorEvent>,
@@ -355,6 +357,7 @@ impl Drop for WorkerCompletion {
                 phase: std::mem::take(&mut self.phase),
                 summary: match self.boost_round {
                     Some(round) => Some(format!("{} · 第 {round} 轮", archetype.as_str())),
+                    None if self.swarm => None,
                     None => outcome.last_agent_message.clone(),
                 },
             },
@@ -402,6 +405,7 @@ impl FinalDisplay {
 }
 
 pub struct ReceiptTurnHook {
+    member: Option<Arc<crate::swarm::Member>>,
     work_intent: Option<openo1_protocol::WorkIntent>,
     final_display: Option<FinalDisplay>,
     run_id: String,
@@ -492,7 +496,7 @@ impl TurnHook for ReceiptTurnHook {
         }
     }
 
-    async fn before_model_step(&self, _step: usize, req: &mut ModelRequest) {
+    async fn before_model_step(&self, step: usize, req: &mut ModelRequest) {
         if let Some(limits) = &self.limits
             && !matches!(self.budget_mode, BudgetMode::Unlimited)
         {
@@ -525,7 +529,26 @@ impl TurnHook for ReceiptTurnHook {
         let mut was_paused = false;
         {
             let mut pause_rx = self.pause_rx.lock().await;
-            while *pause_rx.borrow() {
+            if let Some(member) = &self.member {
+                was_paused = member.suspended.load(Ordering::Acquire) || *pause_rx.borrow();
+                let inbox = match member.before(&mut pause_rx, &self.cancel, step == 0).await {
+                    Ok(items) => items,
+                    Err(error) => {
+                        if !self.cancel.is_cancelled() {
+                            member.fail(error);
+                        }
+                        return;
+                    }
+                };
+                if !inbox.is_empty() && let Some(history) = &self.specialist_history {
+                    let mut history = history.lock().await;
+                    for item in &inbox {
+                        history.record_item(item.clone());
+                    }
+                }
+                req.input.extend(inbox);
+            }
+            while self.member.is_none() && *pause_rx.borrow() {
                 if !was_paused {
                     was_paused = true;
                     {
@@ -544,7 +567,7 @@ impl TurnHook for ReceiptTurnHook {
                             archetype: self.archetype.as_str().to_string(),
                             status: WorkerStatus::Paused.as_str().to_string(),
                             phase: self.phase.clone(),
-                            summary: Some("paused by WorkerControl".to_string()),
+                            summary: Some("已暂停".to_string()),
                         },
                     });
                 }
@@ -594,7 +617,7 @@ impl TurnHook for ReceiptTurnHook {
             }
             snap.steering_messages_applied += applied;
         }
-        if was_paused {
+        if was_paused && self.member.is_none() {
             let _ = self.client_event_tx.send(Event {
                 id: self.run_id.clone(),
                 msg: EventMsg::WorkerLifecycle {
@@ -603,7 +626,7 @@ impl TurnHook for ReceiptTurnHook {
                     archetype: self.archetype.as_str().to_string(),
                     status: WorkerStatus::Running.as_str().to_string(),
                     phase: self.phase.clone(),
-                    summary: Some("resumed by WorkerControl".to_string()),
+                    summary: Some("已继续".to_string()),
                 },
             });
         }
@@ -618,6 +641,9 @@ impl TurnHook for ReceiptTurnHook {
     }
 
     async fn on_model_response(&self, _step: usize, resp: &ModelResponse) {
+        if let Some(member) = &self.member {
+            member.responded().await;
+        }
         // A queued message is acknowledged only after its request got a response.
         let delivered = self.pending_steering.swap(0, Ordering::Relaxed);
         if delivered > 0 {
@@ -742,6 +768,7 @@ impl TurnHook for ReceiptTurnHook {
 }
 
 pub struct SubagentSupervisor {
+    pub(super) swarm: Option<Arc<crate::swarm::Runtime>>,
     pub(super) interactive_tools: openo1_tools::ToolRegistry,
     pub(super) workflow_tool: Option<Arc<dyn openo1_tools::ToolHandler>>,
     pub(super) wf_usage_acc: Arc<std::sync::Mutex<(openo1_protocol::TokenUsage, usize)>>,
@@ -815,6 +842,7 @@ impl SubagentSupervisor {
             project_instructions: None,
             work_intent: None,
             interactive_tools: Default::default(),
+            swarm: None,
             workflow_tool: None,
             wf_usage_acc: Arc::new(std::sync::Mutex::new((openo1_protocol::TokenUsage::default(), 0))),
             valid_receipt_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
@@ -923,10 +951,21 @@ impl SubagentSupervisor {
             _ => (None, 0),
         };
         // Packets may include project memory, steering or unverified findings.
-        let public_objective = boost_round.map_or_else(
-            || spec.packet.objective.clone(),
-            |round| format!("{} · 第 {round} 轮", spec.packet.archetype.as_str()),
-        );
+        let public_objective = if self.swarm.is_some() {
+            match spec.packet.archetype {
+                WorkerArchetype::Planner => "制定分工",
+                WorkerArchetype::Investigator => "查找并核对资料",
+                WorkerArchetype::Implementer => "落实任务要求",
+                WorkerArchetype::Verifier | WorkerArchetype::AdversarialCritic => "独立核验结果",
+                WorkerArchetype::MathProver => "检查推导",
+                WorkerArchetype::Synthesizer => "汇总交付内容",
+            }
+            .to_owned()
+        } else if let Some(round) = boost_round {
+            format!("{} · 第 {round} 轮", spec.packet.archetype.as_str())
+        } else {
+            spec.packet.objective.clone()
+        };
         let snapshot = Arc::new(StdMutex::new(WorkerSnapshot {
             worker_id: worker_id.clone(),
             parent_id: self.run_id.clone(),
@@ -958,6 +997,9 @@ impl SubagentSupervisor {
             spec.phase,
             preference,
         );
+        let member = self.swarm.as_ref().map(|team| {
+            crate::swarm::Member::bind(team, &spec.packet, &resolved_model.model)
+        });
         let sampling_defaults = super::sampling::specialist_defaults(
             sampling_round,
             spec.packet.archetype,
@@ -1020,6 +1062,9 @@ impl SubagentSupervisor {
             registry.register(Arc::new(openo1_tools::handlers::PlanHandler));
             spec.packet.tool_scope.allowed_tools.insert("update_plan".into());
         }
+        if let Some(member) = &member {
+            member.register(&mut registry, &mut spec.packet.tool_scope);
+        }
         let mut instructions = self.prompt_assembler.assemble_view(
             (!nested).then_some(&spec.goal),
             &spec.packet,
@@ -1027,6 +1072,9 @@ impl SubagentSupervisor {
             specialist,
             Some(&registry),
         );
+        if let Some(member) = &member {
+            instructions.push_str(&member.instructions());
+        }
         if let Some(project) = &self.project_instructions {
             instructions.push_str("\n\n");
             instructions.push_str(project);
@@ -1077,6 +1125,7 @@ impl SubagentSupervisor {
             snapshot: Arc::clone(&snapshot),
             phase: spec.phase.as_str().to_string(),
             boost_round,
+            swarm: self.swarm.is_some(),
             broker: Arc::clone(&self.approval_broker),
             client_tx: self.client_event_tx.clone(),
             event_tx: self.event_tx.clone(),
@@ -1086,11 +1135,12 @@ impl SubagentSupervisor {
         // A new lease and approval scope are created every round. Only the
         // specialist's conversation survives, never its old tool authority.
         let history = Arc::new(Mutex::new(spec.initial_history.unwrap_or_default()));
-        let specialist_history = specialist.then(|| Arc::clone(&history));
+        let specialist_history = (specialist || member.is_some()).then(|| Arc::clone(&history));
         let plan_state = Arc::new(Mutex::new(saved_plan));
         let specialist_plan = (specialist && work_intent == Some(openo1_protocol::WorkIntent::Goal))
             .then(|| Arc::clone(&plan_state));
         let hook = Arc::new(ReceiptTurnHook {
+            member: member.clone(),
             work_intent,
             final_display,
             run_id: self.run_id.clone(),
@@ -1152,6 +1202,7 @@ impl SubagentSupervisor {
             sampling,
         });
 
+        let weak_member = member.as_ref().map(Arc::downgrade);
         let cancel_on_abort = worker_cancel.clone().drop_guard();
         let join_handle = tokio::spawn(async move {
             // Aborting the turn detaches this task. Keep completion alive
@@ -1312,6 +1363,9 @@ impl SubagentSupervisor {
             } else {
                 WorkerStatus::Failed
             };
+            if let Some(member) = member {
+                member.end(final_status == WorkerStatus::Completed, final_status == WorkerStatus::Cancelled).await;
+            }
             let _ = cancel_on_abort.disarm();
             let _ = completion.outcome.set((final_status, outcome));
         });
@@ -1321,6 +1375,7 @@ impl SubagentSupervisor {
         self.workers.insert(
             worker_id.clone(),
             ManagedWorker {
+                member: weak_member,
                 scope_id,
                 snapshot,
                 cancel: worker_cancel,
@@ -1418,6 +1473,11 @@ impl SubagentSupervisor {
             return (worker.scope_id.as_ref() == target && !self.workers.contains_key(target))
                 .then_some(worker);
         }
+        if self.swarm.is_some() {
+            return self.in_flight_workers.iter().filter_map(|id| self.workers.get(id))
+                .find(|worker| worker.member.as_ref().and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|member| member.name == target && member.can_control()));
+        }
         self.workers.get(target)
     }
 
@@ -1468,6 +1528,13 @@ impl SubagentSupervisor {
 
     pub fn steer(&self, worker_id: &str, guidance: String) -> bool {
         if let Some(w) = self.control_worker(worker_id) {
+            if let Some(runtime) = &self.swarm {
+                let Some(member) = w.member.as_ref().and_then(std::sync::Weak::upgrade) else {
+                    return false;
+                };
+                runtime.enqueue(Some(&member.name), None, guidance);
+                return true;
+            }
             w.steer_tx.send((guidance, false)).is_ok()
         } else {
             false
@@ -1563,6 +1630,10 @@ impl SubagentSupervisor {
         let now = now_epoch_ms();
         let timeout_ms = u64::try_from(self.watchdog_timeout.as_millis()).unwrap_or(u64::MAX);
         for (wid, worker) in &self.workers {
+            if worker.member.as_ref().and_then(std::sync::Weak::upgrade)
+                .is_some_and(|member| member.suspended.load(Ordering::Acquire)) {
+                continue;
+            }
             if worker.watchdog_notified.load(Ordering::SeqCst) {
                 continue;
             }

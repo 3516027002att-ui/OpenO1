@@ -12,7 +12,7 @@ mod callback_tests;
 mod previews;
 pub(crate) use previews::local_image;
 mod drafts;
-pub(in crate::ui) use drafts::persist_composer_draft_immediate;
+pub(in crate::ui) use drafts::{attach_injection_files, persist_attachment, persist_composer_draft_immediate};
 mod first_turn;
 pub(crate) use first_turn::{first_turn_has_file, temporary_blocker, temporary_memory_locked};
 
@@ -229,36 +229,30 @@ fn bootstrap(root: &mut Root) {
     }
     dispatch(root, Command::LoadProviders);
     dispatch(root, Command::LoadBindings);
-    if root.app.nav.screen == crate::app::Screen::Memory {
-        dispatch(root, Command::LoadMemories { layer: None, status: None });
+    if root.app.nav.screen == crate::app::Screen::Settings {
+        match root.app.nav.settings_tab {
+            crate::app::state::SettingsTab::Memory => {
+                dispatch(root, Command::LoadMemories { layer: None, status: None });
+            }
+            crate::app::state::SettingsTab::General => {
+                crate::ui::settings_view::refresh_max_agents(root);
+                crate::ui::settings_view::refresh_storage_policy(root);
+            }
+            crate::app::state::SettingsTab::Models | crate::app::state::SettingsTab::Shortcuts => {}
+        }
     } else if root.app.nav.screen == crate::app::Screen::Library
         && root.app.health.as_ref().is_none_or(|h| h.artifact_library)
     {
         dispatch(root, Command::LoadLibrary { reset: true });
     }
-    if root.app.nav.screen == crate::app::Screen::Settings {
-        crate::ui::settings_view::refresh_max_agents(root);
-        crate::ui::settings_view::refresh_storage_policy(root);
-    } else {
+    if root.app.nav.screen != crate::app::Screen::Settings
+        || root.app.nav.settings_tab != crate::app::state::SettingsTab::General
+    {
         crate::ui::settings_view::sync_pending_max_agents(root);
         crate::ui::settings_view::sync_pending_storage_policy(root);
     }
-    if root.app.health.as_ref().is_some_and(|h| h.library_v2)
-        && !root.app.is_preview()
-        && let Some(client) = root.app.client().cloned()
-    {
-        root_job(
-            root,
-            client,
-            features::artifacts::list_composer_drafts,
-            |root, res| {
-                if let Ok(resp) = res {
-                    drafts::restore_composer_drafts(root, resp.drafts);
-                    return UiHint::Instant;
-                }
-                UiHint::None
-            },
-        );
+    if root.app.health.as_ref().is_some_and(|h| h.library_v2) && !root.app.is_preview() {
+        drafts::load_drafts(root);
     }
 }
 
@@ -320,10 +314,15 @@ fn dispatch_with_client(root: &mut Root, client: Client, cmd: Command) {
                         match res {
                             Ok((page, usage)) => {
                                 app.library.error = None;
-                                if let Some(u) = usage {
-                                    app.library.usage = Some(u);
-                                }
                                 if reset {
+                                    app.library.usage = usage;
+                                    if let Some((id, _)) = &app.library.action {
+                                        let old = app.library.entries.iter().find(|e| &e.id == id);
+                                        let next = page.items.iter().find(|e| &e.id == id);
+                                        if next.is_none() || next != old {
+                                            app.library.action = None;
+                                        }
+                                    }
                                     app.library.entries = page.items;
                                 } else {
                                     for item in page.items {
@@ -376,7 +375,7 @@ fn dispatch_with_client(root: &mut Root, client: Client, cmd: Command) {
         // ---- projects & chats ---------------------------------------------------
         C::LoadProjects { .. } | C::CreateProject { .. } | C::UpdateProject { .. }
         | C::DeleteProject { .. } | C::LoadChats { .. }
-        | C::UpdateChat { .. } | C::DeleteChat { .. } => {
+        | C::UpdateChat { .. } | C::ForkChat { .. } | C::DeleteChat { .. } => {
             navigation::dispatch(root, client, cmd)
         }
         C::LoadNodeWindow(request) => load_window(root, client, request),
@@ -435,6 +434,8 @@ fn dispatch_with_client(root: &mut Root, client: Client, cmd: Command) {
         }
 
         C::LoadProviders | C::UpsertProvider { .. } | C::DeleteProvider { .. }
+        | C::UpsertModelProfile { .. } | C::DeleteModelProfile { .. }
+        | C::LoadSettings | C::SetSearchPublicFallback { .. }
         | C::TestProvider { .. } | C::LoadBindings | C::PutBindings { .. } | C::DeleteBinding { .. }
         | C::LoadMemories { .. } | C::CreateMemory { .. } | C::UpdateMemory { .. }
         | C::DeleteMemory { .. } | C::RestoreMemory { .. } | C::Recall { .. } | C::LoadMesh
@@ -526,10 +527,10 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
     let mut batch = crate::perf::SseBatch::start();
     let mut changed = false;
     let mut resync: Option<u64> = None;
-    let mut reconnect_reason: Option<String> = None;
-    let mut closed: Option<String> = None;
+    let mut disconnected = false;
     let mut opened_ready = false;
 
+    let mut subwin_events = Vec::new();
     if let Some(stream) = root.ui.stream.as_ref() {
         if stream.generation != root.app.conn.stream_generation {
             stop_stream(root);
@@ -537,6 +538,7 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
         }
         // Rearm before draining so a concurrent producer cannot miss a wake.
         stream.wake_pending.swap(false, Ordering::AcqRel);
+        let track_subwin = !root.ui.chat_windows.is_empty();
         for index in 0..MAX_EVENTS_PER_FRAME {
             match stream.rx.try_recv() {
                 Ok(SseItem::Opened(epoch)) => {
@@ -563,17 +565,25 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
                     if root.app.conn.epoch_changed()
                         && !matches!(env.event, crate::api::dto::EventMsg::ResyncRequired { .. })
                     {
-                        reconnect_reason = Some("守护进程已更换，尚未收到恢复指令".into());
+                        disconnected = true;
                         break;
                     }
                     let question_event = matches!(env.event, crate::api::dto::EventMsg::QuestionsChanged { .. });
+                    let subwin_copy = track_subwin
+                        .then(|| (env.scope.clone(), env.event.clone()));
                     let outcome = events::apply_event(&mut root.app, env);
                     changed |= outcome.applied;
                     if let Some(latest) = outcome.resync_from {
+                        if let Some(ev) = subwin_copy {
+                            subwin_events.push(ev);
+                        }
                         resync = Some(latest);
                         break;
                     }
                     if outcome.applied {
+                        if let Some(ev) = subwin_copy {
+                            subwin_events.push(ev);
+                        }
                         if question_event {
                             root.ui.questions.invalidate();
                         }
@@ -583,33 +593,24 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
                         root.app.conn.resync_attempts = 0;
                     }
                     if outcome.reconnect_required {
-                        reconnect_reason = Some(format!(
-                            "事件序号跳跃，已应用游标仍为 {}",
-                            root.app.conn.applied_seq
-                        ));
+                        disconnected = true;
                         break;
                     }
                 }
-                Ok(SseItem::DecodeError(message)) => {
-                    // A malformed frame may hide the next cursor. Reconnect
-                    // from the last applied event so the daemon can replay it.
-                    closed = Some(message);
-                    break;
-                }
-                Ok(SseItem::Disconnected(message)) => {
-                    closed = Some(message);
+                Ok(SseItem::DecodeError(_) | SseItem::Disconnected(_))
+                | Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
                     break;
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    closed = Some("事件流已断开".into());
-                    break;
-                }
             }
             if index + 1 == MAX_EVENTS_PER_FRAME {
                 tx.wake_after(Duration::ZERO);
             }
         }
+    }
+    for (scope, event) in subwin_events {
+        crate::ui::chat_window::observe_event(root, &scope, &event);
     }
 
     // A new daemon may reuse the same endpoint. Compare the opened epoch
@@ -635,19 +636,20 @@ fn drain_stream(root: &mut Root, tx: &mut Tx) -> bool {
             resync_snapshots(root, latest);
         }
         changed = true;
-    } else if let Some(reason) = reconnect_reason.or(closed) {
+    } else if disconnected {
         stop_stream(root);
         root.app.conn.phase = ConnPhase::Offline;
         root.app.conn.last_error = Some(ConnectionIssue::Interrupted);
         mark_stream_interruption(root);
-        root.app.toast(ToastKind::Warning, reason);
         schedule_reconnect(root);
         changed = true;
     } else if root.app.conn.bootstrap_pending && root.app.conn.phase == ConnPhase::Ready {
         bootstrap(root);
         changed = true;
     } else if opened_ready && root.app.conn.phase == ConnPhase::Ready {
-        if root.app.nav.screen == crate::app::Screen::Settings {
+        if root.app.nav.screen == crate::app::Screen::Settings
+            && root.app.nav.settings_tab == crate::app::state::SettingsTab::General
+        {
             crate::ui::settings_view::refresh_max_agents(root);
             crate::ui::settings_view::refresh_storage_policy(root);
         } else {
@@ -755,7 +757,9 @@ fn finish_recovery(root: &mut Root, ticket: Recovery, result: Result<Recovered, 
                 // The subscription already delivered Opened. The callback's
                 // explicit poll drains the queued tail or observes its close.
                 root.app.conn.phase = ConnPhase::Ready;
-                if root.app.nav.screen == crate::app::Screen::Settings {
+                if root.app.nav.screen == crate::app::Screen::Settings
+                    && root.app.nav.settings_tab == crate::app::state::SettingsTab::General
+                {
                     crate::ui::settings_view::refresh_max_agents(root);
                     crate::ui::settings_view::refresh_storage_policy(root);
                 } else {
@@ -1037,8 +1041,10 @@ pub fn poll(root: &mut Root, tx: &mut Tx) -> bool {
     changed |= works::poll(root, tx);
     changed |= crate::ui::workdesk::sync_panel_selection(root);
     changed |= crate::ui::workdesk::conversation::poll(root, tx);
+    changed |= crate::ui::workdesk::swarm::poll(root, tx);
     changed |= maybe_refresh_chat(root);
     changed |= reports::poll(root, tx);
+    changed |= crate::ui::chat_window::poll(root);
     changed |= maybe_reconnect(root);
     let toast_count_before = root.app.toasts.len();
     let now = now_ms();

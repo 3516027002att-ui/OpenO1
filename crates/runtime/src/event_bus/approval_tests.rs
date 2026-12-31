@@ -124,7 +124,9 @@ async fn answer_before_request_routes_to_the_project_and_cannot_be_resurrected()
     let store = rt.storage();
     store
         .projects()
-        .create_project(serde_json::from_value(json!({"id":"p", "name":"p"}))?)
+        .create_project(serde_json::from_value(json!({
+            "id":"p", "name":"p", "project_kind":"work"
+        }))?)
         .await?;
     store
         .works()

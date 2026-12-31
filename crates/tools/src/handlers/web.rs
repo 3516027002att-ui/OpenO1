@@ -181,10 +181,10 @@ impl ToolHandler for WebSearchHandler {
         // to avoid holding an outer permit across spawned sub-queries.
         match parse_search_args(&invocation.payload) {
             Ok((queries, _)) if queries.len() == 1 => ConcurrencyDomain::NetworkReadOnly {
-                host: self.provider.endpoint_host().to_string(),
+                host: self.provider.active_endpoint_host(),
                 dedup_key: Some(format!(
                     "search:{}:{}",
-                    self.provider.provider_name(),
+                    self.provider.active_provider_name(),
                     queries[0]
                 )),
             },
@@ -214,7 +214,7 @@ impl ToolHandler for WebSearchHandler {
             invocation.context.daemon_loopback_port,
         );
 
-        let responses: Vec<Result<SearchResponse, String>> = if queries.len() == 1 {
+        let responses: Vec<Result<SearchResponse, ToolError>> = if queries.len() == 1 {
             let sq = SearchQuery {
                 query: queries[0].clone(),
                 max_results,
@@ -236,7 +236,7 @@ impl ToolHandler for WebSearchHandler {
             let coordinator = Arc::clone(invocation.context.resource_coordinator());
             let priority = invocation.context.resource_priority;
             let cancel = invocation.context.cancel_token.clone();
-            let mut join_set: JoinSet<(usize, Result<SearchResponse, String>)> = JoinSet::new();
+            let mut join_set: JoinSet<(usize, Result<SearchResponse, ToolError>)> = JoinSet::new();
 
             for (idx, q) in queries.iter().enumerate() {
                 let provider = Arc::clone(&self.provider);
@@ -253,40 +253,44 @@ impl ToolHandler for WebSearchHandler {
                 };
                 join_set.spawn(async move {
                     let domain = ConcurrencyDomain::NetworkReadOnly {
-                        host: provider.endpoint_host().to_string(),
+                        host: provider.active_endpoint_host(),
                         dedup_key: Some(format!(
                             "search:{}:{}",
-                            provider.provider_name(),
+                            provider.active_provider_name(),
                             sq.query
                         )),
                     };
                     let _permit = tokio::select! {
                         biased;
                         () = cancel.cancelled() => {
-                            return (idx, Err("web_search cancelled".to_string()));
+                            return (idx, Err(ToolError::Aborted("web_search cancelled".to_string())));
                         }
                         g = coordinator.acquire(domain, priority) => g,
                     };
-                    let res = provider
-                        .search(&sq, &guard, &cancel)
-                        .await
-                        .map_err(|e| e.to_string());
+                    let res = provider.search(&sq, &guard, &cancel).await;
                     (idx, res)
                 });
             }
 
-            let mut ordered: Vec<Option<Result<SearchResponse, String>>> =
-                vec![None; queries.len()];
+            let mut ordered: Vec<Option<Result<SearchResponse, ToolError>>> =
+                (0..queries.len()).map(|_| None).collect();
             while let Some(joined) = join_set.join_next().await {
                 if let Ok((idx, res)) = joined
                     && idx < ordered.len()
                 {
+                    if let Err(ToolError::Aborted(msg)) = &res {
+                        return Err(ToolError::Aborted(msg.clone()));
+                    }
                     ordered[idx] = Some(res);
                 }
             }
             ordered
                 .into_iter()
-                .map(|slot| slot.unwrap_or_else(|| Err("search subtask failed".to_string())))
+                .map(|slot| {
+                    slot.unwrap_or_else(|| {
+                        Err(ToolError::RespondToModel("search subtask failed".to_string()))
+                    })
+                })
                 .collect()
         };
 
@@ -296,12 +300,46 @@ impl ToolHandler for WebSearchHandler {
         let mut seen_urls = std::collections::HashSet::new();
         let mut duplicate_urls_removed = 0usize;
         let mut any_ok = false;
+        let mut providers_used: Vec<String> = Vec::new();
+        let mut all_fallback_attempts = Vec::new();
 
         for (idx, res) in responses.into_iter().enumerate() {
             let query = &queries[idx];
             match res {
                 Ok(resp) => {
                     any_ok = true;
+                    if !providers_used.iter().any(|p| p == &resp.provider) {
+                        providers_used.push(resp.provider.clone());
+                    }
+                    let has_attempt_issues = resp
+                        .fallback_attempts
+                        .iter()
+                        .any(|a| a.status != "empty");
+                    let fallback_note = if has_attempt_issues {
+                        let summary: Vec<String> = resp
+                            .fallback_attempts
+                            .iter()
+                            .map(|a| match &a.detail {
+                                Some(d) => format!("{}: {} ({d})", a.provider, a.status),
+                                None => format!("{}: {}", a.provider, a.status),
+                            })
+                            .collect();
+                        Some(summary.join("; "))
+                    } else {
+                        None
+                    };
+                    if !resp.fallback_attempts.is_empty() {
+                        for attempt in &resp.fallback_attempts {
+                            all_fallback_attempts.push(json!({
+                                "query": resp.query,
+                                "provider": attempt.provider,
+                                "endpoint_host": attempt.endpoint_host,
+                                "status": attempt.status,
+                                "detail": attempt.detail,
+                                "cooldown_remaining_secs": attempt.cooldown_remaining_secs,
+                            }));
+                        }
+                    }
                     let raw_count = resp.results.len();
                     let mut unique_items = Vec::with_capacity(raw_count);
                     let mut query_dups = 0usize;
@@ -342,11 +380,18 @@ impl ToolHandler for WebSearchHandler {
                             unique_items.len()
                         ));
                     }
+                    if let Some(note) = &fallback_note {
+                        rendered.push_str(&format!("Fallback attempts: {note}\n"));
+                    }
                     if unique_items.is_empty() {
                         if query_dups > 0 {
                             rendered.push_str(&format!(
                                 "All {query_dups} result(s) already listed above.\n\n"
                             ));
+                        } else if fallback_note.is_some() {
+                            rendered.push_str(
+                                "No results found (note: one or more fallback providers failed; see fallback attempts above).\n\n",
+                            );
                         } else {
                             rendered.push_str("No results found.\n\n");
                         }
@@ -381,6 +426,7 @@ impl ToolHandler for WebSearchHandler {
                     }
                     per_query_stats.push(json!({
                         "query": resp.query,
+                        "provider": resp.provider,
                         "count": unique_items.len(),
                         "raw_count": raw_count,
                         "duplicates": query_dups,
@@ -401,14 +447,24 @@ impl ToolHandler for WebSearchHandler {
             }
         }
 
-        let metadata = json!({
-            "provider": self.provider.provider_name(),
+        let primary_provider = providers_used
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.provider.active_provider_name());
+        let mut metadata = json!({
+            "provider": primary_provider,
             "queries": queries,
             "citation_kind": "web_citation",
             "duplicate_urls_removed": duplicate_urls_removed,
             "per_query": per_query_stats,
             "results": all_citations,
         });
+        if providers_used.len() > 1 {
+            metadata["providers_used"] = json!(providers_used);
+        }
+        if !all_fallback_attempts.is_empty() {
+            metadata["fallback_attempts"] = json!(all_fallback_attempts);
+        }
 
         if any_ok {
             Ok(ToolResult::ok_with_metadata(

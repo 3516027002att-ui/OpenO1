@@ -3,6 +3,25 @@ use crate::ui::{Root, icons, kit, motion, tokens, widgets};
 use rune::{El, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::CodeEditor;
 
+pub(in crate::ui) fn retry_button(
+    root: &Root,
+    file: &crate::app::AttachmentDraft,
+    selection: Option<u64>,
+) -> Option<El> {
+    let id = file.draft_id;
+    if file.error.is_none() || file.uploading || !root.ui.editor.docs.get(&id).is_some_and(super::can_retry) {
+        return None;
+    }
+    Some(
+        widgets::button_tx("重试", widgets::Tone::Secondary, move |root, tx| {
+            super::retry_upload(root, id, selection);
+            tx.request_poll();
+        })
+        .key(format!("retry-upload-{id}"))
+        .label(format!("重新上传 {}", file.name)),
+    )
+}
+
 pub(in crate::ui) fn work_chips(root: &Root, width: f32) -> El {
     let mut bar = row()
         .key("work-attachments")
@@ -13,8 +32,11 @@ pub(in crate::ui) fn work_chips(root: &Root, width: f32) -> El {
     let t = tokens::tokens();
     for file in work_files(root) {
         let id = file.draft_id;
+        let retry = retry_button(root, file, None);
+        let reserve = if retry.is_some() { 140.0 } else { 78.0 };
         let state = match &file.error {
             Some(error) => error.clone(),
+            None if root.ui.editor.updating(file) => "正在更新".into(),
             None if file.uploading => "准备中".into(),
             None if root.ui.editor.unsaved(id) => "编辑稿".into(),
             None => tokens::human_bytes(file.byte_len),
@@ -32,7 +54,7 @@ pub(in crate::ui) fn work_chips(root: &Root, width: f32) -> El {
                 .gap(4.0)
                 .px(5.0)
                 .py(2.0)
-                .radius(9.0)
+                .radius(tokens::RADIUS_MD)
                 .fill(t.sidebar_bg)
                 .child(
                     row()
@@ -46,12 +68,13 @@ pub(in crate::ui) fn work_chips(root: &Root, width: f32) -> El {
                             text(&label)
                                 .font(tokens::caption())
                                 .color(fg)
-                                .max_w((width - 78.0).clamp(36.0, 225.0))
+                                .max_w((width - reserve).clamp(36.0, 225.0))
                                 .truncate_middle()
                                 .help_when_truncated(label),
                         )
                         .on_press(move |root: &mut Root| show(root, id)),
                 )
+                .children(retry)
                 .child(icons::button("x", "移除附件", move |root| {
                     let owner = work_owner(root);
                     if let Some(files) = root.app.work_attachments.get_mut(&owner) {
@@ -61,7 +84,7 @@ pub(in crate::ui) fn work_chips(root: &Root, width: f32) -> El {
                         }
                     }
                     root.app.upload_queue.retain(|(queued, _)| *queued != id);
-                })),
+                }).key(format!("work-remove-file-{id}"))),
         );
     }
     bar
@@ -152,6 +175,15 @@ fn file_tabs(root: &Root, id: u64, doc: &super::Document) -> El {
     }
     if !matches!(doc.buffer, Buffer::Text { .. }) {
         return bar;
+    }
+    if !doc.scratch && doc.artifact.is_none() {
+        bar = bar.child(
+            icons::control("refresh-cw", "检查并重新加载磁盘文件", !doc.saving && !doc.disk_check.manual)
+                .key("editor-reload")
+                .on_press(move |root: &mut Root, tx: &mut Tx| {
+                    super::reload_from_disk(root, id, false, tx);
+                }),
+        );
     }
     if preview::supported(doc) {
         bar = bar.child(
@@ -250,6 +282,40 @@ pub(in crate::ui) fn panel(root: &Root, width: f32) -> El {
     if ed.drafts.list && !ed.drafts.closed.is_empty() {
         pane = pane.child(motion::accordion_body(closed_drafts(root)));
     }
+    if doc.external_change && !doc.scratch && doc.artifact.is_none() {
+        let t = tokens::tokens();
+        let keep = widgets::button("继续编辑", widgets::Tone::Secondary, move |root| {
+            if let Some(doc) = root.ui.editor.docs.get_mut(&id)
+                && !doc.disk_check.manual
+            {
+                doc.external_change = false;
+                doc.dismissed_external_stamp = doc.external_pending_stamp.clone();
+            }
+        })
+        .key("editor-external-keep")
+        .disabled(doc.disk_check.manual)
+        .help("保留当前编辑稿，保存时仍会检查磁盘冲突");
+        let reload = widgets::button_tx("放弃修改并重载", widgets::Tone::Ghost, move |root, tx| {
+            super::reload_from_disk(root, id, true, tx);
+        })
+        .key("editor-external-reload")
+        .disabled(doc.saving || doc.disk_check.manual)
+        .help("放弃当前未保存修改，从磁盘加载最新内容");
+        pane = pane.child(
+            col()
+                .key(format!("editor-external-change-{id}"))
+                .role("status")
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .px(10.0)
+                .py(7.0)
+                .fill(t.warn.alpha(0.10))
+                .child(text("磁盘文件已更改，当前编辑稿尚未保存。")
+                    .font(tokens::caption()).color(t.text).wrap())
+                .child(row().w_full().flex_wrap().gap(6.0).child(keep).child(reload)),
+        );
+    }
     if let Some(error) = &doc.error {
         pane = pane.child(
             widgets::caption(error)
@@ -262,7 +328,7 @@ pub(in crate::ui) fn panel(root: &Root, width: f32) -> El {
         Buffer::Loading => pane.child(motion::status_text(
             widgets::caption("正在读取文件…").padding(14.0),
         )),
-        Buffer::Failed(reason) => {
+        Buffer::Failed(reason) | Buffer::External(reason) => {
             if let Some(image) = &doc.preview {
                 pane = pane.child(
                     el().min_h(0.0)

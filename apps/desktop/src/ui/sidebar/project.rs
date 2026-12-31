@@ -191,7 +191,7 @@ pub(in crate::ui) fn form(root: &Root, width: f32, height: f32) -> El {
                 .h(36.0)
                 .px(10.0)
                 .fill(t.sidebar_bg)
-                .radius(9.0)
+                .radius(tokens::RADIUS_SM)
                 .color(t.text)
                 .disabled(pending)
                 .on_edit(|root: &mut Root| &mut root.ui.new_project_name)
@@ -211,7 +211,7 @@ pub(in crate::ui) fn form(root: &Root, width: f32, height: f32) -> El {
                 .h(120.0)
                 .padding(10.0)
                 .fill(t.sidebar_bg)
-                .radius(9.0)
+                .radius(tokens::RADIUS_SM)
                 .color(t.text)
                 .disabled(pending)
                 .on_edit(|root: &mut Root| &mut root.ui.new_project_instructions),
@@ -303,7 +303,7 @@ fn workspace(root: &Root, pending: bool) -> El {
         .h(36.0)
         .px(10.0)
         .fill(t.sidebar_bg)
-        .radius(9.0)
+        .radius(tokens::RADIUS_SM)
         .color(t.text)
         .disabled(pending)
         .on_edit(|root: &mut Root| &mut root.ui.new_project_workspace);

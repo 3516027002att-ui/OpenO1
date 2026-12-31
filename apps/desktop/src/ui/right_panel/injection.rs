@@ -6,7 +6,7 @@ use rune::{El, auto_grow, col, el, row, text, text_input};
 
 use crate::api::dto::{WorkRecord, WorkStatus};
 use crate::app::Command;
-use crate::ui::{Root, adapter, icons, motion, tokens, widgets};
+use crate::ui::{Root, adapter, icons, motion, tokens, widgets, workdesk::swarm};
 
 fn file_row(
     root: &Root,
@@ -40,7 +40,7 @@ fn file_row(
             .key(format!("inject-open-{id}"))
             .label(format!("打开 {name}"))
             .focusable(true)
-            .radius(6.0)
+            .radius(tokens::RADIUS_SM)
             .hover(t.press_overlay)
             .on_press(move |root: &mut Root| {
                 if root.app.injection_target(selection) {
@@ -123,7 +123,10 @@ fn file_list(root: &Root, selection: u64, expanded: bool) -> El {
         }
         let mut actions = row().key("actions").gap(4.0).items_center();
         let status = if let Some(error) = &file.error {
+            actions = actions.children(crate::ui::editor::retry_button(root, file, Some(selection)));
             format!("失败 · {error}")
+        } else if root.ui.editor.updating(file) {
+            "正在更新".to_owned()
         } else if let Some(artifact) = file.artifact_id.as_deref().filter(|_| !file.uploading) {
             if seen.contains(artifact) {
                 "相同内容已选".to_owned()
@@ -217,7 +220,10 @@ pub(in crate::ui) fn view(root: &Root, work: &WorkRecord, selection: u64, width:
     let editor = &root.ui.inject_message;
     let draft = &app.works.injections.active;
     let sending = app.injection_sending();
-    let enabled = app.injection_ready()
+    let target = draft.target();
+    let target_valid = swarm::draft_deliverable(root);
+    let enabled = target_valid
+        && app.injection_ready()
         && app.client().is_some()
         && root.ui.editor.steering_ready(app)
         && !editor.is_composing()
@@ -230,18 +236,24 @@ pub(in crate::ui) fn view(root: &Root, work: &WorkRecord, selection: u64, width:
             || !draft.files.is_empty()
             || draft.annotations.iter().any(|a| !a.note.trim().is_empty()));
     let show_files = root.ui.workspace.files_for == Some(selection);
-    let conversation = crate::ui::workdesk::in_conversation(root);
+    let dragging = root.ui.workspace.drop_for == Some(selection) && work.status == WorkStatus::Running;
     let attached = !draft.files.is_empty();
+    let recipient = target.map(|id| (id, swarm::display_name(root, id)));
+    let address = recipient.as_ref().map_or_else(
+        || format!("任务「{}」", work.title),
+        |(_, name)| format!("成员「{name}」"),
+    );
     let field = text_input(editor, tokens::body())
         .key(format!("inject-message-{selection}"))
         .label(crate::ui::composer::input_label(
             root,
-            &format!("给任务「{}」补充指令", work.title),
+            &format!("给{address}补充指令"),
             "发送",
         ))
         .return_inserts_newline(root.app.prefs.display.send_key.enter_newline())
         .placeholder("补充指令或调整方向…", t.text_tertiary)
         .color(t.text)
+        .caret_blink(false)
         .w_full()
         .on_edit_opt(move |root: &mut Root| {
             root.app
@@ -286,7 +298,7 @@ pub(in crate::ui) fn view(root: &Root, work: &WorkRecord, selection: u64, width:
             .expanded(show_files)
             .disabled(sending),
         );
-    if let Some(permission) = crate::ui::workdesk::permissions::task_control(root, work, width) {
+    if let Some(permission) = crate::ui::workdesk::permissions::task_control(root, work) {
         controls = controls.child(permission);
     }
     if attached || !draft.uploads.is_empty() {
@@ -303,20 +315,9 @@ pub(in crate::ui) fn view(root: &Root, work: &WorkRecord, selection: u64, width:
             widgets::caption(&status)
                 .key("inject-count")
                 .min_w(0.0)
+                .shrink()
+                .help_when_truncated(&status)
                 .truncate(),
-        );
-    }
-    if show_files && conversation && work.status == WorkStatus::Running {
-        controls = controls.child(
-            widgets::button_tx("选择文件", widgets::Tone::Ghost, move |root, tx| {
-                if root.app.injection_target(selection)
-                    && crate::ui::workdesk::in_conversation(root)
-                {
-                    crate::ui::editor::choose_work_files(root, tx);
-                }
-            })
-            .key(format!("inject-browse-{selection}"))
-            .help("添加文本附件。只发片段时，在编辑器中选中并追加即可。"),
         );
     }
     controls = controls.child(el().key("inject-spacer").grow(1.0));
@@ -334,13 +335,36 @@ pub(in crate::ui) fn view(root: &Root, work: &WorkRecord, selection: u64, width:
     let mut pane = col()
         .key(format!("inject-{selection}"))
         .w_full()
-        .gap(9.0)
-        .radius(16.0)
-        .fill(t.card)
-        .border(1.0, t.separator)
+        .gap(tokens::S2)
+        .radius(tokens::RADIUS_COMPOSER)
+        .fill(if dragging { t.accent_soft } else { t.card })
+        .border(1.0, if dragging { t.accent_text } else { t.separator })
         .padding(12.0)
         .focus_within_ring(1.5, 0.0, t.iris_a);
-    if let Some(quotes) = crate::ui::annotations::work_list(root, true, 290.0) {
+    if !crate::ui::workdesk::work_conversation_visible(root) {
+        pane = crate::ui::editor::injection_drop_zone(pane, selection);
+    }
+    if let Some((target, name)) = recipient {
+        let id = target.to_owned();
+        pane = pane.child(
+            row().key("swarm-target").w_full().min_w(0.0).items_center().gap(tokens::S1)
+                .child(icons::icon("user", 14.0, t.accent_text))
+                .child(text(format!("仅发给 {name}")).font(tokens::caption()).color(t.accent_text)
+                    .min_w(0.0).grow(1.0).truncate().help_when_truncated(name))
+                .child(icons::button("x", "取消定向，改发给任务", move |root| {
+                    if root.app.injection_target(selection) && !root.app.injection_sending()
+                        && root.app.works.injections.active.target() == Some(id.as_str())
+                    {
+                        root.app.works.injections.active.recipient = None;
+                    }
+                }).key("swarm-unset-target").disabled(sending))
+        );
+        if !target_valid && !sending {
+            pane = pane.child(widgets::caption("暂时无法确认该成员可接收指令，已保留草稿。")
+                .key("swarm-target-unavailable").color(t.warn).wrap_anywhere());
+        }
+    }
+    if let Some(quotes) = crate::ui::annotations::work_list(root, true, width - 26.0) {
         pane = pane.child(quotes);
     }
     pane = pane.child(auto_grow(field, 2, 6)).child(controls);
@@ -373,10 +397,21 @@ pub(in crate::ui) fn view(root: &Root, work: &WorkRecord, selection: u64, width:
             .key("inject-error"),
         );
     }
-    if conversation && let Some(progress) = crate::ui::editor::receiving(root) {
+    if let Some(progress) = crate::ui::editor::receiving_injection(root) {
         pane = pane.child(progress);
     }
+    if show_files && work.status == WorkStatus::Running {
+        pane = pane.child(
+            widgets::button_tx("选择文件", widgets::Tone::Ghost, move |root, tx| {
+                crate::ui::editor::choose_injection_files(root, selection, tx);
+            })
+            .self_start()
+            .key(format!("inject-browse-{selection}"))
+            .help("添加文本附件。只发片段时，在编辑器中选中并追加即可。"),
+        );
+    }
     if show_files
+        && work.status == WorkStatus::Running
         && draft.uploads.is_empty()
         && !attached
         && app

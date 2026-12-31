@@ -39,9 +39,16 @@ use crate::work_manager::WorkDispatchSpec;
 use crate::work_manager::WorkManager;
 
 mod attachment_read;
+mod attachment_write;
+pub(crate) mod catalog;
 mod tool_output;
 mod work_inspection;
 pub use attachment_read::ReadAttachmentTool;
+pub use attachment_write::WriteAttachmentTool;
+pub(crate) use catalog::{
+    ChatToolCatalog, RequestToolsHandler,
+    recover_activated_tools_from_history,
+};
 pub(crate) use tool_output::{TimelineEntry, TurnReceipts, chat_tool_scope, live_result};
 
 /// Context shared by all Chat-native domain tools for a single Chat turn.
@@ -63,7 +70,7 @@ pub struct ChatToolBindings {
 /// Registers Chat-native tools (`read_tool_output`, `memory_recall`, `save_explicit_memory`, `react_to_message`,
 /// `spawn_work`, `inspect_work`, `steer_work`, `cancel_work`) into `registry`.
 pub fn register_chat_native_tools(registry: &mut ToolRegistry, bindings: ChatToolBindings) {
-    register_turn_tools(registry, bindings, None, Arc::default());
+    register_turn_tools(registry, bindings, None, Arc::default(), true);
 }
 
 pub(crate) fn register_turn_tools(
@@ -71,6 +78,7 @@ pub(crate) fn register_turn_tools(
     bindings: ChatToolBindings,
     receipts: Option<Arc<TurnReceipts>>,
     files: Arc<TurnFiles>,
+    allow_write_attachment: bool,
 ) {
     registry.merge(&bindings.work_manager.questions.tools(EventScope {
         project_id: bindings.project_id.clone(),
@@ -90,6 +98,15 @@ pub(crate) fn register_turn_tools(
             bindings.branch_id.clone(),
             bindings.project_id.clone(),
         ));
+        if allow_write_attachment {
+            registry.register(WriteAttachmentTool::for_chat(
+                bindings.storage.chats().clone(),
+                bindings.storage.library().clone(),
+                bindings.chat_id.clone(),
+                bindings.branch_id.clone(),
+                bindings.project_id.clone(),
+            ));
+        }
     }
     if bindings.reference_memory {
         registry.register(Arc::new(MemoryRecallTool {
@@ -486,12 +503,12 @@ impl ToolHandler for SaveExplicitMemoryTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(FunctionToolSpec {
             name: "save_explicit_memory".to_string(),
-            description: "Persists an explicit user-requested fact or preference into the active L-A2 pinned memory track (Append-Only version chain). Never silently overwrites L-A1 or user-locked entries; emits a conflict notification instead.".to_string(),
+            description: "Persists an explicit user-requested fact or preference into the active L-A2 saved-memory track (Append-Only version chain). Write `summary_text` as a standalone natural-language paragraph because L-A2 entries are displayed read-only (users can search and delete them in Settings -> Memory, not manually create or edit them). Never silently overwrites L-A1 or user-locked entries; emits a conflict notification instead.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "title": { "type": "string", "description": "Short memorable title." },
-                    "summary_text": { "type": "string", "description": "Concise fact to remember verbatim." },
+                    "title": { "type": "string", "description": "Short memorable title (internal matching key; users primarily see `summary_text`)." },
+                    "summary_text": { "type": "string", "description": "Standalone natural-language paragraph summarizing the exact user-requested fact or preference to remember." },
                     "detail_text": { "type": "string", "description": "Optional additional context." },
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "attribution": {
@@ -570,7 +587,7 @@ impl ToolHandler for SaveExplicitMemoryTool {
                 reason,
             } => Ok(ToolResult::ok_with_metadata(
                 format!(
-                    "Memory conflict detected with existing {} [{}] ({}): {}. User has been notified to confirm in Memory Center.",
+                    "Memory conflict detected with existing {} [{}] ({}): {}. Inform the user plainly; saved L-A2 memories are read-only in Settings -> Memory and only support search/deletion (or user confirmation to replace/delete the conflicting entry).",
                     existing_layer.as_str(),
                     existing_anchor,
                     existing_memory_id,
@@ -767,7 +784,7 @@ struct SpawnWorkArgs {
 
 #[test]
 fn spawn_work_and_http_share_unlimited_defaults_and_preserve_explicit_budgets() {
-    for tier in ["standard", "boost", "pro"] {
+    for tier in ["standard", "boost", "swarm", "pro"] {
         let mut request = json!({"prompt":"p", "execution_tier":tier});
         for mode in [
             None,
@@ -781,6 +798,7 @@ fn spawn_work_and_http_share_unlimited_defaults_and_preserve_explicit_budgets() 
             }
             let chat: SpawnWorkArgs = serde_json::from_value(request.clone()).unwrap();
             let http: StartWorkRequest = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(chat.execution_tier, http.execution_tier);
             assert_eq!(chat.budget_mode, http.budget_mode);
             let expected = match request["budget_mode"]["mode"].as_str() {
                 Some("total_tokens") => BudgetMode::TotalTokens(200_000),
@@ -832,7 +850,7 @@ impl ToolHandler for SpawnWorkTool {
                     "constraints": { "type": "array", "items": { "type": "string" } },
                     "acceptance_criteria": { "type": "array", "items": { "type": "string" } },
                     "artifact_ids": { "type": "array", "items": { "type": "string" }, "description": "Only exact artifact IDs of relevant text uploads in this user message. Their contents will be included in the Work." },
-                    "execution_tier": { "type": "string", "enum": ["standard", "boost"], "description": "Omit to follow the user's Work settings. Only override for this task when needed." },
+                    "execution_tier": { "type": "string", "enum": ["standard", "boost", "swarm"], "description": "Omit to follow the user's Work settings. Select swarm only when the user explicitly requests Swarm or a named team collaborating on a shared message board." },
                     "boost_route": { "type": "string", "enum": ["solo", "implementer", "investigator", "math_prover"], "description": "Only for Boost and only if the user explicitly specifies a route. Omit for automatic routing." },
                     "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"] },
                     "budget_mode": {
@@ -947,6 +965,7 @@ impl ToolHandler for SpawnWorkTool {
             ),
             json!({
                 "work_id": record.id,
+                "execution_tier": record.execution_tier,
                 "budget_mode": budget,
                 "permission_tier": record.permission_tier,
                 "max_permission_tier": record.max_permission_tier,

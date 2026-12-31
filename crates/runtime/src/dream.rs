@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use openo1_core::ModelRequest;
 use openo1_protocol::ContentItem;
+use openo1_protocol::DREAM_DEFAULT_MAX_OUTPUT_TOKENS;
+use openo1_protocol::DREAM_OUTPUT_CAPACITY;
 use openo1_protocol::EventMsg;
 use openo1_protocol::EventScope;
 use openo1_protocol::ImageDetail;
@@ -42,8 +44,6 @@ const FAILURE_BACKOFF_MS: [u64; 4] = [
     60 * 60_000,
     6 * 60 * 60_000,
 ];
-const DREAM_DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
-const DREAM_DEFAULT_OUTPUT_CAPACITY: u32 = 16_384;
 
 #[derive(Default)]
 struct SchedulerState {
@@ -601,7 +601,7 @@ impl DreamEngine {
         // Neither this estimate nor the SQLite read size limits the full run.
         let mut request_bytes = 100_000usize;
         let mut resolved = None;
-        let mut output_capacity = DREAM_DEFAULT_OUTPUT_CAPACITY;
+        let mut output_capacity = DREAM_OUTPUT_CAPACITY;
         let mut capped = false;
         // Alternate queues and rotate projects. A large historical import
         // should not monopolize the entire run. Retries keep the same cursor.

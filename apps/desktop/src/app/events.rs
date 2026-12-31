@@ -36,7 +36,7 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
     // a sequence lower than the cursor from the previous process, so it must be
     // recognized before the ordinary stale-event check below.
     if let EventMsg::ResyncRequired {
-        latest_seq, reason, ..
+        latest_seq, ..
     } = &event
     {
         state.conn.received_seq = *latest_seq;
@@ -52,7 +52,7 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
             state.chat.mark_stream_interrupted();
             state.works.transcript.resync();
         }
-        state.toast(ToastKind::Warning, format!("需要重新同步：{reason}"));
+        state.toast(ToastKind::Warning, "连接已更新，正在同步最新内容。");
         return EventOutcome {
             applied: true,
             resync_from: Some(*latest_seq),
@@ -80,6 +80,21 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
     }
 
     state.observe_approval_boundary(&scope, &event);
+    let may_change_disk = match &event {
+        EventMsg::ToolCallEnd {
+            tool_name,
+            success: true,
+            ..
+        } => matches!(
+            tool_name.as_str(),
+            "apply_patch" | "write_attachment" | "exec_command" | "shell_command"
+        ),
+        EventMsg::TurnComplete { .. } => true,
+        _ => false,
+    };
+    if may_change_disk {
+        state.disk_change_epoch = state.disk_change_epoch.wrapping_add(1);
+    }
     let active_chat = state.chat.chat_id.as_deref();
     let for_active_chat = active_chat.is_some() && scope.chat_id.as_deref() == active_chat;
     // Keep the subscription global and advance its cursor even for other projects.
@@ -132,15 +147,8 @@ pub fn apply_event(state: &mut AppState, env: DaemonEventEnvelope) -> EventOutco
         EventMsg::ApprovalResolved { approval_id, .. } => {
             state.close_approval(&approval_id);
         }
-        EventMsg::MemoryConflictDetected {
-            memory_id,
-            layer,
-            reason,
-        } => {
-            state.toast(
-                ToastKind::Warning,
-                format!("记忆冲突 · {layer} · {memory_id}：{reason}"),
-            );
+        EventMsg::MemoryConflictDetected { .. } => {
+            state.toast(ToastKind::Warning, "记忆内容有冲突，可在设置中查看并处理。");
         }
         EventMsg::DreamLifecycle {
             run_id,
@@ -562,14 +570,17 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
             success,
             duration_ms,
             output_preview,
+            display_meta,
         } => {
             let live = ensure_live(state);
             live.step_has_reasoning_delta = false;
             live.reasoning.end_step();
+            let display_meta = display_meta.map(Box::new);
             if let Some(call) = live.tool_calls.iter_mut().find(|t| t.call_id == call_id) {
                 call.success = Some(success);
                 call.duration_ms = Some(duration_ms);
                 call.output_preview = Some(output_preview);
+                call.display_meta = display_meta;
             } else {
                 // Connecting during a call may only deliver the completion.
                 push_live_tool_call(
@@ -581,6 +592,7 @@ fn apply_chat_event(state: &mut AppState, event: EventMsg) {
                         success: Some(success),
                         duration_ms: Some(duration_ms),
                         output_preview: Some(output_preview),
+                        display_meta,
                     },
                 );
             }
@@ -708,6 +720,9 @@ fn apply_work_event(state: &mut AppState, work_id: &str, seq: u64, ts_ms: u64, w
             state.works.apply_phase(work_id, ts_ms, to_phase);
         }
         _ if state.works.selected.as_deref() != Some(work_id) => {}
+        EventMsg::SwarmUpdated { work_id: id, revision, .. } if id == work_id => {
+            state.works.swarm_revision = state.works.swarm_revision.max(revision);
+        }
         EventMsg::TokenCount(usage) => state.works.observe_usage(usage),
         EventMsg::WorkContextStats(stats) if worker_id.is_none() => {
             state.works.context_stats = Some(stats);
@@ -735,7 +750,7 @@ fn apply_work_event(state: &mut AppState, work_id: &str, seq: u64, ts_ms: u64, w
                 });
             }
         }
-        EventMsg::ToolCallEnd { call_id, tool_name, success, duration_ms, output_preview } => {
+        EventMsg::ToolCallEnd { call_id, tool_name, success, duration_ms, output_preview, .. } => {
             state.works.active_tools.remove(&(worker_id.clone(), call_id));
             if crate::app::work::is_shell(&tool_name) {
                 state.works.command_events.push(crate::app::work::CommandEvent {
@@ -762,10 +777,6 @@ fn apply_work_event(state: &mut AppState, work_id: &str, seq: u64, ts_ms: u64, w
             summary,
             ..
         } => {
-            let line = match &summary {
-                Some(s) => format!("{archetype} · {worker_id} · {status} · {phase}：{s}"),
-                None => format!("{archetype} · {worker_id} · {status} · {phase}"),
-            };
             state.works.workers.insert(
                 worker_id.clone(),
                 crate::app::work::WorkerEntry {
@@ -776,46 +787,30 @@ fn apply_work_event(state: &mut AppState, work_id: &str, seq: u64, ts_ms: u64, w
                     summary,
                 },
             );
-            push_evidence(&mut state.works.evidence, line);
         }
-        EventMsg::GateEvaluated {
-            gate_name,
-            passed,
-            score_bps,
-            reason,
-            ..
-        } => {
-            push_evidence(
-                &mut state.works.evidence,
-                format!(
-                    "门控 {gate_name}：{}（{:.1}%）{reason}",
-                    if passed { "通过" } else { "未通过" },
-                    score_bps as f32 / 100.0
-                ),
-            );
+        EventMsg::GateEvaluated { gate_name, passed, .. } => {
+            let stage = match gate_name.as_str() {
+                "decomposition_gate" => "任务拆分",
+                "delegation_gate" => "分工检查",
+                "reorganization_gate" => "进展复核",
+                "post_synthesis_verifier_gate" => "交付核验",
+                "termination_gate" => "完成条件",
+                _ => "阶段检查",
+            };
+            let verdict = if passed { "通过" } else { "未通过" };
+            push_evidence(&mut state.works.evidence, format!("{stage} · {verdict}"));
         }
-        EventMsg::VerificationRecorded {
-            run_id,
-            verifier_id,
-            passed,
-            score_bps,
-            workspace_remained_clean,
-            summary,
-            ..
-        } if run_id == work_id => {
-            push_evidence(
-                &mut state.works.evidence,
-                format!(
-                    "验证 {verifier_id}：{}（{:.1}%），工作区{}：{summary}",
-                    if passed { "通过" } else { "未通过" },
-                    score_bps as f32 / 100.0,
-                    if workspace_remained_clean {
-                        "保持干净"
-                    } else {
-                        "有改动"
-                    }
-                ),
-            );
+        EventMsg::VerificationRecorded { run_id, passed, workspace_remained_clean, .. }
+            if run_id == work_id =>
+        {
+            let verdict = if !workspace_remained_clean {
+                "核验期间工作区发生变化，需重新检查"
+            } else if passed {
+                "独立核验通过"
+            } else {
+                "独立核验未通过"
+            };
+            push_evidence(&mut state.works.evidence, verdict.to_owned());
         }
         EventMsg::PlanUpdate(plan) => {
             state.works.plan = plan.plan;
@@ -1101,12 +1096,38 @@ mod tests {
     }
 
     #[test]
+    fn attachment_end_event_retains_only_supplied_display_data_across_replay() {
+        let mut state = AppState::default();
+        let meta = serde_json::json!({
+            "ref_id": format!("art_{}", "a".repeat(64)), "name": "清单.txt",
+            "byte_offset": 16, "next_byte_offset": 32, "byte_len": 32
+        });
+        let mut message = serde_json::json!({
+            "type": "tool_call_end", "call_id": "a", "tool_name": "read_attachment",
+            "success": true, "duration_ms": 8, "output_preview": "截断的预览",
+            "display_meta": meta
+        });
+        let end: EventMsg = serde_json::from_value(message.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&end).unwrap()["display_meta"], meta);
+        apply_chat_event(&mut state, end.clone());
+        apply_chat_event(&mut state, end);
+        message.as_object_mut().unwrap().remove("display_meta");
+        message["call_id"] = "legacy".into();
+        apply_chat_event(&mut state, serde_json::from_value(message).unwrap());
+        let calls = &state.chat.live.as_ref().unwrap().tool_calls;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].display_meta.as_deref(), Some(&meta));
+        assert!(calls[1].display_meta.is_none());
+    }
+
+    #[test]
     fn interrupted_reply_keeps_visible_tool_receipts_until_the_next_turn() {
         let mut state = AppState::default();
         apply_chat_event(&mut state, EventMsg::TurnStarted { turn_id: "one".into() });
         let completed = EventMsg::ToolCallEnd {
             call_id: "a".into(), tool_name: "math_eval".into(), success: true,
             duration_ms: 7, output_preview: "42".into(),
+            display_meta: None,
         };
         apply_chat_event(&mut state, completed.clone());
         apply_chat_event(&mut state, completed);
@@ -1247,6 +1268,7 @@ mod tests {
                 emit(&mut state, id, EventMsg::ToolCallEnd {
                     call_id: "reused".into(), tool_name: "list_dir".into(),
                     success, duration_ms: 3, output_preview: id.into(),
+                    display_meta: None,
                 });
             }
             emit(&mut state, id, EventMsg::PlanUpdate(UpdatePlanArgs {
@@ -1254,14 +1276,14 @@ mod tests {
                 plan: vec![PlanItemArg { step: id.into(), status: StepStatus::InProgress }],
             }));
             emit(&mut state, id, EventMsg::GateEvaluated {
-                run_id: id.into(), gate_name: id.into(), passed: true,
+                run_id: id.into(), gate_name: "termination_gate".into(), passed: id == "A",
                 score_bps: 10000, reason: String::new(),
             });
         }
         assert!(state.chat.live.is_none() && !state.chat.stale);
         assert_eq!(state.works.plan[0].step, "A");
         assert_eq!(state.works.evidence.len(), 1);
-        assert!(state.works.evidence[0].contains('A'));
+        assert_eq!(state.works.evidence[0], "完成条件 · 通过");
         let receipts = &state.works.tool_receipts;
         assert_eq!(receipts.len(), 2);
         assert!(receipts[0].success && !receipts[1].success);
@@ -1369,6 +1391,7 @@ mod tests {
             success: true,
             duration_ms: 12,
             output_preview: "ok".into(),
+            display_meta: None,
         });
         apply_chat_event(&mut state, EventMsg::AgentMessageDelta { delta: "再查".into() });
         apply_chat_event(&mut state, EventMsg::AgentMessage { message: "再查子目录。".into(), role: None });
@@ -1422,6 +1445,7 @@ mod tests {
             success: true,
             duration_ms: 0,
             output_preview: "Answer delivered. Continuing.".into(),
+            display_meta: None,
         });
         apply_chat_event(&mut state, EventMsg::TurnComplete {
             turn_id: "t1".into(),
@@ -1463,6 +1487,7 @@ mod tests {
             success: true,
             duration_ms: 0,
             output_preview: "Continuing.".into(),
+            display_meta: None,
         });
         apply_chat_event(&mut state, EventMsg::TurnAborted {
             turn_id: "t1".into(),
@@ -1490,6 +1515,7 @@ mod tests {
             success: true,
             duration_ms: 0,
             output_preview: "Answer delivered. Continuing.".into(),
+            display_meta: None,
         });
         apply_chat_event(&mut state, EventMsg::AgentMessage {
             message: "初答。".into(),

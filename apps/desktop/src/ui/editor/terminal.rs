@@ -397,7 +397,7 @@ fn output(root: &Root) -> El {
         .w_full()
         .padding(10.0)
         .fill(palette.sidebar_bg)
-        .radius(9.0)
+        .radius(tokens::RADIUS_SM)
         .scroll(ScrollSpec { stick_bottom: true })
         .on_layout(resize);
     if !term.alternate && !term.history.is_empty() {
@@ -480,7 +480,7 @@ fn command_bar(t: &Terminal) -> El {
         .pr(3.0)
         .gap(6.0)
         .h(38.0)
-        .radius(9.0)
+        .radius(tokens::RADIUS_SM)
         .border(
             1.0,
             if t.draft.focused {

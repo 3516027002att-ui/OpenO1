@@ -65,7 +65,7 @@ pub fn chip_tx(
     selected: bool,
     on_press: impl Fn(&mut Root, &mut rune::Tx) + 'static,
 ) -> El {
-    chip_with_role("button", label, selected, on_press)
+    chip_with_role("button", label, selected, tokens::body(), on_press)
 }
 
 /// Tab item for use strictly inside a `role="tablist"` container.
@@ -82,13 +82,14 @@ pub fn tab_chip_tx(
     selected: bool,
     on_press: impl Fn(&mut Root, &mut rune::Tx) + 'static,
 ) -> El {
-    chip_with_role("tab", label, selected, on_press)
+    chip_with_role("tab", label, selected, tokens::body(), on_press)
 }
 
-fn chip_with_role(
+pub(super) fn chip_with_role(
     role: &'static str,
     label: &str,
     selected: bool,
+    font: rune::TextStyle,
     on_press: impl Fn(&mut Root, &mut rune::Tx) + 'static,
 ) -> El {
     let t = tokens::tokens();
@@ -110,7 +111,7 @@ fn chip_with_role(
         .motion(motion::indicator())
         .child(
             text(label)
-                .font(tokens::body())
+                .font(font)
                 .truncate()
                 .color(if selected { t.text } else { t.text_secondary }),
         )

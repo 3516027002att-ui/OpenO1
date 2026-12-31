@@ -1,6 +1,7 @@
 //! A small per-window history of destinations. Never store Chat DTOs, drafts
 //! or credentials here. A changed daemon invalidates the entire history.
 use crate::api::dto::{Chat, ProjectKind};
+use crate::app::state::SettingsTab;
 use crate::app::{Command, RightTab, Screen, ToastKind, UiHint};
 use crate::ui::{Root, adapter, sidebar, transcript, workdesk};
 use rune::Tx;
@@ -9,6 +10,7 @@ use std::collections::VecDeque;
 #[derive(Clone, PartialEq, Eq)]
 struct Place {
     screen: Screen,
+    settings_tab: SettingsTab,
     project: Option<String>,
     unassigned: bool,
     chat: Option<String>,
@@ -26,6 +28,7 @@ impl Place {
         let nav = &root.app.nav;
         Self {
             screen: nav.screen,
+            settings_tab: nav.settings_tab,
             project: nav.project_id.clone(),
             unassigned: nav.unassigned_only,
             chat: root.app.chat.chat_id.clone(),
@@ -136,12 +139,12 @@ impl History {
 }
 
 fn dismiss(root: &mut Root) {
+    root.app.library.action = None;
     root.ui.shell.navigation_id = root.ui.shell.navigation_id.wrapping_add(1);
     root.ui.shell.history.reveal = None;
     root.ui.shell.menu = None;
     root.ui.tree_modal_open = false;
     root.ui.screenshot_menu_open = false;
-    root.ui.shortcuts_open = false;
     root.ui.compose.dismiss();
     root.ui.workspace.dismiss();
     sidebar::close_actions(root);
@@ -216,29 +219,80 @@ fn switch_screen(root: &mut Root, destination: Screen, restored_scope: Option<bo
                 adapter::dispatch(root, Command::LoadLibrary { reset: true });
             }
         }
-        Screen::Memory if !root.app.memory.loading => {
-            adapter::dispatch(
-                root,
-                Command::LoadMemories {
-                    layer: None,
-                    status: None,
-                },
-            );
-        }
-        Screen::Models => {
-            adapter::dispatch(root, Command::LoadProviders);
-            adapter::dispatch(root, Command::LoadBindings);
-        }
         Screen::Settings => {
-            crate::ui::settings_view::refresh_max_agents(root);
-            crate::ui::settings_view::refresh_storage_policy(root);
+            refresh_settings_tab(root, root.app.nav.settings_tab);
         }
         Screen::Work => workdesk::reload(root),
         _ => {}
     }
 }
 
+fn refresh_settings_tab(root: &mut Root, tab: SettingsTab) {
+    if !workdesk::online(root) {
+        return;
+    }
+    match tab {
+        SettingsTab::General => {
+            crate::ui::settings_view::refresh_max_agents(root);
+            crate::ui::settings_view::refresh_storage_policy(root);
+        }
+        SettingsTab::Models => {
+            adapter::dispatch(root, Command::LoadProviders);
+            adapter::dispatch(root, Command::LoadBindings);
+            adapter::dispatch(root, Command::LoadSettings);
+        }
+        SettingsTab::Memory => {
+            if !root.app.memory.loading {
+                adapter::dispatch(
+                    root,
+                    Command::LoadMemories {
+                        layer: None,
+                        status: None,
+                    },
+                );
+            }
+        }
+        SettingsTab::Shortcuts => {}
+    }
+}
+
+pub(crate) fn go_settings(root: &mut Root, tab: SettingsTab, tx: &mut Tx) {
+    if root.app.nav.screen == Screen::Settings {
+        dismiss(root);
+        if root.app.nav.settings_tab != tab {
+            remember(root);
+            root.app.nav.settings_tab = tab;
+        }
+        refresh_settings_tab(root, tab);
+        tx.animated();
+        return;
+    }
+    if !root.app.prefs.right_collapsed {
+        tx.read_layout("panes", |root: &mut Root, rect, _| {
+            if !root.app.prefs.right_collapsed
+                && rect.is_some_and(|r| r[2] < crate::ui::tokens::PANEL_FOCUS_BELOW)
+            {
+                toggle_right(root);
+            }
+        });
+    }
+    transcript::bookmark(root, tx);
+    remember(root);
+    root.app.nav.settings_tab = tab;
+    screen(root, Screen::Settings);
+    tx.animated();
+}
+
 pub(crate) fn go(root: &mut Root, destination: Screen, tx: &mut Tx) {
+    if !root.app.prefs.right_collapsed {
+        tx.read_layout("panes", |root: &mut Root, rect, _| {
+            if !root.app.prefs.right_collapsed
+                && rect.is_some_and(|r| r[2] < crate::ui::tokens::PANEL_FOCUS_BELOW)
+            {
+                toggle_right(root);
+            }
+        });
+    }
     if root.app.nav.screen == destination {
         dismiss(root);
         return;
@@ -470,6 +524,7 @@ pub(super) fn travel(root: &mut Root, forward: bool, tx: &mut Tx) {
         root.ui.find_open = false;
         root.app.chat.select(None, None);
     }
+    root.app.nav.settings_tab = target.settings_tab;
     switch_screen(root, target.screen, Some(target.work_project_only));
     root.app.nav.work_scope_project_only = target.work_project_only;
     adapter::sync_selection(root);
@@ -584,6 +639,10 @@ pub(crate) fn show_panel(root: &mut Root, tab: RightTab) {
     }
     root.ui.shell.navigation_id = root.ui.shell.navigation_id.wrapping_add(1);
     root.ui.shell.menu = None;
+    if root.app.prefs.right_collapsed {
+        root.ui.shell.dock_outline = false;
+    }
+    root.ui.shell.panel_drag_width = None;
     root.app.prefs.right_collapsed = false;
     root.app.nav.right_tab = tab;
     if !workdesk::online(root) {
@@ -614,6 +673,8 @@ pub(crate) fn toggle_right(root: &mut Root) {
     if root.app.prefs.right_collapsed {
         show_panel(root, root.app.nav.right_tab);
     } else {
+        root.ui.shell.panel_drag_width = None;
+        root.ui.shell.dock_outline = false;
         root.ui.shell.navigation_id = root.ui.shell.navigation_id.wrapping_add(1);
         root.app.prefs.right_collapsed = true;
     }

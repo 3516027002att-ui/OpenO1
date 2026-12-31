@@ -30,6 +30,7 @@ use openo1_protocol::ReviewDecision;
 use openo1_protocol::SandboxPolicy;
 use openo1_protocol::TurnAbortReason;
 use openo1_protocol::UserInputItem;
+use openo1_protocol::WorkIntent;
 use openo1_tools::ApplyPatchMode;
 use openo1_tools::build_default_registry;
 use tokio::sync::oneshot;
@@ -92,6 +93,7 @@ impl From<CliSandbox> for SandboxPolicy {
 enum CliProfile {
     Standard,
     Boost,
+    Swarm,
     #[value(hide = true, alias = "deep-research", alias = "deep_research")]
     Pro,
 }
@@ -101,6 +103,7 @@ impl From<CliProfile> for OrchestrationProfileKind {
         match value {
             CliProfile::Standard => OrchestrationProfileKind::Standard,
             CliProfile::Boost => OrchestrationProfileKind::Boost,
+            CliProfile::Swarm => OrchestrationProfileKind::Swarm,
             CliProfile::Pro => OrchestrationProfileKind::Pro,
         }
     }
@@ -152,7 +155,7 @@ struct Cli {
     #[arg(long)]
     cwd: Option<PathBuf>,
 
-    /// Orchestration profile (`standard`, `boost`).
+    /// Orchestration profile. Select swarm for a named team with a shared message board.
     #[arg(long, value_enum, default_value_t = CliProfile::Standard)]
     profile: CliProfile,
 
@@ -531,9 +534,26 @@ async fn run_prompt(cli: Cli, raw_prompt: String) -> anyhow::Result<bool> {
     // Fail even if a /boost prefix or --workflow would otherwise mask the
     // explicit profile. No provider, workspace or session has been opened.
     if matches!(cli.profile, CliProfile::Pro) {
-        anyhow::bail!("work_tier_locked: Pro 已锁定。请选择 --profile standard 或 --profile boost。");
+        anyhow::bail!("work_tier_locked: Pro 已锁定。请使用 --profile standard、boost 或 swarm。");
     }
     let (profile, prompt_text) = parse_prompt_and_profile(raw_prompt, cli.profile);
+    let mut work_intent = None;
+    if matches!(cli.profile, CliProfile::Swarm) {
+        if profile == OrchestrationProfileKind::Boost {
+            anyhow::bail!("--profile swarm cannot be combined with a /boost prompt");
+        }
+        if cli.workflow.is_some() {
+            anyhow::bail!("--profile swarm cannot be combined with --workflow");
+        }
+        match WorkIntent::parse(&prompt_text) {
+            Some((WorkIntent::Plan, _)) => {
+                anyhow::bail!("--profile swarm cannot be combined with read-only /plan");
+            }
+            Some((WorkIntent::Goal, "")) => anyhow::bail!("/goal requires a task description"),
+            Some((WorkIntent::Goal, _)) => work_intent = Some(WorkIntent::Goal),
+            None => {}
+        }
+    }
     if cli.boost_route.is_some() && profile != OrchestrationProfileKind::Boost {
         anyhow::bail!("--boost-route requires --profile boost or a /boost prompt");
     }
@@ -572,6 +592,7 @@ async fn run_prompt(cli: Cli, raw_prompt: String) -> anyhow::Result<bool> {
     config.sandbox_policy = cli.sandbox.into();
 
     let mut engine = HeraclitusEngineConfig::new(config.cwd.clone(), config.workspace_root.clone());
+    engine.work_intent = work_intent;
     engine.workflow = workflow.map(Arc::new);
     if engine.workflow.is_none() {
         engine.execution_tier = match profile {
@@ -579,6 +600,7 @@ async fn run_prompt(cli: Cli, raw_prompt: String) -> anyhow::Result<bool> {
                 WorkExecutionTier::Standard
             }
             OrchestrationProfileKind::Boost => WorkExecutionTier::Boost,
+            OrchestrationProfileKind::Swarm => WorkExecutionTier::Swarm,
             OrchestrationProfileKind::Pro => WorkExecutionTier::Pro,
         };
         engine.boost_input.route = cli.boost_route.map(Into::into);
@@ -594,6 +616,7 @@ async fn run_prompt(cli: Cli, raw_prompt: String) -> anyhow::Result<bool> {
             max_turns: None,
         },
         OrchestrationProfileKind::Boost
+        | OrchestrationProfileKind::Swarm
         | OrchestrationProfileKind::Workflow
         | OrchestrationProfileKind::Pro => Op::BoostTurn {
             items: vec![UserInputItem::text(prompt_text)],

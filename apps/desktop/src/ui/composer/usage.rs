@@ -1,33 +1,28 @@
-//! The composer shows cumulative usage across the active dialog (never a
-//! single-call label) plus a context-window ring next to the send button with
-//! a hover detail card. Cache hits are already part of input tokens.
+//! Cumulative usage counts cache hits once. Context occupancy is a separate snapshot.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-use crate::api::dto::{
-    ChatContextStats, ChatRole, NodeVisibility, TokenUsage, WorkContextStats, WorkRecord,
-    WorkStatus,
-};
+use crate::api::dto::{ChatRole, NodeVisibility, TokenUsage, WorkRecord, WorkStatus};
 use crate::app::state::TokenDisplay;
 use crate::ui::{Root, icons, tokens};
 use rune::{Align, El, LineCap, Path, Shape, Side, StrokeStyle, col, el, row, text};
 
 pub(super) fn chat_usage(root: &Root) -> Option<El> {
     let usage = dialog_chat_usage(root)?;
-    bar(root, "对话累计", usage)
+    bar(root, ContextTarget::Chat, usage)
 }
 
 pub(in crate::ui) fn work_usage(root: &Root, work: &WorkRecord) -> Option<El> {
     // A REST snapshot and local SSE counters can overlap. No common
     // watermark is available, so never add one to the other.
     if reported(work.usage) {
-        return bar(root, "任务累计", work.usage);
+        return bar(root, ContextTarget::Work, work.usage);
     }
     let view = &root.app.works;
     if work.status != WorkStatus::Running || view.selected.as_deref() != Some(&work.id) {
         return None;
     }
-    bar(root, "任务累计", view.live_usage?)
+    bar(root, ContextTarget::Work, view.live_usage?)
 }
 
 fn dialog_chat_usage(root: &Root) -> Option<TokenUsage> {
@@ -147,41 +142,32 @@ fn format_grouped(n: u64) -> String {
     out.chars().rev().collect()
 }
 
-fn bar(root: &Root, scope: &'static str, usage: TokenUsage) -> Option<El> {
+fn bar(root: &Root, target: ContextTarget, usage: TokenUsage) -> Option<El> {
+    let (scope, key) = match target {
+        ContextTarget::Chat => ("对话累计", "composer-usage"),
+        ContextTarget::Work => ("任务累计", "work-usage"),
+    };
     let token_mode = root.app.prefs.display.token_display;
     let count = match token_mode {
         TokenDisplay::Total => usage.display_total(),
         TokenDisplay::Output => usage.output_tokens,
     };
     let cache = usage.cached_input_tokens;
-    // Missing per-provider counters are represented as `None`. Never claim
-    // zero cache hits when the provider omitted cache metrics.
-    if count == 0 && cache.is_none() {
+    if !reported(usage) {
         return None;
     }
     let t = tokens::tokens();
-    let mut summary = String::new();
-    if count > 0 {
-        summary.push_str(&format!("{} tok", compact_tokens(count)));
-    }
+    let mut summary = format!("{} tok", compact_tokens(count));
     let (hit_pct, cov_pct) = cache_metrics_text(usage);
     if let Some(hit) = &hit_pct {
-        if !summary.is_empty() {
-            summary.push_str(" · ");
-        }
-        summary.push_str(&format!("缓存命中率 {hit}"));
+        summary.push_str(&format!(" · 缓存命中率 {hit}"));
         if let Some(cov) = &cov_pct
             && usage.cache_reported_input_tokens < usage.input_tokens
         {
             summary.push_str(&format!(" · 数据覆盖率 {cov}"));
         }
-    } else if let Some(hits) = cache
-        && hits > 0
-    {
-        if !summary.is_empty() {
-            summary.push_str(" · ");
-        }
-        summary.push_str(&format!("缓存 {}", compact_tokens(hits)));
+    } else if let Some(hits) = cache {
+        summary.push_str(&format!(" · 缓存 {}", compact_tokens(hits)));
     }
 
     let mode_label = match token_mode {
@@ -189,7 +175,8 @@ fn bar(root: &Root, scope: &'static str, usage: TokenUsage) -> Option<El> {
         TokenDisplay::Output => "输出 Token",
     };
     let mut help = format!(
-        "{scope}（{mode_label}）：{} tok（输入 {} / 输出 {}）",
+        "{scope}（{mode_label}）{} tok\n总计 {} · 输入 {} · 输出 {}",
+        format_grouped(count),
         format_grouped(usage.display_total()),
         format_grouped(usage.input_tokens),
         format_grouped(usage.output_tokens),
@@ -215,10 +202,12 @@ fn bar(root: &Root, scope: &'static str, usage: TokenUsage) -> Option<El> {
     }
 
     let line = row()
-        .key("composer-usage")
+        .key(key)
         .role("group")
-        .label(scope)
+        .label(help.clone())
         .help(help)
+        .focusable(true)
+        .focus_ring(1.5, 1.0, t.iris_a)
         .w_full()
         .min_w(0.0)
         .px(8.0)
@@ -236,7 +225,81 @@ fn bar(root: &Root, scope: &'static str, usage: TokenUsage) -> Option<El> {
     Some(line)
 }
 
-fn active_context_stats(root: &Root) -> Option<&ChatContextStats> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContextTarget {
+    Chat,
+    Work,
+}
+
+impl ContextTarget {
+    fn visible(self, root: &Root) -> bool {
+        let ui = &root.ui.compose;
+        ui.context_hover.or(ui.context_focus) == Some(self)
+    }
+
+    fn update(self, slot: &mut Option<Self>, active: bool) {
+        if active {
+            *slot = Some(self);
+        } else if *slot == Some(self) {
+            *slot = None;
+        }
+    }
+}
+
+struct ContextDetails {
+    used: u64,
+    capacity: u64,
+    compact_at: u64,
+    active_items: usize,
+    compacted_items: usize,
+    compacted_tokens: u64,
+    percent: u8,
+    compacting: bool,
+    estimated: bool,
+}
+
+impl ContextDetails {
+    fn fraction(&self) -> f32 {
+        (self.used as f32 / self.capacity as f32).min(1.0)
+    }
+
+    fn threshold(&self) -> Option<u64> {
+        (1..=self.capacity).contains(&self.compact_at).then_some(self.compact_at)
+    }
+
+    fn threshold_label(&self) -> String {
+        let Some(target) = self.threshold() else { return "未上报".into() };
+        let pct = format_percent(target as f64 / self.capacity as f64);
+        format!("{pct}（{} tok）", compact_tokens(target))
+    }
+
+    fn notice(&self) -> Option<&'static str> {
+        if self.compacting {
+            return Some("正在压缩");
+        }
+        let target = self.threshold()?;
+        if self.used >= target {
+            Some("已到自动压缩阈值")
+        } else if self.used >= target - target / 10 {
+            Some("接近自动压缩阈值")
+        } else {
+            None
+        }
+    }
+
+    fn color(&self) -> rune::Color {
+        let t = tokens::tokens();
+        if self.compacting {
+            t.accent_text
+        } else if self.notice().is_some() {
+            t.warn
+        } else {
+            t.text_secondary
+        }
+    }
+}
+
+fn active_context_stats(root: &Root) -> Option<ContextDetails> {
     let app = &root.app;
     if !app.has_chat_surface() {
         return None;
@@ -248,27 +311,28 @@ fn active_context_stats(root: &Root) -> Option<&ChatContextStats> {
         .or_else(|| app.chat.tree.as_ref().and_then(|t| t.context_stats.as_ref()))?;
     (stats.max_tokens > 0
         && (stats.total_items > 0 || stats.used_tokens > 0 || stats.compacted_items > 0))
-        .then_some(stats)
+        .then_some(ContextDetails {
+            used: stats.used_tokens,
+            capacity: stats.max_tokens,
+            compact_at: stats.auto_compact_at_tokens,
+            active_items: stats.active_items,
+            compacted_items: stats.compacted_items,
+            compacted_tokens: stats.compacted_tokens,
+            percent: stats.percent,
+            compacting: app.chat.compacting,
+            estimated: stats.is_estimated,
+        })
 }
 
 fn ring_widget(
     key: &'static str,
     pct_key: &'static str,
-    used_tokens: u64,
-    max_tokens: u64,
-    percent: u8,
-    compacting: bool,
-    on_hover: impl Fn(&mut Root, bool) + 'static,
+    target: ContextTarget,
+    stats: ContextDetails,
 ) -> El {
     let t = tokens::tokens();
-    let ratio = (used_tokens as f32 / max_tokens.max(1) as f32).clamp(0.0, 1.0);
-    let ring_color = if percent >= 85 {
-        t.error
-    } else if percent >= 65 {
-        t.warn
-    } else {
-        t.text_secondary
-    };
+    let ratio = stats.fraction();
+    let ring_color = stats.color();
     let track_color = t.text.alpha(0.14);
     let size = 15.0_f32;
     let center = [size * 0.5, size * 0.5];
@@ -291,15 +355,23 @@ fn ring_widget(
             ring_color,
         );
     }
-    let pct_text = if compacting {
+    let pct_text = if stats.compacting {
         "压缩中".to_owned()
     } else {
-        format!("{percent}%")
+        format!("{}%", stats.percent)
     };
+    let mut description = format!("上下文占用 {}%，{} / {} tok，自动压缩阈值 {}",
+        stats.percent, stats.used, stats.capacity, stats.threshold_label());
+    if let Some(info) = stats.notice() {
+        description.push('，');
+        description.push_str(info);
+    }
     row()
         .key(key)
         .role("status")
-        .label(format!("上下文占用 {percent}%"))
+        .label(description)
+        .focusable(true)
+        .focus_ring(1.5, 1.0, t.iris_a)
         .h(28.0)
         .px(6.0)
         .gap(5.0)
@@ -307,62 +379,47 @@ fn ring_widget(
         .items_center()
         .hover(t.text.alpha(0.05))
         .on_hover_change(move |root: &mut Root, inside: bool, _| {
-            on_hover(root, inside);
+            target.update(&mut root.ui.compose.context_hover, inside);
+        })
+        .on_focus_change(move |root: &mut Root, focused, tx| {
+            target.update(&mut root.ui.compose.context_focus, focused && tx.focus_visible());
         })
         .child(el().size(size, size).min_w(size).min_h(size).shape(shape))
         .child(
             text(pct_text)
                 .key(pct_key)
                 .font(tokens::tabular(tokens::caption()))
-                .color(if percent >= 85 {
-                    t.error
-                } else {
-                    t.text_secondary
-                }),
+                .color(ring_color),
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn tooltip_card(
     key: &'static str,
     anchor: &'static str,
-    used_tokens: u64,
-    max_tokens: u64,
-    auto_compact_at_tokens: u64,
-    active_items: usize,
-    compacted_items: usize,
-    compacted_tokens: u64,
-    percent: u8,
+    stats: ContextDetails,
     usage: Option<TokenUsage>,
     footer_hint: Option<&'static str>,
 ) -> El {
     let t = tokens::tokens();
-    let ratio = (used_tokens as f32 / max_tokens.max(1) as f32).clamp(0.0, 1.0);
-    let fill_color = if percent >= 85 {
-        t.error
-    } else if percent >= 65 {
-        t.warn
-    } else {
-        t.accent_text
-    };
+    let ratio = stats.fraction();
+    let fill_color = stats.color();
     let bar_w = 228.0_f32;
     let filled_w = (bar_w * ratio).clamp(if ratio > 0.0 { 3.0 } else { 0.0 }, bar_w);
-    let auto_ratio =
-        (auto_compact_at_tokens as f32 / max_tokens.max(1) as f32).clamp(0.0, 1.0);
-    let threshold_x = (bar_w * auto_ratio).clamp(0.0, bar_w - 1.5);
-
-    let progress_bar = el()
+    let mut progress_bar = el()
         .w(bar_w)
         .h(5.0)
         .radius(3.0)
         .fill(t.text.alpha(0.10))
-        .child(el().w(filled_w).h(5.0).radius(3.0).fill(fill_color))
-        .child(
+        .child(el().w(filled_w).h(5.0).radius(3.0).fill(fill_color));
+    if let Some(target) = stats.threshold() {
+        let threshold_x = (bar_w * target as f32 / stats.capacity as f32).min(bar_w - 1.5);
+        progress_bar = progress_bar.child(
             el().w(1.5)
                 .h(7.0)
                 .pin(Some(threshold_x), Some(-1.0), None, None)
                 .fill(t.text.alpha(0.32)),
         );
+    }
 
     let stat_row = |label: &'static str, value: String| {
         row()
@@ -388,9 +445,9 @@ fn tooltip_card(
         .anchored_fit(anchor, Side::Top, Align::End, 8.0)
         .anchored_in("root")
         .w(252.0)
-        .padding(12.0)
-        .gap(8.0)
-        .radius(12.0)
+        .padding(tokens::S3)
+        .gap(tokens::S2)
+        .radius(tokens::RADIUS_LG)
         .fill(t.card)
         .border(1.0, t.separator)
         .raise()
@@ -405,28 +462,29 @@ fn tooltip_card(
                         .color(t.text),
                 )
                 .child(
-                    text(format!("{percent}%"))
+                    text(format!("{}%", stats.percent))
                         .font(tokens::tabular(rune::TextStyle::new(13.0, 600.0).lh(18.0)))
                         .color(fill_color),
                 ),
         )
         .child(progress_bar)
         .child(stat_row(
-            "当前 / 上限",
+            if stats.estimated { "估算 / 上限" } else { "当前 / 上限" },
             format!(
                 "{} / {}",
-                format_grouped(used_tokens),
-                format_grouped(max_tokens)
+                format_grouped(stats.used),
+                format_grouped(stats.capacity)
             ),
         ))
-        .child(stat_row("活跃消息", format!("{active_items} 条")));
+        .child(stat_row("活跃消息", format!("{} 条", stats.active_items)));
 
-    if compacted_items > 0 {
+    if stats.compacted_items > 0 {
         card = card.child(stat_row(
             "已压缩历史",
             format!(
-                "{compacted_items} 条（约 {} tok）",
-                compact_tokens(compacted_tokens)
+                "{} 条（约 {} tok）",
+                stats.compacted_items,
+                compact_tokens(stats.compacted_tokens)
             ),
         ));
     }
@@ -450,10 +508,10 @@ fn tooltip_card(
             _ => {}
         }
     }
-    card = card.child(stat_row(
-        "自动压缩阈值",
-        format!("80%（{} tok）", compact_tokens(auto_compact_at_tokens)),
-    ));
+    card = card.child(stat_row("自动压缩阈值", stats.threshold_label()));
+    if let Some(info) = stats.notice() {
+        card = card.child(text(info).font(tokens::caption()).color(fill_color));
+    }
     if let Some(hint) = footer_hint {
         card = card.child(text(hint).font(tokens::caption()).color(t.text_tertiary));
     }
@@ -468,42 +526,43 @@ pub(super) fn context_ring(root: &Root) -> Option<El> {
     Some(ring_widget(
         "composer-context",
         "composer-context-pct",
-        stats.used_tokens,
-        stats.max_tokens,
-        stats.percent,
-        root.app.chat.compacting,
-        |root, inside| root.ui.compose.context_hover = inside,
+        ContextTarget::Chat,
+        stats,
     ))
 }
 
 pub(in crate::ui) fn context_tooltip(root: &Root) -> Option<El> {
-    if !root.ui.compose.context_hover || root.ui.compose.menu.is_some() {
+    if !ContextTarget::Chat.visible(root) || root.ui.compose.menu.is_some() {
         return None;
     }
     let stats = active_context_stats(root)?;
     Some(tooltip_card(
         "composer-context-tooltip",
         "composer-context",
-        stats.used_tokens,
-        stats.max_tokens,
-        stats.auto_compact_at_tokens,
-        stats.active_items,
-        stats.compacted_items,
-        stats.compacted_tokens,
-        stats.percent,
+        stats,
         dialog_chat_usage(root),
         Some("输入 /compact 可手动压缩上下文"),
     ))
 }
 
-fn active_work_context_stats<'a>(root: &'a Root, work: &WorkRecord) -> Option<&'a WorkContextStats> {
+fn active_work_context_stats(root: &Root, work: &WorkRecord) -> Option<ContextDetails> {
     let view = &root.app.works;
     if view.selected.as_deref() != Some(&work.id) {
         return None;
     }
     let stats = view.context_stats.as_ref()?;
     (stats.max_tokens > 0 && (stats.total_items > 0 || stats.used_tokens > 0 || stats.compacted_items > 0))
-        .then_some(stats)
+        .then_some(ContextDetails {
+            used: stats.used_tokens,
+            capacity: stats.max_tokens,
+            compact_at: stats.auto_compact_at_tokens,
+            active_items: stats.active_items,
+            compacted_items: stats.compacted_items,
+            compacted_tokens: stats.compacted_tokens,
+            percent: stats.percent,
+            compacting: false,
+            estimated: stats.is_estimated,
+        })
 }
 
 pub(in crate::ui) fn work_context_ring(root: &Root, work: &WorkRecord) -> Option<El> {
@@ -511,16 +570,13 @@ pub(in crate::ui) fn work_context_ring(root: &Root, work: &WorkRecord) -> Option
     Some(ring_widget(
         "work-composer-context",
         "work-composer-context-pct",
-        stats.used_tokens,
-        stats.max_tokens,
-        stats.percent,
-        false,
-        |root, inside| root.ui.compose.work_context_hover = inside,
+        ContextTarget::Work,
+        stats,
     ))
 }
 
 pub(in crate::ui) fn work_context_tooltip(root: &Root) -> Option<El> {
-    if !root.ui.compose.work_context_hover
+    if !ContextTarget::Work.visible(root)
         || root.ui.workspace.permission_menu_open()
         || !crate::ui::workdesk::work_conversation_visible(root)
     {
@@ -539,13 +595,7 @@ pub(in crate::ui) fn work_context_tooltip(root: &Root) -> Option<El> {
     Some(tooltip_card(
         "work-context-tooltip",
         "work-composer-context",
-        stats.used_tokens,
-        stats.max_tokens,
-        stats.auto_compact_at_tokens,
-        stats.active_items,
-        stats.compacted_items,
-        stats.compacted_tokens,
-        stats.percent,
+        stats,
         usage,
         None,
     ))
@@ -554,6 +604,65 @@ pub(in crate::ui) fn work_context_tooltip(root: &Root) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::dto::ChatContextStats;
+
+    #[test]
+    fn context_focus_shows_reported_threshold_and_dismisses_without_changing_focus() {
+        let mut root = Root::new();
+        root.app.chat.chat_id = Some("active".into());
+        root.app.chat.context_stats = Some(ChatContextStats {
+            used_tokens: 610,
+            max_tokens: 1_000,
+            auto_compact_at_tokens: 675,
+            percent: 61,
+            ..Default::default()
+        });
+        let mut rt = rune::Runtime::new(root, |root, _| {
+            col().key("root").size(500.0, 420.0).items_end().justify_end()
+                .children(context_ring(root))
+                .children(context_tooltip(root))
+        }, (500.0, 420.0), rune::Env::new(false, 1.0));
+        rt.frame(1.0 / 60.0);
+        rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("composer-context-tooltip").is_some());
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("67.5%（675 tok）")));
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("接近自动压缩阈值")));
+        rt.update(|root, _| root.app.chat.context_stats.as_mut().unwrap().auto_compact_at_tokens = 0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("未上报")));
+        assert!(!rt.elements().iter().any(|e| e.text.as_deref() == Some("接近自动压缩阈值")));
+        rt.update(|root, _| assert!(root.ui.compose.dismiss()));
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("composer-context-tooltip").is_none());
+        assert_eq!(rt.presented_focus_key(), Some("composer-context"));
+    }
+
+    #[test]
+    fn selected_token_mode_has_the_same_count_in_the_label_and_summary() {
+        let mut root = Root::new();
+        root.app.prefs.display.token_display = TokenDisplay::Output;
+        let mut rt = rune::Runtime::new(root, |root, _| {
+            bar(root, ContextTarget::Chat, TokenUsage::with_cache_metrics(900, 100, None, 1000)).unwrap()
+        }, (600.0, 80.0), rune::Env::new(false, 1.0));
+        for (mode, summary, stats) in [
+            (TokenDisplay::Output, "100 tok", "输出 Token）100 tok"),
+            (TokenDisplay::Total, "1K tok", "总 Token）1,000 tok"),
+        ] {
+            rt.update(|root, _| root.app.prefs.display.token_display = mode);
+            rt.frame(1.0 / 60.0);
+            let nodes = rt.elements();
+            let find = |key: &str| nodes.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+            assert_eq!(find("usage-tokens").text.as_deref(), Some(summary));
+            let label = find("composer-usage").accessible_name.as_deref().unwrap();
+            assert!(label.contains(stats), "{label}");
+            assert!(label.contains("输入 900") && label.contains("输出 100"));
+            assert!(label.contains("未上报"));
+        }
+    }
 
     #[test]
     fn cache_metrics_text_matches_three_turn_baseline_and_distinguishes_zero_from_unknown() {

@@ -37,7 +37,8 @@ pub struct FirstTurn {
     retries: BTreeMap<Project, Attempt>,
     temporary: Option<Temporary>,
     cleanup: Option<rune::task::Queue<Cleanup>>,
-    pub(super) posting: BTreeMap<u64, SavedDraft>,
+    pub(super) posting: BTreeMap<u64, drafts::Posting>,
+    pub(super) drafts: drafts::DraftStore,
     alternates: BTreeMap<Owner, VecDeque<Owner>>,
 }
 
@@ -166,7 +167,7 @@ pub(crate) fn first_turn_has_file(state: &FirstTurn, id: u64) -> bool {
         .pending
         .values()
         .map(|creation| &creation.submitted)
-        .chain(state.posting.values())
+        .chain(state.posting.values().map(|post| &post.submitted))
         .any(|draft| {
             draft
                 .composer
@@ -193,8 +194,12 @@ struct Creation {
     left_chat: bool,
 }
 
+pub(super) fn creating(state: &FirstTurn, project: &Project) -> bool {
+    state.pending.contains_key(project)
+}
+
 pub fn first_turn_pending(root: &Root) -> bool {
-    root.app.chat.chat_id.is_none() && root.ui.first_turn.pending.contains_key(&scope(&root.app))
+    root.app.chat.chat_id.is_none() && creating(&root.ui.first_turn, &scope(&root.app))
 }
 
 pub fn new_chat(root: &mut Root) {
@@ -224,7 +229,7 @@ pub(super) fn entrance(project: &Project) -> Owner {
     )
 }
 
-fn displayed(root: &Root) -> &Owner {
+pub(super) fn displayed(root: &Root) -> &Owner {
     root.app
         .draft_owner
         .as_ref()
@@ -670,6 +675,7 @@ fn queue_removal(root: &mut Root) {
 
 pub(super) fn flush(root: &mut Root, cleanup: &Arc<rune::QuitCleanup>) {
     queue_removal(root);
+    root.ui.first_turn.drafts.flush(cleanup);
     // A conversation may just have been closed. The outstanding DELETE
     // still needs the quit barrier even when no session is selected.
     if let Some(queue) = &root.ui.first_turn.cleanup {

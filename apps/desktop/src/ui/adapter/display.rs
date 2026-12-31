@@ -13,6 +13,30 @@ use crate::ui::Root;
 
 type EffortMemory = std::collections::BTreeMap<String, crate::api::dto::ReasoningEffort>;
 
+/// Applies persisted display preferences on startup.
+/// Fresh launches always start with the right panel closed, so a stale
+/// `panel_swapped: true` on disk must never ambush the user even if they open
+/// Workspace before the async load finishes.
+pub(in crate::ui) fn apply_loaded_display_prefs(
+    root: &mut Root,
+    mut prefs: DisplayPreferences,
+) {
+    prefs.panel_swapped = false;
+    root.app.prefs.display = prefs;
+    crate::ui::settings_view::sync_max_agents_input(
+        root,
+        prefs.work_max_concurrent_agents,
+    );
+    if prefs.work_max_concurrent_agents_pending_sync {
+        crate::ui::settings_view::sync_pending_max_agents(root);
+    }
+    crate::ui::settings_view::refresh_storage_policy(root);
+    let editor = &root.ui.project_editor;
+    if editor.id.is_none() && !editor.permission_edited {
+        root.ui.new_project_permission = editor.initial_permission(prefs.work_permission());
+    }
+}
+
 pub fn load(root: &mut Root) {
     if root.app.is_preview() {
         return;
@@ -39,21 +63,7 @@ pub fn load(root: &mut Root) {
             }
             match result {
                 Ok(prefs) => {
-                    root.app.prefs.display = prefs;
-                    crate::ui::settings_view::sync_max_agents_input(
-                        root,
-                        prefs.work_max_concurrent_agents,
-                    );
-                    if prefs.work_max_concurrent_agents_pending_sync {
-                        crate::ui::settings_view::sync_pending_max_agents(root);
-                    }
-                    if prefs.library_storage_policy_pending_sync {
-                        crate::ui::settings_view::sync_pending_storage_policy(root);
-                    }
-                    let editor = &root.ui.project_editor;
-                    if editor.id.is_none() && !editor.permission_edited {
-                        root.ui.new_project_permission = editor.initial_permission(prefs.work_permission());
-                    }
+                    apply_loaded_display_prefs(root, prefs);
                 }
                 Err(_) => root
                     .app
@@ -84,13 +94,16 @@ fn writer(handle: rune::AppHandle<Root>) -> task::Queue<Write> {
         match job {
             Write::Save(prefs) => {
                 let failed = display::save(prefs).is_err();
-                handle.update(move |root, _| {
+                handle.update(move |root, tx| {
                     root.app.prefs.display_saving = None;
                     if root.app.prefs.display != prefs {
                         save(root);
                     } else {
                         root.app.prefs.display_unsaved = failed;
                         crate::ui::settings_view::on_display_saved(root, !failed);
+                        if failed {
+                            crate::ui::settings_view::reveal_policy_error(root, tx);
+                        }
                     }
                 });
             }
@@ -158,7 +171,10 @@ pub fn save(root: &mut Root) {
         .display_writer
         .get_or_insert_with(|| writer(handle.clone()));
     prefs.display_unsaved = queue.send(Write::Save(prefs.display)).is_err();
-    if !prefs.display_unsaved {
+    if prefs.display_unsaved {
+        root.ui.display_writer = None;
+        crate::ui::settings_view::on_display_saved(root, false);
+    } else {
         prefs.display_saving = Some(prefs.display);
     }
 }

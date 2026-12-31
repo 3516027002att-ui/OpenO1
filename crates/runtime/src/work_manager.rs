@@ -91,7 +91,22 @@ use crate::model_pool::WorkModels;
 
 pub(crate) mod permissions;
 mod project_memory;
+mod swarm;
 mod workspace;
+
+fn work_stop_message(reason: openo1_protocol::TurnAbortReason) -> &'static str {
+    use openo1_protocol::TurnAbortReason::*;
+    match reason {
+        Interrupted => "任务已停止。",
+        GoalBlocked => "任务受阻，请补充信息或处理依赖。",
+        GoalStalled => "任务暂时没有新进展，已暂停。",
+        MaxTurnsReached => "已达到本次任务的执行轮数上限。",
+        BudgetExhausted => "本次任务的预算已用尽。",
+        VerificationFailed => "结果未通过核验，尚未交付。",
+        Denied => "必要操作未获批准，任务已停止。",
+        Error => "执行中发生错误，任务未完成。",
+    }
+}
 
 /// Keep stored tiers and their aliases readable. Only an explicit request
 /// should fail here. Obsolete desktop defaults are handled separately.
@@ -324,6 +339,7 @@ struct WorkProgress {
     steering_scope: Option<EventScope>,
     single_agent: bool,
     boost: bool,
+    swarm: Option<swarm::SwarmRoster>,
     queued: u64,
     delivered: u64,
     latest: Option<Box<EventMsg>>,
@@ -331,6 +347,33 @@ struct WorkProgress {
 }
 
 impl WorkProgress {
+    fn validate_target(&self, target: &str) -> RuntimeResult<()> {
+        if self.single_agent && (self.boost || target != "standard_agent") {
+            return Err(RuntimeError::InvalidArgument(
+                "当前任务由单个 Agent 执行，请省略 target_worker_id 向任务补充指令。".into(),
+            ));
+        }
+        if let Some(roster) = &self.swarm {
+            roster.validate_target(target)?;
+        }
+        Ok(())
+    }
+
+    fn validate_injection(
+        &self,
+        injection: &WorkInjection,
+        persist_new: bool,
+    ) -> RuntimeResult<()> {
+        // Replay retains the already admitted target, even before a resumed
+        // coordinator publishes the first roster for this execution.
+        if (persist_new || self.single_agent)
+            && let Some(target) = &injection.target_worker_id
+        {
+            self.validate_target(target)?;
+        }
+        Ok(())
+    }
+
     fn observe(&mut self, event: &EventMsg) {
         let Some(id) = self.steering_scope.as_ref().and_then(|s| s.work_id.as_ref()) else {
             return;
@@ -869,8 +912,17 @@ impl WorkManager {
             ));
         }
 
+        let explicit_swarm = req.execution_tier == Some(OrchestrationProfileKind::Swarm);
         self.resolve_preferences(&mut req).await?;
         let intent = WorkIntent::parse(&req.prompt).map(|pair| pair.0);
+        if (explicit_swarm && intent == Some(WorkIntent::Plan))
+            || (req.execution_tier == Some(OrchestrationProfileKind::Swarm)
+                && (req.workflow_json.is_some() || req.boost_route.is_some()))
+        {
+            return Err(RuntimeError::InvalidArgument(
+                "Swarm 任务不能同时指定只读规划、可执行工作流或 Boost 专员路线。".into(),
+            ));
+        }
         if intent == Some(WorkIntent::Plan) {
             if req.workflow_json.is_some() || req.boost_route.is_some() {
                 return Err(RuntimeError::InvalidArgument(
@@ -1300,8 +1352,7 @@ impl WorkManager {
             let pending_injections = manager
                 .recovery_repo
                 .reconcile_injections_on_resume(&work.id, &consumed_ids, ckpt_seq)
-                .await
-                .unwrap_or_default();
+                .await?;
             let running_record = manager
                 .works_repo
                 .update_work_state_checked(
@@ -1417,7 +1468,7 @@ impl WorkManager {
             UpdateWorkState {
                 status: Some(WorkStatus::Cancelled),
                 phase: Some("aborted".to_string()),
-                error_message: Some(Some("Marked cancelled while inactive".into())),
+                error_message: Some(Some("任务已取消。".into())),
                 ..Default::default()
             },
         )
@@ -1523,14 +1574,7 @@ impl WorkManager {
             let guard = progress
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.single_agent
-                && let Some(ref target) = injection.target_worker_id
-                && (guard.boost || target != "standard_agent")
-            {
-                return Err(RuntimeError::InvalidArgument(
-                    "当前任务由单个 Agent 执行，请省略 target_worker_id 向任务补充指令。".into(),
-                ));
-            }
+            guard.validate_injection(&injection, persist_new)?;
             if !guard.inject_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
                 return Err(RuntimeError::conflict(
                     "work_not_running",
@@ -1574,13 +1618,12 @@ impl WorkManager {
             let mut progress = progress
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if progress.single_agent
-                && let Some(target) = injection.target_worker_id.take()
-                && (progress.boost || target != "standard_agent")
-            {
-                Err(RuntimeError::InvalidArgument(
-                    "当前任务由单个 Agent 执行，请省略 target_worker_id 向任务补充指令。".into(),
-                ))
+            let validation = progress.validate_injection(&injection, persist_new);
+            if progress.single_agent {
+                injection.target_worker_id = None;
+            }
+            if let Err(err) = validation {
+                Err(err)
             } else if !progress
                 .inject_tx
                 .as_ref()
@@ -1612,7 +1655,7 @@ impl WorkManager {
             if let Some(id) = persisted_id {
                 let _ = self
                     .recovery_repo
-                    .transition_injection_state(&id, WorkInjectionState::Cancelled, None)
+                    .transition_work_injection_state(work_id, &id, WorkInjectionState::Cancelled, None)
                     .await;
             }
             return Err(err);
@@ -1634,9 +1677,9 @@ impl WorkManager {
             guard
                 .get(work_id)
                 .and_then(|s| s.running())
-                .map(|h| h.worker_control_tx.clone())
+                .map(|h| (h.worker_control_tx.clone(), Arc::clone(&h.progress)))
         };
-        let Some(tx) = tx else {
+        let Some((tx, progress)) = tx else {
             let _ = self.get_work(work_id).await?;
             return Err(RuntimeError::conflict(
                 "work_not_running",
@@ -1646,13 +1689,19 @@ impl WorkManager {
                 Value::Null,
             ));
         };
-        let tx = tx.ok_or_else(|| RuntimeError::conflict(
-            "worker_control_unsupported",
-            "work",
-            work_id,
-            "单 Agent 任务没有可单独控制的子成员。请直接补充指令或停止整个任务。",
-            Value::Null,
-        ))?;
+        let tx = tx.ok_or_else(|| {
+            RuntimeError::conflict(
+                "worker_control_unsupported",
+                "work",
+                work_id,
+                "单 Agent 任务没有可单独控制的子成员。请直接补充指令或停止整个任务。",
+                Value::Null,
+            )
+        })?;
+        let progress = progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        progress.validate_target(&worker_id)?;
         tx.send((worker_id, action)).map_err(|_| {
             RuntimeError::conflict(
                 "work_not_running",
@@ -2042,14 +2091,26 @@ impl WorkManager {
             PreparedWorkResume::is_boost,
         );
         let single_agent = path == WorkModelPath::Standard;
-        let track_steering = single_agent || boost;
+        let swarm = work.execution_tier == OrchestrationProfileKind::Swarm;
+        let track_steering = single_agent || boost || swarm;
         let progress = Arc::new(StdMutex::new(WorkProgress {
             inject_tx: Some(inject_tx),
             steering_scope: track_steering.then(|| scope.clone()),
             single_agent,
             boost,
+            swarm: swarm.then(swarm::SwarmRoster::default),
             ..Default::default()
         }));
+        let swarm_bridge = swarm.then(|| {
+            let bridge = Arc::new(swarm::SwarmBridge {
+                repo: self.works_repo.clone(),
+                scope: scope.clone(),
+                bus: Arc::clone(&self.event_bus),
+                progress: Arc::clone(&progress),
+            });
+            engine_cfg.swarm_store = Some(bridge.clone());
+            bridge
+        });
 
         let phase_tracker = Arc::new(StdRwLock::new(work.phase.clone()));
         let usage_tracker = Arc::new(StdRwLock::new(work.usage));
@@ -2232,7 +2293,7 @@ impl WorkManager {
                     }
                     EventMsg::BoostProgress { .. }
                     | EventMsg::VerificationRecorded { .. }
-                    | EventMsg::WorkSteering { .. } if track_steering => {
+                    | EventMsg::WorkSteering { .. } if track_steering && !swarm => {
                         progress_cb
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2245,6 +2306,11 @@ impl WorkManager {
 
             let mut interactive_tools = mgr.questions.tools(scope.clone());
             interactive_tools.register(crate::chat_tools::ReadAttachmentTool::for_work(
+                mgr.recovery_repo.clone(),
+                mgr.library_repo.clone(),
+                work_id.clone(),
+            ));
+            interactive_tools.register(crate::chat_tools::WriteAttachmentTool::for_work(
                 mgr.recovery_repo.clone(),
                 mgr.library_repo.clone(),
                 work_id.clone(),
@@ -2268,13 +2334,16 @@ impl WorkManager {
                       _ => return,
                   };
                   let repo = recovery_obs.clone();
+                  let swarm = swarm_bridge.clone();
                   let id = iid.to_owned();
                   if let Some(ref handle) = rt_handle {
                       let jh = handle.spawn(async move {
-                          if let Err(err) = repo
-                              .transition_injection_state(&id, target_state, ckpt_seq)
-                              .await
-                          {
+                          let result = if let Some(bridge) = swarm {
+                              bridge.observe_injection(&repo, &id, target_state, ckpt_seq).await
+                          } else {
+                              repo.transition_injection_state(&id, target_state, ckpt_seq).await.map(drop)
+                          };
+                          if let Err(err) = result {
                               tracing::warn!(injection_id = %id, %err, "failed updating work injection state");
                           }
                       });
@@ -2444,13 +2513,16 @@ impl WorkManager {
                             if status == WorkStatus::Failed && let Some(issue) = models.failure.get() {
                                 return issue.clone();
                             }
-                            format!(
-                                "Work '{}' finished with status {} (tool_calls={}, files_changed={})",
-                                work.title,
-                                status.as_str(),
-                                outcome.tool_calls_count,
-                                diff_files.len()
-                            )
+                            if let Some(reason) = outcome.abort_reason {
+                                return work_stop_message(reason).to_owned();
+                            }
+                            match status {
+                                WorkStatus::Completed => "任务已完成。",
+                                WorkStatus::Cancelled => "任务已取消。",
+                                WorkStatus::Paused => "任务已暂停。",
+                                _ => "任务未完成，请查看执行详情。",
+                            }
+                            .to_owned()
                         });
                         if outcome.fast_path && !outcome.completed && !review {
                             remaining_gaps.push(summary.clone());
@@ -2461,7 +2533,7 @@ impl WorkManager {
                         } else if status == WorkStatus::Failed {
                             models.failure.get().cloned()
                                 .or_else(|| outcome.fast_path.then(|| summary.clone()))
-                                .or_else(|| outcome.abort_reason.map(|r| format!("Work aborted: {r:?}")))
+                                .or_else(|| outcome.abort_reason.map(|r| work_stop_message(r).to_owned()))
                         } else {
                             None
                         };
@@ -2498,12 +2570,12 @@ impl WorkManager {
                         (
                             WorkStatus::Failed,
                             "aborted".to_string(),
-                            format!("Work '{}' failed: {err_str}", work.title),
+                            "无法恢复此任务，请核对工作区和原任务的执行记录。".to_owned(),
                             Some(json!({
                                 "worked_ms": worked_ms,
                                 "error": err_str,
                             })),
-                            Some(err_str),
+                            Some("无法恢复此任务，请核对工作区和原任务的执行记录。".to_owned()),
                             usage,
                         )
                     }
@@ -2667,6 +2739,7 @@ impl WorkManager {
                 WorkExecutionTier::Standard
             }
             OrchestrationProfileKind::Boost => WorkExecutionTier::Boost,
+            OrchestrationProfileKind::Swarm => WorkExecutionTier::Swarm,
             OrchestrationProfileKind::Pro => WorkExecutionTier::Pro,
         };
         cfg.workflow = workflow;

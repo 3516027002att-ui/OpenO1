@@ -6,6 +6,8 @@ use openo1_protocol::ContentItem;
 use openo1_protocol::ResponseItem;
 use openo1_protocol::Role;
 use openo1_protocol::TokenUsage;
+use openo1_protocol::join_endpoint_path;
+use openo1_protocol::normalize_provider_base_url;
 use openo1_tools::ApplyPatchMode;
 use openo1_tools::ToolSpec;
 use serde_json::Value;
@@ -37,13 +39,14 @@ pub struct ResponsesApiClient {
 }
 
 impl ResponsesApiClient {
-    pub fn new(config: ProviderConfig) -> Result<Self, ModelError> {
+    pub fn new(mut config: ProviderConfig) -> Result<Self, ModelError> {
+        config.base_url = normalize_provider_base_url(&config.base_url);
         let client = build_http_client(&config.base_url, config.request_timeout)?;
         Ok(Self { client, config })
     }
 
     fn endpoint(&self) -> String {
-        format!("{}/responses", self.config.base_url.trim_end_matches('/'))
+        join_endpoint_path(&self.config.base_url, "/responses")
     }
 
     pub(crate) fn build_request_body(&self, req: &ModelRequest) -> Value {

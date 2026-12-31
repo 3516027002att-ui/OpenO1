@@ -66,11 +66,13 @@ fn tab_button(
     tab: RightTab,
     key: &str,
     label: &str,
-    count: usize,
-    compact: bool,
+    count: Option<usize>,
+    width: f32,
 ) -> El {
     let t = tokens::tokens();
     let selected = root.app.nav.right_tab == tab;
+    let compact = width < 540.0;
+    let icons_only = width < 416.0;
     let glyph = match tab {
         RightTab::Work => "layers",
         RightTab::Diff => "changes",
@@ -78,17 +80,22 @@ fn tab_button(
         RightTab::Editor => "pencil",
         RightTab::Canvas => "canvas",
     };
+    let aria_label = match count {
+        Some(n) => format!("{label} {n}"),
+        None => label.to_owned(),
+    };
     let mut button = row()
         .key(key)
         .role("tab")
         .checked(selected)
         .focusable(true)
-        .label(format!("{label} {count}"))
+        .label(&aria_label)
+        .help(aria_label)
         .h(32.0)
-        .px(if compact { 3.0 } else { 6.0 })
+        .px(if compact && !icons_only { 3.0 } else { 6.0 })
         .gap(if compact { 3.0 } else { 4.0 })
         .items_center()
-        .radius(8.0)
+        .radius(tokens::RADIUS_SM)
         .fill(if selected {
             t.bg.mix(t.accent, 0.085)
         } else {
@@ -98,31 +105,41 @@ fn tab_button(
         .press(t.press_overlay)
         .press_scale(motion::PRESS_SCALE)
         .motion(motion::indicator())
-        .child(icons::icon(glyph, 16.0, if selected { t.accent_text } else { t.text_tertiary }))
-        .child(text(label).font(tokens::body()).color(if selected {
+        .child(icons::icon(glyph, 16.0, if selected { t.accent_text } else { t.text_tertiary }));
+    if selected || !icons_only {
+        button = button.child(text(label).font(tokens::body()).color(if selected {
             t.accent_text
         } else {
             t.text_secondary
         }));
-    if count > 0 && (!compact || tab == RightTab::Approvals) {
-        button = button.child(kit::rolling_number(
-            kit::neutral_kit(),
-            &format!("count-{key}"),
-            count as f64,
-            tokens::tabular(tokens::mono()),
-            if tab == RightTab::Approvals {
-                t.warn
-            } else {
-                t.text_tertiary
-            },
-        ));
+    }
+    if let Some(count) = count
+        && count > 0
+        && (!compact || tab == RightTab::Approvals)
+    {
+        let color = if tab == RightTab::Approvals { t.warn } else { t.text_tertiary };
+        let style = tokens::tabular(tokens::caption());
+        button = button.child(if count > 99 {
+            text("99+").font(style).color(color)
+        } else {
+            kit::rolling_number(kit::neutral_kit(), &format!("count-{key}"), count as f64, style, color)
+        });
     }
     button.on_press(move |root: &mut Root| activate(root, tab))
 }
 
-pub fn view(root: &Root, width: f32, height: f32, drawer: bool, swapped: bool) -> El {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Placement {
+    Docked,
+    Swapped,
+    Drawer,
+    Focused,
+}
+
+pub(super) fn view(root: &Root, width: f32, height: f32, placement: Placement) -> El {
     let t = tokens::tokens();
-    let compact = width < 488.0;
+    let swapped = placement == Placement::Swapped;
+    let drawer = matches!(placement, Placement::Drawer | Placement::Focused);
     let panel_works = (root.app.nav.right_tab == RightTab::Work)
         .then(|| workdesk::visible_panel_works(root));
     let work_count = panel_works
@@ -141,63 +158,56 @@ pub fn view(root: &Root, width: f32, height: f32, drawer: bool, swapped: bool) -
         .label("工作面板")
         .min_w(0.0)
         .grow(1.0)
+        .clip_x()
         .items_center()
-        .gap(if compact { 2.0 } else { 4.0 })
+        .gap(if width < 540.0 { 2.0 } else { 4.0 })
         .child(tab_button(
             root,
             RightTab::Work,
             "right-work",
             "任务",
-            work_count,
-            compact,
+            Some(work_count),
+            width,
         ))
         .child(tab_button(
             root,
             RightTab::Diff,
             "right-diff",
             "更改",
-            changes,
-            compact,
+            Some(changes),
+            width,
         ))
         .child(tab_button(
             root,
             RightTab::Approvals,
             "right-approvals",
             "审批",
-            root.app.visible_approvals().len(),
-            compact,
+            Some(root.app.visible_approvals().len()),
+            width,
         ))
         .child(tab_button(
-            root, RightTab::Editor, "right-editor", "工作区", root.ui.editor.tab_count(), compact,
+            root, RightTab::Editor, "right-editor", "工作区", None, width,
         ))
         .child(tab_button(
-            root, RightTab::Canvas, "right-canvas", "画布", root.app.openui.canvas_count(), compact,
+            root, RightTab::Canvas, "right-canvas", "画布", Some(root.app.openui.canvas_count()), width,
         ));
-    let mut header = row()
+    let header = row()
         .key("right-header")
         .w_full()
         .h(tokens::PANEL_HEADER_H)
         .items_center()
         .px(8.0)
         .gap(2.0)
-        .child(tabs);
-    if !drawer {
-        let label = if swapped {
-            "将工作面板移回右侧"
-        } else {
-            "将工作面板移到中间"
-        };
-        header = header.child(
-            icons::button("swap", label, |root| {
-                let next = !root.app.prefs.display.panel_swapped;
-                root.app.prefs.display.panel_swapped = next;
-                adapter::display::save(root);
-            })
-            .key("panel-swap")
-            .checked(swapped),
+        .child(tabs)
+        .child(
+            if placement == Placement::Focused {
+                widgets::button("返回正文", widgets::Tone::Secondary, shell::toggle_right)
+                    .help("返回正文   Esc")
+            } else {
+                icons::button("x", "关闭工作面板", shell::toggle_right)
+            }
+            .key("drawer-close"),
         );
-    }
-    header = header.child(icons::button("x", "关闭工作面板", shell::toggle_right).key("drawer-close"));
     let content = match root.app.nav.right_tab {
         RightTab::Work => work_tab(
             root,
@@ -207,7 +217,7 @@ pub fn view(root: &Root, width: f32, height: f32, drawer: bool, swapped: bool) -
         ),
         RightTab::Diff => changes::view(root),
         RightTab::Approvals => approvals::view(root),
-        RightTab::Editor => crate::ui::editor::panel(root, width - 1.0),
+        RightTab::Editor => crate::ui::editor::panel(root, width - 1.0, placement == Placement::Focused),
         RightTab::Canvas => crate::ui::openui::canvas::panel(root, width - 1.0),
     };
     let body = col()
@@ -271,11 +281,11 @@ fn panel_work_row(root: &Root, work: &crate::api::dto::WorkRecord) -> El {
         .w_full()
         .min_w(0.0)
         .min_h(44.0)
-        .px(10.0)
-        .py(7.0)
+        .px(tokens::S2)
+        .py(tokens::S2)
         .gap(8.0)
         .items_center()
-        .radius(10.0)
+        .radius(tokens::RADIUS_MD)
         .fill(if selected {
             t.bg.mix(t.accent, 0.085)
         } else {
@@ -302,7 +312,8 @@ fn panel_work_row(root: &Root, work: &crate::api::dto::WorkRecord) -> El {
                     text(title)
                         .font(tokens::body())
                         .color(if selected { t.accent_text } else { t.text })
-                        .truncate(),
+                        .truncate_middle_with(rune::MiddleTruncate::tail(4))
+                        .help_when_truncated(title.to_owned()),
                 )
                 .child(widgets::caption(&subtitle).truncate()),
         )
@@ -382,11 +393,12 @@ fn work_tab(
             return workdesk::conversation::panel_view(root, width, height, show_back);
         }
         if works.len() == 1
+            && workdesk::online(root)
             && app.works.next_after_id.is_none()
             && app.works.detail_too_large.is_none()
             && !app.works.detail_failed
-            && !works[0].compact
-            && (app.works.selected.is_none() || app.works.detail_loading)
+            && app.works.detail_loading
+            && app.works.selected.as_ref() == Some(&works[0].id)
         {
             return col()
                 .key("work-tab-opening")

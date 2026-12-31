@@ -96,6 +96,16 @@ const MIGRATIONS: &[Migration] = &[
         name: "v16_openui_dual_revisions",
         sql: include_str!("sql/v16_openui_dual_revisions.sql"),
     },
+    Migration {
+        version: 17,
+        name: "v17_work_swarm",
+        sql: include_str!("sql/v17_work_swarm.sql"),
+    },
+    Migration {
+        version: 18,
+        name: "v18_model_profiles",
+        sql: include_str!("sql/v18_model_profiles.sql"),
+    },
 ];
 
 /// Git may check out these reviewed files with LF or CRLF.
@@ -169,6 +179,14 @@ fn checksum_matches(version: i64, compiled: &str, recorded: &str) -> bool {
         16 => [
             "dc1cc85879960d43827efe1760bca7f10988d653cf58e30f22a66be7830d6391",
             "f246349c99af5e532346b9c34f1775237b9fb0925a4225dc493bd17d8ac104bd",
+        ],
+        17 => [
+            "02c09293d2978ad85cdcca712cf20ca0c59cab3aba631ef520cf6e8dc79ad118",
+            "d05f853c21dcf5d811c3cef1fb70600b666ba05f469030229c959a0397403059",
+        ],
+        18 => [
+            "e7ada797497a677a3cdc9b5090640c14e1f47559d895340faa33e9951551c5ff",
+            "345893aacdf43ec8dbe018d0a60ce371266bee0879230a875b3b8426b9379390",
         ],
         _ => return false,
     };
@@ -347,6 +365,22 @@ mod tests {
             linked.exists(params![id, expected])?,
             "lost tier or links for {id}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn v17_enables_swarm_without_detaching_existing_works() -> StorageResult<()> {
+        let mut conn = Connection::open_in_memory()?;
+        old_database(&conn, 16)?;
+        for tier in ["standard", "boost", "workflow", "pro"] {
+            insert_tier(&conn, tier, tier)?;
+        }
+        run_migrations(&mut conn)?;
+        insert_tier(&conn, "swarm", "swarm")?;
+        for tier in ["standard", "boost", "workflow", "pro", "swarm"] {
+            check_tier(&conn, tier, tier)?;
+        }
+        assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
         Ok(())
     }
 

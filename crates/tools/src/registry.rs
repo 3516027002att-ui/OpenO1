@@ -110,6 +110,19 @@ pub trait ToolHandler: Send + Sync {
         Ok(None)
     }
 
+    /// Optional async planning hook for tools whose target path must be resolved
+    /// from storage before scope checks, approvals, and path-level locking.
+    async fn prepare_blocking_commit_async(
+        &self,
+        invocation: &ToolInvocation,
+    ) -> Result<Option<Box<dyn BlockingCommit>>, ToolError> {
+        self.prepare_blocking_commit(invocation)
+    }
+
+    /// Optional post-commit async hook executed after the blocking commit finishes
+    /// and its resource lock is released (before `ToolCallEnd` is emitted).
+    async fn after_commit(&self, _context: &ToolContext, _call_id: &str, _succeeded: bool) {}
+
     async fn handle(&self, invocation: ToolInvocation) -> Result<ToolResult, ToolError>;
 }
 

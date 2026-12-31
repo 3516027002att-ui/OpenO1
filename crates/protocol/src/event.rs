@@ -13,6 +13,50 @@ use crate::policy::ReviewDecision;
 /// when necessary so the desktop can distinguish truncation from completion.
 pub const REASONING_DISPLAY_BYTES: usize = 256 * 1024;
 
+/// Attachment identities accepted by the artifact and external-reference stores.
+pub fn is_attachment_ref(id: &str) -> bool {
+    id.strip_prefix("art_").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) || id.strip_prefix("xref_").is_some_and(|key| {
+        (1..=96).contains(&key.len())
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
+/// Project only handler-supplied fields suitable for both SSE and saved receipts.
+/// Never copy the raw tool metadata, file body, hash or local path.
+pub fn attachment_display_meta(tool: &str, meta: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    if !matches!(tool, "read_attachment" | "write_attachment") {
+        return None;
+    }
+    let id = meta.get("ref_id")?.as_str().filter(|id| is_attachment_ref(id))?;
+    let mut out = serde_json::json!({"ref_id": id});
+    if let Some(name) = meta.get("name").and_then(Value::as_str) {
+        let base = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+        let safe: String = crate::take_bytes_at_char_boundary(base, 240)
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        if !safe.is_empty() {
+            out["name"] = Value::String(safe);
+        }
+    }
+    if let Some(len) = meta.get("byte_len").and_then(Value::as_u64) {
+        out["byte_len"] = Value::from(len);
+    }
+    if tool == "read_attachment" {
+        for key in ["byte_offset", "next_byte_offset"] {
+            if let Some(offset) = meta.get(key).and_then(Value::as_u64) {
+                out[key] = Value::from(offset);
+            }
+        }
+    } else if let Some(changed) = meta.get("changed").and_then(Value::as_bool) {
+        out["changed"] = Value::Bool(changed);
+    }
+    Some(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub id: String,
@@ -215,6 +259,11 @@ pub enum PanelContent {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventMsg {
     QuestionsChanged { pending: usize },
+    SwarmUpdated {
+        work_id: String,
+        revision: u64,
+        head_seq: u64,
+    },
     PanelRequested {
         title: String,
         content: PanelContent,
@@ -276,6 +325,8 @@ pub enum EventMsg {
         success: bool,
         duration_ms: u64,
         output_preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_meta: Option<serde_json::Value>,
     },
     ApprovalRequested {
         approval_id: String,

@@ -29,10 +29,10 @@ pub struct GateDecision {
     pub missing_items: Vec<String>,
 }
 
-/// Normal Pro uses the declared branch IDs. A registered Workflow owns its
-/// own graph and Boost delegates to just one specialist.
-pub(crate) fn uses_pro_branches(state: &SharedState) -> bool {
-    state.profile.kind == OrchestrationProfileKind::Pro && state.workflow_checkpoint.is_none()
+/// Swarm and Pro execute the declared branches. Registered workflows own their graph.
+pub(crate) fn uses_branch_plan(state: &SharedState) -> bool {
+    matches!(state.profile.kind, OrchestrationProfileKind::Pro | OrchestrationProfileKind::Swarm)
+        && state.workflow_checkpoint.is_none()
 }
 
 /// Indices refer to the original declaration order. Keep the ready queue
@@ -207,7 +207,11 @@ impl DecompositionGate {
         {
             missing.push("independent_branches or single_branch_justification".to_string());
         }
-        if uses_pro_branches(state)
+        if state.is_swarm()
+            && let Err(error) = crate::swarm::validate_team(map)
+        {
+            missing.push(error);
+        } else if uses_branch_plan(state)
             && let Err(error) = BranchGraph::checked(map)
         {
             missing.push(error);

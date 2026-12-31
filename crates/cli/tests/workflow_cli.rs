@@ -42,6 +42,28 @@ fn invalid_workflows_fail_with_path_before_credentials_are_required() {
 }
 
 #[test]
+fn swarm_rejects_conflicting_routes_before_loading_workflows_or_credentials() {
+    for (args, expected) in [
+        (&["--prompt", "/boost inspect"][..], "/boost"),
+        (&["--prompt", " /plan inspect"], "/plan"),
+        (&["--boost-route", "solo", "inspect"], "--boost-route"),
+        (&["--workflow", "missing.json", "inspect"], "--workflow"),
+        (&["--prompt", "/planning notes"], "OPENAI_API_KEY"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_openo1"))
+            .env_remove("OPENAI_API_KEY")
+            .args(["--profile", "swarm"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains("failed to read workflow file"), "{stderr}");
+    }
+}
+
+#[test]
 fn no_workflow_still_requires_provider_credentials() {
     let output = Command::new(env!("CARGO_BIN_EXE_openo1"))
         .env_remove("OPENAI_API_KEY")

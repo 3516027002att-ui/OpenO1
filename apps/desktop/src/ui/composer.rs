@@ -13,7 +13,7 @@ pub(super) use usage::work_context_tooltip;
 use crate::app::panels::PanelWrite;
 use crate::app::state::ChatWrite;
 use crate::app::{Command, ConnPhase, ToastKind};
-use crate::ui::{Root, adapter, icons, models_view, motion, tokens};
+use crate::ui::{Root, adapter, icons, models_view, motion, picker, tokens};
 use crate::ui::slash::Field;
 use menus::Menu;
 use rune::{El, TextStyle, Tx, auto_grow, col, el, row, text, text_input};
@@ -30,7 +30,7 @@ pub(super) fn send_help(root: &Root, action: &str) -> String {
     format!("{action}   {}", root.app.prefs.display.send_key.shortcut())
 }
 
-pub(super) fn effort_name(value: crate::api::dto::ReasoningEffort) -> &'static str {
+pub(in crate::ui) fn effort_name(value: crate::api::dto::ReasoningEffort) -> &'static str {
     use crate::api::dto::ReasoningEffort::*;
     match value {
         Off => "关闭",
@@ -46,17 +46,18 @@ pub(super) fn effort_name(value: crate::api::dto::ReasoningEffort) -> &'static s
 #[derive(Default)]
 pub struct ComposeUi {
     menu: Option<Menu>,
-    context_hover: bool,
-    work_context_hover: bool,
+    context_hover: Option<usage::ContextTarget>,
+    context_focus: Option<usage::ContextTarget>,
     pub(in crate::ui) chat_period: period::Guard,
     pub(in crate::ui) inject_period: period::Guard,
 }
 
 impl ComposeUi {
     pub fn dismiss(&mut self) -> bool {
-        self.context_hover = false;
-        self.work_context_hover = false;
-        self.menu.take().is_some()
+        let showing_detail = self.context_hover.is_some() || self.context_focus.is_some();
+        self.context_hover = None;
+        self.context_focus = None;
+        self.menu.take().is_some() || showing_detail
     }
 }
 
@@ -121,6 +122,9 @@ fn send_blocker(root: &Root) -> Option<&'static str> {
     if root.ui.editor.receiving(app) {
         return Some("请等待文件识别完成，或取消拖入");
     }
+    if draft.attachments.iter().any(|file| root.ui.editor.updating(file)) {
+        return Some("附件更新完成后即可发送");
+    }
     if draft.attachments.iter().any(|file| file.uploading) {
         return Some("附件上传完成后即可发送");
     }
@@ -131,7 +135,7 @@ fn send_blocker(root: &Root) -> Option<&'static str> {
                 .as_deref()
                 .is_none_or(|id| id.trim().is_empty())
     }) {
-        return Some("请移除或重新添加上传失败的附件");
+        return Some("请重试或移除失败的附件");
     }
     if root.ui.composer.is_composing()
         || root
@@ -184,7 +188,8 @@ pub fn view(root: &Root, content_width: f32) -> El {
     let t = tokens::tokens();
     let entrance = !root.app.has_chat_surface();
     let compact = content_width < 438.0;
-    let gutter = if compact { tokens::S2 } else if entrance { tokens::S4 } else { tokens::S3 };
+    let gutter = tokens::writing_gutter(content_width);
+    let gutter = if entrance { gutter } else { gutter.min(tokens::S3) };
     let mut composer = col().key("composer").w(content_width).min_w(0.0).gap(6.0);
     if let Some(status) = crate::ui::editor::receiving(root) {
         composer = composer.child(status);
@@ -198,20 +203,21 @@ pub fn view(root: &Root, content_width: f32) -> El {
         "从这里开始新的分支"
     } else if root.app.visible_live().is_some_and(|live| live.active) {
         "写下后续问题"
-    } else if entrance && root.app.composer.attachments.is_empty() && root.app.composer.annotations.is_empty() {
-        "写下问题，或拖入文件…"
-    } else if root.app.composer.annotations.is_empty() {
-        "继续对话…"
-    } else {
+    } else if !root.app.composer.annotations.is_empty() {
         "补充说明，或直接发送批注"
+    } else {
+        ""
     };
     let style = if entrance { TextStyle::new(16.0, 400.0).lh(24.0) }
         else { TextStyle::new(15.0, 400.0).lh(22.0) };
+    let lines = if entrance { 3 } else { 1 };
     let input = text_input(&root.ui.composer, style)
+        .min_h(lines as f32 * style.line_px())
         .label(input_label(root, "消息", if root.app.composer.branch_from.is_some() { "分叉并发送" } else { "发送" }))
         .return_inserts_newline(root.app.prefs.display.send_key.enter_newline())
         .placeholder(placeholder, t.text_tertiary)
         .color(t.text)
+        .caret_blink(false)
         .w_full()
         .min_w(0.0)
         .no_focus_ring()
@@ -223,11 +229,11 @@ pub fn view(root: &Root, content_width: f32) -> El {
         .w_full()
         .min_w(0.0)
         .min_h(40.0)
-        .px(if compact { 6.0 } else { 5.0 })
+        .px(5.0)
         .py(10.0)
         .child(Field::Chat.with_badge(
             root,
-            auto_grow(input, if entrance { 3 } else { 1 }, if compact { 5 } else { 7 })
+            auto_grow(input, lines, if compact { 5 } else { 7 })
                 .key("composer-viewport")
                 .motion(motion::container()),
         ));
@@ -268,8 +274,7 @@ fn footer(root: &Root, width: f32, compact: bool) -> El {
         .min_w(0.0)
         .gap(4.0)
         .items_center()
-        .child(menus::trigger(root, Menu::Add, None, 28.0))
-        .child(el().w(1.0).h(16.0).fill(t.separator));
+        .child(menus::trigger(root, Menu::Add, None, 28.0));
     let status = if adapter::first_turn_pending(root) {
         Some("正在创建对话")
     } else if root.app.composer.sending.is_some() {
@@ -286,29 +291,31 @@ fn footer(root: &Root, width: f32, compact: bool) -> El {
     };
     let fork = root.app.composer.branch_from.is_some();
     let context = usage::context_ring(root);
-    // Attachment, divider, send, optional context ring, spacer and gaps. The
-    // effort control switches to an icon when the full label would crowd the model.
-    let show_effort = !fork && !needs_hidden_effort(root);
-    let effort_width = if compact { 28.0 } else { 88.0 };
-    let context_width = if context.is_some() { 58.0 } else { 0.0 };
-    let reserved = 28.0
-        + 1.0
-        + 34.0
-        + 4.0 * 4.0
-        + context_width
-        + if show_effort { effort_width + 4.0 } else { 0.0 };
-    let max_model =
-        (width - reserved - if status.is_some() { 80.0 } else { 0.0 }).clamp(34.0, 192.0);
-    let needs_setup = has_message(root)
+    if status.is_none()
         && online(root)
-        && !posting(root)
+        && has_message(root)
+        && !root.app.visible_live().is_some_and(|turn| turn.active)
         && root.ui.compose.menu != Some(Menu::Model)
-        && root.app.models.needs_llm();
-    bar = bar.child(if needs_setup {
-        models_view::setup_button()
-    } else {
-        menus::trigger(root, Menu::Model, Some(menus::model_label(root)), max_model)
-    });
+        && root.app.models.needs_llm()
+        && !crate::ui::slash::is_compact_only(&root.ui.composer.text)
+    {
+        return bar
+            .child(el().key("composer-footer-spacer").min_w(0.0).grow(1.0))
+            .children(context)
+            .child(models_view::setup_button());
+    }
+    let show_effort = !fork && !needs_hidden_effort(root);
+    let fixed = 28.0 + 1.0 + 34.0 + 4.0 * 4.0;
+    let available = width - fixed
+        - if context.is_some() { 72.0 } else { 0.0 }
+        - if status.is_some() { 80.0 } else { 0.0 };
+    let compact = compact || available < picker::MODEL_MIN_W + 88.0 + 4.0;
+    let effort_width = if compact { 28.0 } else { 88.0 };
+    let model_space = available - if show_effort { effort_width + 4.0 } else { 0.0 };
+    let max_model = model_space.clamp(picker::MODEL_MIN_W, 192.0);
+    bar = bar
+        .child(el().key("composer-model-divider").w(1.0).h(16.0).fill(t.separator))
+        .child(menus::trigger(root, Menu::Model, Some(menus::model_label(root)), max_model));
     if show_effort {
         let label = (!compact).then(|| menus::effort_label(root));
         bar = bar.child(menus::trigger(root, Menu::Effort, label, effort_width));
@@ -352,7 +359,7 @@ pub(in crate::ui) fn send_arrow_button(
         .role("button")
         .size(34.0, 34.0)
         .center()
-        .radius(11.0)
+        .radius(tokens::RADIUS_MD)
         .focus_ring(2.0, 2.0, t.iris_a)
         .motion(motion::indicator())
         .key(key)
@@ -387,7 +394,7 @@ fn action(root: &Root) -> El {
         .role("button")
         .size(34.0, 34.0)
         .center()
-        .radius(11.0)
+        .radius(tokens::RADIUS_MD)
         .focus_ring(2.0, 2.0, t.iris_a)
         .motion(motion::indicator());
     if let Some(live) = root.app.visible_live().filter(|live| live.active) {

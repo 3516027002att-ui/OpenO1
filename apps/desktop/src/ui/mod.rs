@@ -6,6 +6,7 @@
 
 pub mod adapter;
 mod annotations;
+pub mod chat_window;
 pub mod composer;
 pub mod compress;
 pub mod editor;

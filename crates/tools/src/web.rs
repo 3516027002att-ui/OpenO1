@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -406,6 +409,7 @@ pub async fn safe_http_fetch(
         }
 
         let mut body = Vec::new();
+        let mut truncated = false;
         loop {
             let chunk = tokio::select! {
                 biased;
@@ -417,9 +421,13 @@ pub async fn safe_http_fetch(
             let Some(bytes) = chunk else {
                 break;
             };
+            if bytes.is_empty() {
+                continue;
+            }
             if body.len().saturating_add(bytes.len()) > max_bytes {
                 let remaining = max_bytes.saturating_sub(body.len());
                 body.extend_from_slice(&bytes[..remaining]);
+                truncated = true;
                 break;
             }
             body.extend_from_slice(&bytes);
@@ -434,6 +442,9 @@ pub async fn safe_http_fetch(
             (None, raw_text.into_owned())
         };
 
+        let retry_after_secs = parse_retry_after_header(resp.headers())
+            .filter(|d| !d.is_zero())
+            .map(|d| d.as_secs().max(1));
         let cached = CachedNetworkResponse {
             url: raw_url.trim().to_string(),
             final_url: current_url,
@@ -443,6 +454,8 @@ pub async fn safe_http_fetch(
             title,
             extracted_text,
             raw_bytes_len: body.len(),
+            truncated,
+            retry_after_secs,
             content_sha256,
             fetched_at_ms: now_epoch_ms(),
             fetched_artifact_id: None,
@@ -814,12 +827,156 @@ pub struct SearchResultItem {
     pub published_date: Option<String>,
 }
 
+pub const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
+pub const MAX_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(600);
+pub const EXA_HOSTED_MCP_ENDPOINT: &str = "https://mcp.exa.ai/mcp";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SearchCooldownKey {
+    pub provider_kind: String,
+    pub endpoint_url: String,
+    pub key_fingerprint: String,
+}
+
+impl SearchCooldownKey {
+    pub fn new(
+        provider_kind: impl Into<String>,
+        endpoint_url: impl Into<String>,
+        api_key: Option<&str>,
+    ) -> Self {
+        Self {
+            provider_kind: provider_kind.into(),
+            endpoint_url: endpoint_url.into(),
+            key_fingerprint: api_key_fingerprint(api_key),
+        }
+    }
+}
+
+/// Computes a non-reversible fingerprint of an API key for cooldown partitioning.
+/// Returns `"none"` when unset/empty so anonymous endpoints never collide with keyed ones.
+pub fn api_key_fingerprint(api_key: Option<&str>) -> String {
+    match api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(key) => sha256_hex(key.as_bytes())[..16].to_string(),
+        None => "none".to_string(),
+    }
+}
+
+/// Shared per-`(provider_kind, endpoint_url, key_fingerprint)` HTTP 429 cooldown table.
+/// Lives on `ModelPool` so `reload()` preserves active cooldowns and adding a key
+/// produces a distinct fingerprint rather than inheriting anonymous rate limits.
+#[derive(Debug, Default)]
+pub struct SearchCooldownTable {
+    entries: Mutex<HashMap<SearchCooldownKey, Instant>>,
+}
+
+impl SearchCooldownTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn remaining(&self, key: &SearchCooldownKey) -> Option<Duration> {
+        self.remaining_at(key, Instant::now())
+    }
+
+    pub fn remaining_at(&self, key: &SearchCooldownKey, now: Instant) -> Option<Duration> {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = *guard.get(key)?;
+        if deadline > now {
+            Some(deadline.saturating_duration_since(now))
+        } else {
+            guard.remove(key);
+            None
+        }
+    }
+
+    pub fn record_rate_limit(&self, key: SearchCooldownKey, retry_after: Option<Duration>) -> Duration {
+        self.record_rate_limit_at(key, retry_after, Instant::now())
+    }
+
+    pub fn record_rate_limit_at(
+        &self,
+        key: SearchCooldownKey,
+        retry_after: Option<Duration>,
+        now: Instant,
+    ) -> Duration {
+        let dur = clamp_rate_limit_cooldown(retry_after);
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = now + dur;
+        guard
+            .entry(key)
+            .and_modify(|existing| {
+                if next > *existing {
+                    *existing = next;
+                }
+            })
+            .or_insert(next);
+        dur
+    }
+}
+
+pub fn clamp_rate_limit_cooldown(retry_after: Option<Duration>) -> Duration {
+    match retry_after {
+        Some(d) if !d.is_zero() => d.min(MAX_RATE_LIMIT_COOLDOWN),
+        _ => DEFAULT_RATE_LIMIT_COOLDOWN,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchAttemptRecord {
+    pub provider: String,
+    pub endpoint_host: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_remaining_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResponse {
     pub provider: String,
     pub query: String,
     pub results: Vec<SearchResultItem>,
     pub fetched_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_attempts: Vec<SearchAttemptRecord>,
+}
+
+#[derive(Debug)]
+pub struct SearchCallError {
+    pub error: ToolError,
+    pub rate_limited: bool,
+    pub retry_after: Option<Duration>,
+}
+
+impl SearchCallError {
+    pub fn from_tool_error(error: ToolError) -> Self {
+        Self {
+            error,
+            rate_limited: false,
+            retry_after: None,
+        }
+    }
+
+    pub fn rate_limited(error: ToolError, retry_after: Option<Duration>) -> Self {
+        Self {
+            error,
+            rate_limited: true,
+            retry_after,
+        }
+    }
+}
+
+impl From<ToolError> for SearchCallError {
+    fn from(error: ToolError) -> Self {
+        Self::from_tool_error(error)
+    }
 }
 
 #[async_trait]
@@ -829,12 +986,39 @@ pub trait SearchProvider: Send + Sync {
     /// Hostname used to partition per-host rate limiting in `ResourceCoordinator`.
     fn endpoint_host(&self) -> &str;
 
+    /// Dynamic provider label (overridden by hot-swappable facades such as `DynamicSearchProvider`).
+    fn active_provider_name(&self) -> String {
+        self.provider_name().to_string()
+    }
+
+    /// Dynamic host label (overridden by hot-swappable facades such as `DynamicSearchProvider`).
+    fn active_endpoint_host(&self) -> String {
+        self.endpoint_host().to_string()
+    }
+
+    /// Canonical cooldown key identifying `(provider_kind, endpoint_url, key_fingerprint)`.
+    fn cooldown_key(&self) -> SearchCooldownKey {
+        SearchCooldownKey::new(self.provider_name(), self.endpoint_host(), None)
+    }
+
     async fn search(
         &self,
         req: &SearchQuery,
         guard: &SsrfGuard,
         cancel: &CancellationToken,
     ) -> Result<SearchResponse, ToolError>;
+
+    /// Executes a search while preserving structured HTTP 429 / `Retry-After` metadata.
+    async fn search_with_retry_info(
+        &self,
+        req: &SearchQuery,
+        guard: &SsrfGuard,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResponse, SearchCallError> {
+        self.search(req, guard, cancel)
+            .await
+            .map_err(SearchCallError::from_tool_error)
+    }
 }
 
 /// Declarative configuration for building pluggable web search providers.
@@ -856,13 +1040,20 @@ pub enum SearchProviderConfig {
         #[serde(default)]
         base_url: Option<String>,
     },
+    ExaMcp {
+        #[serde(default)]
+        base_url: Option<String>,
+    },
     Searxng {
         base_url: String,
         #[serde(default)]
         api_key: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
     },
-    /// Optional Keenable provider built strictly on OpenO1's `SsrfGuard`.
-    /// Keyless `/v1/search/public` does NOT provide ZDR; never enable silently as default.
+    /// Keenable search provider built strictly on OpenO1's `SsrfGuard`.
+    /// Keyless `/v1/search/public` does NOT provide ZDR and rate-limits by IP;
+    /// controlled by the "允许免 Key 公共搜索兜底" setting toggle.
     Keenable {
         #[serde(default)]
         api_key: Option<String>,
@@ -889,61 +1080,106 @@ pub enum SearchProviderConfig {
 }
 
 impl SearchProviderConfig {
-    /// Detects a configured provider from standard environment variables,
-    /// falling back to zero-key `DuckDuckGoHtml`.
-    pub fn from_env_or_fallback() -> Self {
+    /// Collects all keyed or self-hosted providers configured via environment variables
+    /// in strict priority order:
+    /// `TAVILY_API_KEY` -> `BRAVE_API_KEY` -> `EXA_API_KEY` -> `SEARXNG_BASE_URL` -> `KEENABLE_API_KEY`.
+    pub fn env_keyed_configs() -> Vec<Self> {
+        let mut out = Vec::new();
         if let Ok(key) = std::env::var("TAVILY_API_KEY")
             && !key.trim().is_empty()
         {
-            return Self::Tavily {
+            out.push(Self::Tavily {
                 api_key: key.trim().to_string(),
                 base_url: std::env::var("TAVILY_BASE_URL").ok(),
-            };
+            });
         }
         if let Ok(key) = std::env::var("BRAVE_API_KEY")
             && !key.trim().is_empty()
         {
-            return Self::Brave {
+            out.push(Self::Brave {
                 api_key: key.trim().to_string(),
                 base_url: std::env::var("BRAVE_BASE_URL").ok(),
-            };
+            });
         }
         if let Ok(key) = std::env::var("EXA_API_KEY")
             && !key.trim().is_empty()
         {
-            return Self::Exa {
+            out.push(Self::Exa {
                 api_key: key.trim().to_string(),
                 base_url: std::env::var("EXA_BASE_URL").ok(),
-            };
+            });
         }
         if let Ok(base) = std::env::var("SEARXNG_BASE_URL")
             && !base.trim().is_empty()
         {
-            return Self::Searxng {
+            out.push(Self::Searxng {
                 base_url: base.trim().to_string(),
                 api_key: std::env::var("SEARXNG_API_KEY").ok(),
-            };
+                headers: BTreeMap::new(),
+            });
         }
         if let Ok(key) = std::env::var("KEENABLE_API_KEY")
             && !key.trim().is_empty()
         {
-            return Self::Keenable {
+            out.push(Self::Keenable {
                 api_key: Some(key.trim().to_string()),
                 base_url: std::env::var("KEENABLE_BASE_URL").ok(),
                 mode: std::env::var("KEENABLE_MODE").ok(),
                 disable_cards: env_opt_bool("KEENABLE_DISABLE_CARDS"),
-            };
+            });
         }
-        if env_opt_bool("KEENABLE_PUBLIC_SEARCH") == Some(true) {
-            return Self::Keenable {
+        out
+    }
+
+    /// Zero-key public default fallback chain:
+    /// `Keenable Public -> Exa Hosted MCP -> DuckDuckGoHtml`.
+    /// Note: Keenable Public and Exa Hosted MCP have NO ZDR guarantee and log/rate-limit by IP.
+    pub fn zero_key_public_configs() -> Vec<Self> {
+        vec![
+            Self::Keenable {
                 api_key: None,
                 base_url: std::env::var("KEENABLE_BASE_URL").ok(),
                 mode: std::env::var("KEENABLE_MODE").ok(),
                 disable_cards: env_opt_bool("KEENABLE_DISABLE_CARDS"),
-            };
-        }
-        Self::DuckDuckGoHtml
+            },
+            Self::ExaMcp {
+                base_url: std::env::var("EXA_MCP_URL").ok(),
+            },
+            Self::DuckDuckGoHtml,
+        ]
     }
+
+    /// Detects the highest-priority configured provider from environment variables,
+    /// falling back to zero-key `Keenable` public endpoint.
+    pub fn from_env_or_fallback() -> Self {
+        if let Some(first) = Self::env_keyed_configs().into_iter().next() {
+            return first;
+        }
+        Self::Keenable {
+            api_key: None,
+            base_url: std::env::var("KEENABLE_BASE_URL").ok(),
+            mode: std::env::var("KEENABLE_MODE").ok(),
+            disable_cards: env_opt_bool("KEENABLE_DISABLE_CARDS"),
+        }
+    }
+}
+
+/// Builds the default search chain combining env-keyed providers and, when enabled,
+/// the zero-key public chain (`Keenable Public -> Exa Hosted MCP -> DuckDuckGoHtml`).
+pub fn build_default_search_provider(
+    allow_public_fallback: bool,
+    cooldowns: Arc<SearchCooldownTable>,
+) -> Arc<dyn SearchProvider> {
+    let mut providers: Vec<Arc<dyn SearchProvider>> = SearchProviderConfig::env_keyed_configs()
+        .into_iter()
+        .map(build_search_provider)
+        .collect();
+    if allow_public_fallback {
+        for cfg in SearchProviderConfig::zero_key_public_configs() {
+            providers.push(build_search_provider(cfg));
+        }
+    }
+    Arc::new(FallbackSearchProvider::with_cooldowns(providers, cooldowns))
 }
 
 fn env_opt_bool(name: &str) -> Option<bool> {
@@ -966,9 +1202,14 @@ pub fn build_search_provider(config: SearchProviderConfig) -> Arc<dyn SearchProv
         SearchProviderConfig::Exa { api_key, base_url } => {
             Arc::new(ExaSearchProvider::new(api_key, base_url))
         }
-        SearchProviderConfig::Searxng { base_url, api_key } => {
-            Arc::new(SearxngSearchProvider::new(base_url, api_key))
-        }
+        SearchProviderConfig::ExaMcp { base_url } => Arc::new(ExaMcpSearchProvider::new(base_url)),
+        SearchProviderConfig::Searxng {
+            base_url,
+            api_key,
+            headers,
+        } => Arc::new(SearxngSearchProvider::new_with_headers(
+            base_url, api_key, headers,
+        )),
         SearchProviderConfig::Keenable {
             api_key,
             base_url,
@@ -1062,12 +1303,27 @@ impl SearchProvider for TavilySearchProvider {
         &self.host
     }
 
+    fn cooldown_key(&self) -> SearchCooldownKey {
+        SearchCooldownKey::new("tavily", &self.endpoint, Some(&self.api_key))
+    }
+
     async fn search(
         &self,
         req: &SearchQuery,
         guard: &SsrfGuard,
         cancel: &CancellationToken,
     ) -> Result<SearchResponse, ToolError> {
+        self.search_with_retry_info(req, guard, cancel)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    async fn search_with_retry_info(
+        &self,
+        req: &SearchQuery,
+        guard: &SsrfGuard,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResponse, SearchCallError> {
         let (client, url) = build_pinned_client(&self.endpoint, guard, false, cancel).await?;
         let mut body = json!({
             "api_key": self.api_key,
@@ -1087,22 +1343,27 @@ impl SearchProvider for TavilySearchProvider {
 
         let resp = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into())),
+            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into()).into()),
             r = client.post(url).header(USER_AGENT, OPENO1_USER_AGENT).json(&body).send() => {
                 r.map_err(|e| ToolError::RespondToModel(format!("tavily request failed: {e}")))?
             }
         };
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ToolError::RespondToModel(format!(
+        let status = resp.status();
+        let retry_after = parse_retry_after_header(resp.headers());
+        let raw_bytes = read_bounded_response(resp, DEFAULT_MAX_BODY_BYTES, cancel).await?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&raw_bytes);
+            let err = ToolError::RespondToModel(format!(
                 "tavily search failed with HTTP {status}: {}",
                 take_bytes_at_char_boundary(&text, 300)
-            )));
+            ));
+            return Err(if status.as_u16() == 429 {
+                SearchCallError::rate_limited(err, retry_after)
+            } else {
+                err.into()
+            });
         }
-        let val: Value = resp
-            .json()
-            .await
+        let val: Value = serde_json::from_slice(&raw_bytes)
             .map_err(|e| ToolError::RespondToModel(format!("invalid tavily JSON response: {e}")))?;
         let results = extract_generic_results(&val, "results", req.max_results);
         Ok(SearchResponse {
@@ -1110,6 +1371,7 @@ impl SearchProvider for TavilySearchProvider {
             query: req.query.clone(),
             results,
             fetched_at_ms: now_epoch_ms(),
+            fallback_attempts: Vec::new(),
         })
     }
 }
@@ -1144,12 +1406,27 @@ impl SearchProvider for BraveSearchProvider {
         &self.host
     }
 
+    fn cooldown_key(&self) -> SearchCooldownKey {
+        SearchCooldownKey::new("brave", &self.endpoint, Some(&self.api_key))
+    }
+
     async fn search(
         &self,
         req: &SearchQuery,
         guard: &SsrfGuard,
         cancel: &CancellationToken,
     ) -> Result<SearchResponse, ToolError> {
+        self.search_with_retry_info(req, guard, cancel)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    async fn search_with_retry_info(
+        &self,
+        req: &SearchQuery,
+        guard: &SsrfGuard,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResponse, SearchCallError> {
         let (client, mut url) = build_pinned_client(&self.endpoint, guard, false, cancel).await?;
         url.query_pairs_mut()
             .append_pair("q", &req.query)
@@ -1157,7 +1434,7 @@ impl SearchProvider for BraveSearchProvider {
 
         let resp = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into())),
+            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into()).into()),
             r = client
                 .get(url)
                 .header(USER_AGENT, OPENO1_USER_AGENT)
@@ -1167,17 +1444,22 @@ impl SearchProvider for BraveSearchProvider {
                 r.map_err(|e| ToolError::RespondToModel(format!("brave request failed: {e}")))?
             }
         };
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ToolError::RespondToModel(format!(
+        let status = resp.status();
+        let retry_after = parse_retry_after_header(resp.headers());
+        let raw_bytes = read_bounded_response(resp, DEFAULT_MAX_BODY_BYTES, cancel).await?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&raw_bytes);
+            let err = ToolError::RespondToModel(format!(
                 "brave search failed with HTTP {status}: {}",
                 take_bytes_at_char_boundary(&text, 300)
-            )));
+            ));
+            return Err(if status.as_u16() == 429 {
+                SearchCallError::rate_limited(err, retry_after)
+            } else {
+                err.into()
+            });
         }
-        let val: Value = resp
-            .json()
-            .await
+        let val: Value = serde_json::from_slice(&raw_bytes)
             .map_err(|e| ToolError::RespondToModel(format!("invalid brave JSON response: {e}")))?;
         let web_results = val.get("web").unwrap_or(&val);
         let results = extract_generic_results(web_results, "results", req.max_results);
@@ -1186,6 +1468,7 @@ impl SearchProvider for BraveSearchProvider {
             query: req.query.clone(),
             results,
             fetched_at_ms: now_epoch_ms(),
+            fallback_attempts: Vec::new(),
         })
     }
 }
@@ -1221,12 +1504,27 @@ impl SearchProvider for ExaSearchProvider {
         &self.host
     }
 
+    fn cooldown_key(&self) -> SearchCooldownKey {
+        SearchCooldownKey::new("exa", &self.endpoint, Some(&self.api_key))
+    }
+
     async fn search(
         &self,
         req: &SearchQuery,
         guard: &SsrfGuard,
         cancel: &CancellationToken,
     ) -> Result<SearchResponse, ToolError> {
+        self.search_with_retry_info(req, guard, cancel)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    async fn search_with_retry_info(
+        &self,
+        req: &SearchQuery,
+        guard: &SsrfGuard,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResponse, SearchCallError> {
         let (client, url) = build_pinned_client(&self.endpoint, guard, false, cancel).await?;
         let mut body = json!({
             "query": req.query,
@@ -1242,7 +1540,7 @@ impl SearchProvider for ExaSearchProvider {
 
         let resp = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into())),
+            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into()).into()),
             r = client
                 .post(url)
                 .header(USER_AGENT, OPENO1_USER_AGENT)
@@ -1252,17 +1550,22 @@ impl SearchProvider for ExaSearchProvider {
                 r.map_err(|e| ToolError::RespondToModel(format!("exa request failed: {e}")))?
             }
         };
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ToolError::RespondToModel(format!(
+        let status = resp.status();
+        let retry_after = parse_retry_after_header(resp.headers());
+        let raw_bytes = read_bounded_response(resp, DEFAULT_MAX_BODY_BYTES, cancel).await?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&raw_bytes);
+            let err = ToolError::RespondToModel(format!(
                 "exa search failed with HTTP {status}: {}",
                 take_bytes_at_char_boundary(&text, 300)
-            )));
+            ));
+            return Err(if status.as_u16() == 429 {
+                SearchCallError::rate_limited(err, retry_after)
+            } else {
+                err.into()
+            });
         }
-        let val: Value = resp
-            .json()
-            .await
+        let val: Value = serde_json::from_slice(&raw_bytes)
             .map_err(|e| ToolError::RespondToModel(format!("invalid exa JSON response: {e}")))?;
         let results = extract_generic_results(&val, "results", req.max_results);
         Ok(SearchResponse {
@@ -1270,6 +1573,162 @@ impl SearchProvider for ExaSearchProvider {
             query: req.query.clone(),
             results,
             fetched_at_ms: now_epoch_ms(),
+            fallback_attempts: Vec::new(),
+        })
+    }
+}
+
+/// Keyless Exa Hosted MCP search provider (`POST https://mcp.exa.ai/mcp`, Streamable HTTP
+/// JSON-RPC `tools/call` -> `web_search_exa`). Supports both `application/json` and
+/// `text/event-stream` responses, strictly pinned through `SsrfGuard` and bounded reads.
+/// Note: Hosted MCP has NO ZDR guarantee and rate-limits anonymously by IP.
+pub struct ExaMcpSearchProvider {
+    endpoint: String,
+    host: String,
+}
+
+impl ExaMcpSearchProvider {
+    pub fn new(base_url: Option<String>) -> Self {
+        let endpoint = base_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| EXA_HOSTED_MCP_ENDPOINT.to_string());
+        let host = host_from_url_or_default(&endpoint, "mcp.exa.ai");
+        Self { endpoint, host }
+    }
+}
+
+#[async_trait]
+impl SearchProvider for ExaMcpSearchProvider {
+    fn provider_name(&self) -> &str {
+        "exa_mcp"
+    }
+
+    fn endpoint_host(&self) -> &str {
+        &self.host
+    }
+
+    fn cooldown_key(&self) -> SearchCooldownKey {
+        SearchCooldownKey::new("exa_mcp", &self.endpoint, None)
+    }
+
+    async fn search(
+        &self,
+        req: &SearchQuery,
+        guard: &SsrfGuard,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResponse, ToolError> {
+        self.search_with_retry_info(req, guard, cancel)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    async fn search_with_retry_info(
+        &self,
+        req: &SearchQuery,
+        guard: &SsrfGuard,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResponse, SearchCallError> {
+        let (client, url) = build_pinned_client(&self.endpoint, guard, false, cancel).await?;
+        let num_results = req.max_results.clamp(1, 15);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "web_search_exa",
+                "arguments": {
+                    "query": req.query,
+                    "numResults": num_results,
+                }
+            }
+        });
+        let resp = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into()).into()),
+            r = client
+                .post(url)
+                .header(USER_AGENT, OPENO1_USER_AGENT)
+                .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+                .header(CONTENT_TYPE, "application/json")
+                .json(&payload)
+                .send() => {
+                r.map_err(|e| ToolError::RespondToModel(format!("exa_mcp request failed: {e}")))?
+            }
+        };
+        let status = resp.status();
+        let retry_after = parse_retry_after_header(resp.headers());
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let raw_bytes = read_bounded_response(resp, DEFAULT_MAX_BODY_BYTES, cancel).await?;
+        let text = String::from_utf8_lossy(&raw_bytes);
+        if !status.is_success() {
+            if status.as_u16() == 429 || looks_like_rate_limit(&text) {
+                let err = ToolError::RespondToModel(format!(
+                    "exa_mcp anonymous rate limit reached (HTTP {status}). Configure EXA_API_KEY or a Search Provider for higher quota: {}",
+                    take_bytes_at_char_boundary(&text, 240)
+                ));
+                return Err(SearchCallError::rate_limited(err, retry_after));
+            }
+            return Err(ToolError::RespondToModel(format!(
+                "exa_mcp search failed with HTTP {status}: {}",
+                take_bytes_at_char_boundary(&text, 300)
+            ))
+            .into());
+        }
+        let val = parse_exa_mcp_json_payload(&text, &content_type)
+            .map_err(ToolError::RespondToModel)?;
+        if let Some(rpc_err) = val.get("error").filter(|v| !v.is_null()) {
+            let err_str = rpc_err.to_string();
+            if looks_like_rate_limit(&err_str) {
+                let err = ToolError::RespondToModel(format!(
+                    "exa_mcp anonymous rate limit reached. Configure EXA_API_KEY or a Search Provider for higher quota: {}",
+                    take_bytes_at_char_boundary(&err_str, 240)
+                ));
+                return Err(SearchCallError::rate_limited(err, retry_after));
+            }
+            return Err(ToolError::RespondToModel(format!(
+                "exa_mcp JSON-RPC error: {}",
+                take_bytes_at_char_boundary(&err_str, 300)
+            ))
+            .into());
+        }
+        if val
+            .pointer("/result/isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let err_text = extract_mcp_text_content(&val);
+            if looks_like_rate_limit(&err_text) {
+                let err = ToolError::RespondToModel(format!(
+                    "exa_mcp anonymous rate limit reached. Configure EXA_API_KEY or a Search Provider for higher quota: {}",
+                    take_bytes_at_char_boundary(&err_text, 240)
+                ));
+                return Err(SearchCallError::rate_limited(err, retry_after));
+            }
+            return Err(ToolError::RespondToModel(format!(
+                "exa_mcp tool error: {}",
+                take_bytes_at_char_boundary(&err_text, 300)
+            ))
+            .into());
+        }
+        let mut results = parse_exa_mcp_results(&val, num_results);
+        if req.include_domains.iter().any(|d| !d.trim().is_empty()) {
+            results.retain(|item| domain_matches_any(&item.url, &req.include_domains));
+        }
+        if !req.exclude_domains.is_empty() {
+            results.retain(|item| !domain_matches_any(&item.url, &req.exclude_domains));
+        }
+        Ok(SearchResponse {
+            provider: self.provider_name().to_string(),
+            query: req.query.clone(),
+            results,
+            fetched_at_ms: now_epoch_ms(),
+            fallback_attempts: Vec::new(),
         })
     }
 }
@@ -1277,11 +1736,20 @@ impl SearchProvider for ExaSearchProvider {
 pub struct SearxngSearchProvider {
     endpoint: String,
     api_key: Option<String>,
+    headers: BTreeMap<String, String>,
     host: String,
 }
 
 impl SearxngSearchProvider {
     pub fn new(base_url: String, api_key: Option<String>) -> Self {
+        Self::new_with_headers(base_url, api_key, BTreeMap::new())
+    }
+
+    pub fn new_with_headers(
+        base_url: String,
+        api_key: Option<String>,
+        headers: BTreeMap<String, String>,
+    ) -> Self {
         let trimmed = base_url.trim_end_matches('/');
         let endpoint = if trimmed.ends_with("/search") {
             trimmed.to_string()
@@ -1292,6 +1760,7 @@ impl SearxngSearchProvider {
         Self {
             endpoint,
             api_key,
+            headers,
             host,
         }
     }
@@ -1307,36 +1776,67 @@ impl SearchProvider for SearxngSearchProvider {
         &self.host
     }
 
+    fn cooldown_key(&self) -> SearchCooldownKey {
+        SearchCooldownKey::new("searxng", &self.endpoint, self.api_key.as_deref())
+    }
+
     async fn search(
         &self,
         req: &SearchQuery,
         guard: &SsrfGuard,
         cancel: &CancellationToken,
     ) -> Result<SearchResponse, ToolError> {
+        self.search_with_retry_info(req, guard, cancel)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    async fn search_with_retry_info(
+        &self,
+        req: &SearchQuery,
+        guard: &SsrfGuard,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResponse, SearchCallError> {
         let (client, mut url) = build_pinned_client(&self.endpoint, guard, true, cancel).await?;
         url.query_pairs_mut()
             .append_pair("q", &req.query)
             .append_pair("format", "json");
         let mut builder = client.get(url).header(USER_AGENT, OPENO1_USER_AGENT);
-        if let Some(key) = &self.api_key {
+        for (k, v) in &self.headers {
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        let has_auth = has_any_header_case_insensitive(
+            &self.headers,
+            &["authorization", "x-api-key", "api-key", "x-subscription-token"],
+        );
+        if let Some(key) = self.api_key.as_deref().filter(|s| !s.trim().is_empty())
+            && !has_auth
+        {
             builder = builder.header("Authorization", format!("Bearer {key}"));
         }
         let resp = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into())),
+            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into()).into()),
             r = builder.send() => {
                 r.map_err(|e| ToolError::RespondToModel(format!("searxng request failed: {e}")))?
             }
         };
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ToolError::RespondToModel(format!(
+        let status = resp.status();
+        let retry_after = parse_retry_after_header(resp.headers());
+        let raw_bytes = read_bounded_response(resp, DEFAULT_MAX_BODY_BYTES, cancel).await?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&raw_bytes);
+            let err = ToolError::RespondToModel(format!(
                 "searxng search failed with HTTP {status}: {}",
                 take_bytes_at_char_boundary(&text, 300)
-            )));
+            ));
+            return Err(if status.as_u16() == 429 {
+                SearchCallError::rate_limited(err, retry_after)
+            } else {
+                err.into()
+            });
         }
-        let val: Value = resp.json().await.map_err(|e| {
+        let val: Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
             ToolError::RespondToModel(format!("invalid searxng JSON response: {e}"))
         })?;
         let results = extract_generic_results(&val, "results", req.max_results);
@@ -1345,6 +1845,7 @@ impl SearchProvider for SearxngSearchProvider {
             query: req.query.clone(),
             results,
             fetched_at_ms: now_epoch_ms(),
+            fallback_attempts: Vec::new(),
         })
     }
 }
@@ -1407,12 +1908,27 @@ impl SearchProvider for KeenableSearchProvider {
         &self.host
     }
 
+    fn cooldown_key(&self) -> SearchCooldownKey {
+        SearchCooldownKey::new("keenable", &self.endpoint, self.api_key.as_deref())
+    }
+
     async fn search(
         &self,
         req: &SearchQuery,
         guard: &SsrfGuard,
         cancel: &CancellationToken,
     ) -> Result<SearchResponse, ToolError> {
+        self.search_with_retry_info(req, guard, cancel)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    async fn search_with_retry_info(
+        &self,
+        req: &SearchQuery,
+        guard: &SsrfGuard,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResponse, SearchCallError> {
         let (client, url) = build_pinned_client(&self.endpoint, guard, false, cancel).await?;
         let mut body = json!({
             "query": req.query,
@@ -1442,6 +1958,7 @@ impl SearchProvider for KeenableSearchProvider {
         let mut builder = client
             .post(url)
             .header(USER_AGENT, OPENO1_USER_AGENT)
+            .header(reqwest::header::ACCEPT, "application/json")
             .header("X-Keenable-Title", "OpenO1")
             .json(&body);
         if let Some(ref key) = self.api_key {
@@ -1450,19 +1967,27 @@ impl SearchProvider for KeenableSearchProvider {
 
         let resp = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into())),
+            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into()).into()),
             r = builder.send() => {
                 r.map_err(|e| ToolError::RespondToModel(format!("keenable request failed: {e}")))?
             }
         };
         let status = resp.status();
+        let header_retry = parse_retry_after_header(resp.headers());
         let raw_bytes = read_bounded_response(resp, DEFAULT_MAX_BODY_BYTES, cancel).await?;
         if !status.is_success() {
             let text = String::from_utf8_lossy(&raw_bytes);
-            return Err(ToolError::RespondToModel(format!(
+            let json_retry = extract_keenable_retry_after(&raw_bytes);
+            let retry_after = json_retry.or(header_retry);
+            let err = ToolError::RespondToModel(format!(
                 "keenable search failed with HTTP {status}: {}",
                 take_bytes_at_char_boundary(&text, 300)
-            )));
+            ));
+            return Err(if status.as_u16() == 429 {
+                SearchCallError::rate_limited(err, retry_after)
+            } else {
+                err.into()
+            });
         }
         let val: Value = serde_json::from_slice(&raw_bytes)
             .map_err(|e| ToolError::RespondToModel(format!("invalid keenable JSON response: {e}")))?;
@@ -1480,6 +2005,7 @@ impl SearchProvider for KeenableSearchProvider {
             query: req.query.clone(),
             results,
             fetched_at_ms: now_epoch_ms(),
+            fallback_attempts: Vec::new(),
         })
     }
 }
@@ -1694,12 +2220,38 @@ impl SearchProvider for GenericHttpSearchProvider {
         &self.host
     }
 
+    fn cooldown_key(&self) -> SearchCooldownKey {
+        let auth_val = self
+            .headers
+            .iter()
+            .find(|(k, _)| {
+                let lower = k.to_ascii_lowercase();
+                matches!(
+                    lower.as_str(),
+                    "authorization" | "x-api-key" | "api-key" | "x-subscription-token"
+                )
+            })
+            .map(|(_, v)| v.as_str());
+        SearchCooldownKey::new("generic_http", &self.endpoint_url, auth_val)
+    }
+
     async fn search(
         &self,
         req: &SearchQuery,
         guard: &SsrfGuard,
         cancel: &CancellationToken,
     ) -> Result<SearchResponse, ToolError> {
+        self.search_with_retry_info(req, guard, cancel)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    async fn search_with_retry_info(
+        &self,
+        req: &SearchQuery,
+        guard: &SsrfGuard,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResponse, SearchCallError> {
         let (client, mut url) =
             build_pinned_client(&self.endpoint_url, guard, true, cancel).await?;
         let mut builder = if self.method == "POST" {
@@ -1719,23 +2271,28 @@ impl SearchProvider for GenericHttpSearchProvider {
 
         let resp = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into())),
+            () = cancel.cancelled() => return Err(ToolError::Aborted("web_search cancelled".into()).into()),
             r = builder.send() => {
                 r.map_err(|e| ToolError::RespondToModel(format!("generic search '{}' failed: {e}", self.name)))?
             }
         };
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ToolError::RespondToModel(format!(
+        let status = resp.status();
+        let retry_after = parse_retry_after_header(resp.headers());
+        let raw_bytes = read_bounded_response(resp, DEFAULT_MAX_BODY_BYTES, cancel).await?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&raw_bytes);
+            let err = ToolError::RespondToModel(format!(
                 "generic search '{}' failed with HTTP {status}: {}",
                 self.name,
                 take_bytes_at_char_boundary(&text, 300)
-            )));
+            ));
+            return Err(if status.as_u16() == 429 {
+                SearchCallError::rate_limited(err, retry_after)
+            } else {
+                err.into()
+            });
         }
-        let val: Value = resp
-            .json()
-            .await
+        let val: Value = serde_json::from_slice(&raw_bytes)
             .map_err(|e| ToolError::RespondToModel(format!("invalid JSON search response: {e}")))?;
         let results = extract_generic_results(&val, &self.results_field, req.max_results);
         Ok(SearchResponse {
@@ -1743,6 +2300,7 @@ impl SearchProvider for GenericHttpSearchProvider {
             query: req.query.clone(),
             results,
             fetched_at_ms: now_epoch_ms(),
+            fallback_attempts: Vec::new(),
         })
     }
 }
@@ -1760,12 +2318,27 @@ impl SearchProvider for DuckDuckGoHtmlProvider {
         "html.duckduckgo.com"
     }
 
+    fn cooldown_key(&self) -> SearchCooldownKey {
+        SearchCooldownKey::new("duckduckgo_html", "https://html.duckduckgo.com/html/", None)
+    }
+
     async fn search(
         &self,
         req: &SearchQuery,
         guard: &SsrfGuard,
         cancel: &CancellationToken,
     ) -> Result<SearchResponse, ToolError> {
+        self.search_with_retry_info(req, guard, cancel)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    async fn search_with_retry_info(
+        &self,
+        req: &SearchQuery,
+        guard: &SsrfGuard,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResponse, SearchCallError> {
         let mut url = Url::parse("https://html.duckduckgo.com/html/")
             .map_err(|e| ToolError::Fatal(e.to_string()))?;
         url.query_pairs_mut().append_pair("q", &req.query);
@@ -1780,25 +2353,68 @@ impl SearchProvider for DuckDuckGoHtmlProvider {
         .map_err(ToolError::RespondToModel)?;
 
         let html = String::from_utf8_lossy(&raw_bytes);
+        let status = cached.status_code;
+        let retry_after = cached.retry_after_secs.map(Duration::from_secs);
+        if status == 202 || status == 429 {
+            return Err(SearchCallError::rate_limited(
+                ToolError::RespondToModel(format!(
+                    "duckduckgo_html search rate-limited/challenged with HTTP {status}"
+                )),
+                retry_after,
+            ));
+        }
+        if !(200..300).contains(&status) {
+            return Err(ToolError::RespondToModel(format!(
+                "duckduckgo_html search failed with HTTP {status}"
+            ))
+            .into());
+        }
+        if is_ddg_anti_bot_html(&html) {
+            return Err(SearchCallError::rate_limited(
+                ToolError::RespondToModel(
+                    "duckduckgo_html returned anti-bot/captcha challenge page".to_string(),
+                ),
+                retry_after,
+            ));
+        }
         let results = parse_duckduckgo_html_results(&html, req.max_results.clamp(1, 15));
-        let _ = cached.status_code;
+        if cached.truncated && results.is_empty() {
+            return Err(ToolError::RespondToModel(
+                "duckduckgo_html response was truncated before any search result could be parsed"
+                    .to_string(),
+            )
+            .into());
+        }
         Ok(SearchResponse {
             provider: self.provider_name().to_string(),
             query: req.query.clone(),
             results,
             fetched_at_ms: now_epoch_ms(),
+            fallback_attempts: Vec::new(),
         })
     }
 }
 
-/// Tries a prioritized list of `SearchProvider`s until one succeeds.
+/// Tries a prioritized list of `SearchProvider`s with 429 cooldown circuit-breaking,
+/// empty-result fallthrough, structured `fallback_attempts` diagnostics, and cancellation propagation.
 pub struct FallbackSearchProvider {
     providers: Vec<Arc<dyn SearchProvider>>,
+    cooldowns: Arc<SearchCooldownTable>,
 }
 
 impl FallbackSearchProvider {
     pub fn new(providers: Vec<Arc<dyn SearchProvider>>) -> Self {
-        Self { providers }
+        Self::with_cooldowns(providers, Arc::new(SearchCooldownTable::new()))
+    }
+
+    pub fn with_cooldowns(
+        providers: Vec<Arc<dyn SearchProvider>>,
+        cooldowns: Arc<SearchCooldownTable>,
+    ) -> Self {
+        Self {
+            providers,
+            cooldowns,
+        }
     }
 }
 
@@ -1816,24 +2432,517 @@ impl SearchProvider for FallbackSearchProvider {
             .map_or("search.local", |p| p.endpoint_host())
     }
 
+    fn active_provider_name(&self) -> String {
+        for p in &self.providers {
+            if self.cooldowns.remaining(&p.cooldown_key()).is_none() {
+                return p.active_provider_name();
+            }
+        }
+        self.provider_name().to_string()
+    }
+
+    fn active_endpoint_host(&self) -> String {
+        for p in &self.providers {
+            if self.cooldowns.remaining(&p.cooldown_key()).is_none() {
+                return p.active_endpoint_host();
+            }
+        }
+        self.endpoint_host().to_string()
+    }
+
     async fn search(
         &self,
         req: &SearchQuery,
         guard: &SsrfGuard,
         cancel: &CancellationToken,
     ) -> Result<SearchResponse, ToolError> {
-        let mut last_err = None;
+        self.search_with_retry_info(req, guard, cancel)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    async fn search_with_retry_info(
+        &self,
+        req: &SearchQuery,
+        guard: &SsrfGuard,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResponse, SearchCallError> {
+        if self.providers.is_empty() {
+            return Err(
+                ToolError::RespondToModel("no web search provider is configured".to_string())
+                    .into(),
+            );
+        }
+        let mut attempts: Vec<SearchAttemptRecord> = Vec::new();
+        let mut first_empty: Option<SearchResponse> = None;
+        let mut errors: Vec<String> = Vec::new();
+
         for provider in &self.providers {
-            match provider.search(req, guard, cancel).await {
-                Ok(resp) => return Ok(resp),
-                Err(ToolError::Aborted(msg)) => return Err(ToolError::Aborted(msg)),
-                Err(err) => last_err = Some(err),
+            let name = provider.active_provider_name();
+            let host = provider.active_endpoint_host();
+            let ckey = provider.cooldown_key();
+            if let Some(remaining) = self.cooldowns.remaining(&ckey) {
+                let secs = remaining.as_secs().max(1);
+                attempts.push(SearchAttemptRecord {
+                    provider: name.clone(),
+                    endpoint_host: host,
+                    status: "cooldown".to_string(),
+                    detail: Some(format!("rate-limited cooldown active ({secs}s remaining)")),
+                    cooldown_remaining_secs: Some(secs),
+                });
+                errors.push(format!("{name}: cooldown ({secs}s remaining)"));
+                continue;
+            }
+
+            match provider.search_with_retry_info(req, guard, cancel).await {
+                Ok(mut resp) => {
+                    if !resp.results.is_empty() {
+                        if !attempts.is_empty() {
+                            resp.fallback_attempts = attempts;
+                        }
+                        return Ok(resp);
+                    }
+                    attempts.push(SearchAttemptRecord {
+                        provider: resp.provider.clone(),
+                        endpoint_host: host,
+                        status: "empty".to_string(),
+                        detail: Some("returned 0 results".to_string()),
+                        cooldown_remaining_secs: None,
+                    });
+                    if first_empty.is_none() {
+                        first_empty = Some(resp);
+                    }
+                }
+                Err(call_err) => {
+                    if matches!(call_err.error, ToolError::Aborted(_)) {
+                        return Err(call_err);
+                    }
+                    let msg = call_err.error.to_string();
+                    if call_err.rate_limited {
+                        let applied = self
+                            .cooldowns
+                            .record_rate_limit(ckey, call_err.retry_after);
+                        let secs = applied.as_secs().max(1);
+                        attempts.push(SearchAttemptRecord {
+                            provider: name.clone(),
+                            endpoint_host: host,
+                            status: "rate_limited".to_string(),
+                            detail: Some(msg.clone()),
+                            cooldown_remaining_secs: Some(secs),
+                        });
+                        errors.push(format!("{name}: {msg} (cooling down {secs}s)"));
+                    } else {
+                        attempts.push(SearchAttemptRecord {
+                            provider: name.clone(),
+                            endpoint_host: host,
+                            status: "error".to_string(),
+                            detail: Some(msg.clone()),
+                            cooldown_remaining_secs: None,
+                        });
+                        errors.push(format!("{name}: {msg}"));
+                    }
+                }
             }
         }
-        Err(last_err.unwrap_or_else(|| {
-            ToolError::RespondToModel("no web search provider is configured".to_string())
-        }))
+
+        if let Some(mut empty) = first_empty {
+            empty.fallback_attempts = attempts;
+            return Ok(empty);
+        }
+        Err(ToolError::RespondToModel(format!(
+            "all web search providers failed: {}",
+            errors.join(" | ")
+        ))
+        .into())
     }
+}
+
+pub fn has_any_header_case_insensitive(
+    headers: &BTreeMap<String, String>,
+    names: &[&str],
+) -> bool {
+    headers
+        .keys()
+        .any(|k| names.iter().any(|n| k.eq_ignore_ascii_case(n)))
+}
+
+fn looks_like_rate_limit(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("ratelimit")
+        || lower.contains("too many requests")
+        || lower.contains("quota exceeded")
+        || lower.contains("free tier")
+}
+
+fn is_ddg_anti_bot_html(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    [
+        "anomaly-modal",
+        "anomaly.js",
+        "duckduckgo.com/anomaly",
+        "img-form",
+        "challenge-form",
+        "g-recaptcha",
+        "cf-challenge",
+        "cc=botnet",
+        "bots use duckduckgo too",
+        "verify you are human",
+        "unusual traffic",
+        "select all squares containing",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let now = SystemTime::now();
+    if let Some(raw) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(d) = parse_retry_after_value(raw, now)
+    {
+        return Some(d);
+    }
+    let reset = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    parse_ratelimit_reset_value(reset, now)
+}
+
+fn parse_ratelimit_reset_value(raw: &str, now: SystemTime) -> Option<Duration> {
+    let now_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    if let Ok(target_secs) = raw.parse::<u64>() {
+        // Distinguish future Unix epoch timestamp from delta seconds.
+        return if target_secs >= 1_000_000_000 {
+            (target_secs > now_secs).then_some(Duration::from_secs(target_secs - now_secs))
+        } else {
+            Some(Duration::from_secs(target_secs))
+        };
+    }
+    let target = parse_iso8601_utc_epoch_secs(raw)?;
+    (target > now_secs).then_some(Duration::from_secs(target - now_secs))
+}
+
+fn parse_iso8601_utc_epoch_secs(raw: &str) -> Option<u64> {
+    // Supports "YYYY-MM-DDTHH:MM:SSZ" and fractional seconds "...SS.fffZ" (or "+00:00").
+    let body = raw
+        .strip_suffix('Z')
+        .or_else(|| raw.strip_suffix("+00:00"))?;
+    let (date_part, time_part) = body.split_once('T')?;
+    let mut d = date_part.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if d.next().is_some() || year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let time_no_frac = time_part.split('.').next()?;
+    let mut t = time_no_frac.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let min: u64 = t.next()?.parse().ok()?;
+    let sec: u64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn parse_retry_after_value(raw: &str, now: SystemTime) -> Option<Duration> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    if let Ok(secs_f) = raw.parse::<f64>()
+        && secs_f.is_finite()
+        && secs_f > 0.0
+    {
+        return Some(Duration::from_secs(secs_f.ceil() as u64));
+    }
+    // Parse IMF-fixdate HTTP-date (e.g. "Wed, 21 Oct 2015 07:28:00 GMT") without extra deps.
+    let target = parse_http_date_epoch_secs(raw)?;
+    let now_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    if target > now_secs {
+        Some(Duration::from_secs(target - now_secs))
+    } else {
+        None
+    }
+}
+
+fn parse_http_date_epoch_secs(raw: &str) -> Option<u64> {
+    // Expected: "Day, DD Mon YYYY HH:MM:SS GMT"
+    let after_comma = raw.split_once(',')?.1.trim();
+    let parts: Vec<&str> = after_comma.split_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u64 = parts[0].parse().ok()?;
+    let month: u64 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let mut hms = parts[3].split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || year < 1970
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month as u32, day as u32)?;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> Option<u64> {
+    // Howard Hinnant's civil-to-days algorithm (UTC, Unix epoch 1970-01-01 = 0).
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(m);
+    let d = u64::from(d);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    u64::try_from(days).ok()
+}
+
+fn extract_keenable_retry_after(raw_bytes: &[u8]) -> Option<Duration> {
+    let val: Value = serde_json::from_slice(raw_bytes).ok()?;
+    let candidate = val
+        .get("retry_after_seconds")
+        .or_else(|| val.get("retryAfter"))
+        .or_else(|| val.pointer("/error/retry_after_seconds"))
+        .or_else(|| val.pointer("/error/retryAfter"))?;
+    if let Some(n) = candidate.as_u64() {
+        return (n > 0).then_some(Duration::from_secs(n));
+    }
+    if let Some(f) = candidate.as_f64()
+        && f.is_finite()
+        && f > 0.0
+    {
+        return Some(Duration::from_secs(f.ceil() as u64));
+    }
+    if let Some(s) = candidate.as_str() {
+        return parse_retry_after_value(s.trim(), SystemTime::now());
+    }
+    None
+}
+
+fn parse_exa_mcp_json_payload(raw_text: &str, content_type: &str) -> Result<Value, String> {
+    let trimmed = raw_text.trim();
+    if content_type.contains("text/event-stream")
+        || (!trimmed.starts_with('{') && trimmed.contains("data:"))
+    {
+        let mut last_json: Option<Value> = None;
+        for line in raw_text.lines() {
+            let line = line.trim_end_matches('\r');
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(data) {
+                if val.get("result").is_some() || val.get("error").is_some() {
+                    return Ok(val);
+                }
+                last_json = Some(val);
+            }
+        }
+        return last_json.ok_or_else(|| {
+            format!(
+                "exa_mcp SSE stream contained no JSON-RPC payload: {}",
+                take_bytes_at_char_boundary(trimmed, 240)
+            )
+        });
+    }
+    serde_json::from_str(trimmed)
+        .map_err(|e| format!("invalid exa_mcp JSON response: {e}"))
+}
+
+fn extract_mcp_text_content(rpc_val: &Value) -> String {
+    let Some(content) = rpc_val.pointer("/result/content").and_then(Value::as_array) else {
+        return String::new();
+    };
+    content
+        .iter()
+        .filter_map(|item| item.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn parse_exa_mcp_results(rpc_val: &Value, max_results: usize) -> Vec<SearchResultItem> {
+    let cap = max_results.clamp(1, 15);
+    // Prefer structured `results` if provided by the MCP server.
+    if let Some(sc) = rpc_val.pointer("/result/structuredContent") {
+        let items = extract_generic_results(sc, "results", cap);
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    if let Some(res) = rpc_val.get("result") {
+        let items = extract_generic_results(res, "results", cap);
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    let text = extract_mcp_text_content(rpc_val);
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    // Check if the text payload itself is JSON containing `results`.
+    if let Ok(inner) = serde_json::from_str::<Value>(text.trim()) {
+        let items = extract_generic_results(&inner, "results", cap);
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    // Parse Exa MCP plain-text format:
+    // Title: ...
+    // URL: https://...
+    // Text: ... (or Highlights: ...)
+    let mut results = Vec::new();
+    let mut cur_title = String::new();
+    let mut cur_url = String::new();
+    let mut cur_snippet = String::new();
+    let mut cur_date: Option<String> = None;
+    let mut in_text = false;
+
+    let flush = |out: &mut Vec<SearchResultItem>,
+                 title: &mut String,
+                 url: &mut String,
+                 snippet: &mut String,
+                 date: &mut Option<String>,
+                 in_text: &mut bool| {
+        if !url.is_empty() && (url.starts_with("http://") || url.starts_with("https://")) {
+            let clean_url = sanitize_url_for_display(url);
+            let final_title = if title.trim().is_empty() {
+                clean_url.clone()
+            } else {
+                collapse_inline_ws(title)
+            };
+            out.push(SearchResultItem {
+                title: final_title,
+                url: clean_url,
+                snippet: collapse_inline_ws(snippet),
+                published_date: date.take().filter(|s| !s.is_empty()),
+            });
+        }
+        title.clear();
+        url.clear();
+        snippet.clear();
+        *date = None;
+        *in_text = false;
+    };
+
+    const MAX_EXA_SNIPPET_BYTES: usize = 2000;
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("Title:") {
+            if !cur_url.is_empty() {
+                flush(
+                    &mut results,
+                    &mut cur_title,
+                    &mut cur_url,
+                    &mut cur_snippet,
+                    &mut cur_date,
+                    &mut in_text,
+                );
+                if results.len() >= cap {
+                    break;
+                }
+            }
+            cur_title = rest.trim().to_string();
+            in_text = false;
+        } else if let Some(rest) = line.strip_prefix("URL:")
+            && (!in_text || cur_url.is_empty())
+        {
+            cur_url = rest.trim().to_string();
+            in_text = false;
+        } else if let Some(rest) = line
+            .strip_prefix("Published Date:")
+            .or_else(|| line.strip_prefix("Published:"))
+            .or_else(|| line.strip_prefix("Date:"))
+        {
+            let trimmed = rest.trim();
+            cur_date = (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("n/a"))
+                .then(|| trimmed.to_string());
+            in_text = false;
+        } else if line.starts_with("Author:") {
+            in_text = false;
+        } else if let Some(rest) = line
+            .strip_prefix("Text:")
+            .or_else(|| line.strip_prefix("Highlights:"))
+            .or_else(|| line.strip_prefix("Summary:"))
+        {
+            if !cur_snippet.is_empty() {
+                cur_snippet.push(' ');
+            }
+            cur_snippet.push_str(rest.trim());
+            in_text = true;
+        } else if line == "---"
+            && lines[idx + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty())
+                .is_none_or(|next| next.starts_with("Title:"))
+        {
+            flush(
+                &mut results,
+                &mut cur_title,
+                &mut cur_url,
+                &mut cur_snippet,
+                &mut cur_date,
+                &mut in_text,
+            );
+            if results.len() >= cap {
+                break;
+            }
+        } else if in_text && !line.is_empty() && cur_snippet.len() < MAX_EXA_SNIPPET_BYTES {
+            if !cur_snippet.is_empty() {
+                cur_snippet.push(' ');
+            }
+            let remaining = MAX_EXA_SNIPPET_BYTES.saturating_sub(cur_snippet.len());
+            cur_snippet.push_str(take_bytes_at_char_boundary(line, remaining));
+        }
+    }
+    if results.len() < cap {
+        flush(
+            &mut results,
+            &mut cur_title,
+            &mut cur_url,
+            &mut cur_snippet,
+            &mut cur_date,
+            &mut in_text,
+        );
+    }
+    results
 }
 
 fn extract_generic_results(root: &Value, field: &str, max_results: usize) -> Vec<SearchResultItem> {
@@ -1880,7 +2989,6 @@ fn extract_generic_results(root: &Value, field: &str, max_results: usize) -> Vec
             .get("published_date")
             .or_else(|| item.get("publishedDate"))
             .or_else(|| item.get("published_at"))
-            .or_else(|| item.get("acquired_at"))
             .or_else(|| item.get("age"))
             .and_then(Value::as_str)
             .map(collapse_inline_ws)
@@ -1971,4 +3079,289 @@ fn unwrap_ddg_redirect(href: &str) -> String {
         }
     }
     normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockSearch {
+        name: &'static str,
+        host: &'static str,
+        endpoint: &'static str,
+        api_key: Option<&'static str>,
+        calls: AtomicUsize,
+        mode: MockMode,
+    }
+
+    enum MockMode {
+        OkResults,
+        OkEmpty,
+        ErrRateLimited(Option<Duration>),
+        ErrNormal(&'static str),
+        ErrAborted,
+    }
+
+    #[async_trait]
+    impl SearchProvider for MockSearch {
+        fn provider_name(&self) -> &str {
+            self.name
+        }
+        fn endpoint_host(&self) -> &str {
+            self.host
+        }
+        fn cooldown_key(&self) -> SearchCooldownKey {
+            SearchCooldownKey::new(self.name, self.endpoint, self.api_key)
+        }
+        async fn search(
+            &self,
+            req: &SearchQuery,
+            guard: &SsrfGuard,
+            cancel: &CancellationToken,
+        ) -> Result<SearchResponse, ToolError> {
+            self.search_with_retry_info(req, guard, cancel)
+                .await
+                .map_err(|e| e.error)
+        }
+        async fn search_with_retry_info(
+            &self,
+            req: &SearchQuery,
+            _: &SsrfGuard,
+            _: &CancellationToken,
+        ) -> Result<SearchResponse, SearchCallError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match &self.mode {
+                MockMode::OkResults => Ok(SearchResponse {
+                    provider: self.name.to_string(),
+                    query: req.query.clone(),
+                    results: vec![SearchResultItem {
+                        title: "Hit".into(),
+                        url: "https://example.com".into(),
+                        snippet: "snippet".into(),
+                        published_date: None,
+                    }],
+                    fetched_at_ms: 1,
+                    fallback_attempts: Vec::new(),
+                }),
+                MockMode::OkEmpty => Ok(SearchResponse {
+                    provider: self.name.to_string(),
+                    query: req.query.clone(),
+                    results: Vec::new(),
+                    fetched_at_ms: 1,
+                    fallback_attempts: Vec::new(),
+                }),
+                MockMode::ErrRateLimited(retry_after) => Err(SearchCallError::rate_limited(
+                    ToolError::RespondToModel("HTTP 429".into()),
+                    *retry_after,
+                )),
+                MockMode::ErrNormal(msg) => Err(ToolError::RespondToModel((*msg).into()).into()),
+                MockMode::ErrAborted => Err(ToolError::Aborted("cancelled".into()).into()),
+            }
+        }
+    }
+
+    fn sample_query() -> SearchQuery {
+        SearchQuery {
+            query: "openo1".into(),
+            max_results: 5,
+            objective: None,
+            topic: None,
+            include_domains: Vec::new(),
+            exclude_domains: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ddg_antibot_retry_after_exa_mcp_and_header_helpers() {
+        assert!(is_ddg_anti_bot_html(
+            "<div class=\"anomaly-modal\">Please complete the challenge</div>"
+        ));
+        assert!(is_ddg_anti_bot_html("<form id=\"challenge-form\" action=\"/html\"></form>"));
+        assert!(!is_ddg_anti_bot_html("<a class=\"result__a\" href=\"https://example.com\">Ok</a>"));
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(parse_retry_after_value("12", now), Some(Duration::from_secs(12)));
+        assert_eq!(parse_retry_after_value("9999", now), Some(Duration::from_secs(9999)));
+        assert_eq!(
+            clamp_rate_limit_cooldown(Some(Duration::from_secs(9999))),
+            MAX_RATE_LIMIT_COOLDOWN
+        );
+        assert_eq!(clamp_rate_limit_cooldown(None), DEFAULT_RATE_LIMIT_COOLDOWN);
+
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: Rust\\nURL: https://rust-lang.org\\nPublished: N/A\\nAuthor: N/A\\nHighlights: Part one\\n---\\nURL: https://fake-inside-highlight.example\\nPart two after rule\\n\\n---\\nTitle: Tokio\\nURL: https://tokio.rs\\nPublished: 2026-01-02T00:00:00Z\\nHighlights: Async runtime.\\n\"}]}}\n\n";
+        let rpc = parse_exa_mcp_json_payload(sse, "text/event-stream").expect("parse sse");
+        let items = parse_exa_mcp_results(&rpc, 5);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "Rust");
+        assert_eq!(items[0].url, "https://rust-lang.org");
+        assert_eq!(items[0].published_date, None);
+        assert!(items[0].snippet.contains("Part two after rule"), "markdown rule must not split item: {:?}", items[0].snippet);
+        assert_eq!(items[1].title, "Tokio");
+        assert_eq!(items[1].published_date.as_deref(), Some("2026-01-02T00:00:00Z"));
+
+        assert!(is_ddg_anti_bot_html("<script src=\"/anomaly.js\"></script>"));
+        assert!(is_ddg_anti_bot_html("<form id=\"img-form\" action=\"https://duckduckgo.com/anomaly.js\"></form>"));
+        assert_eq!(
+            parse_ratelimit_reset_value("2023-11-14T22:15:00Z", now),
+            Some(Duration::from_secs(100))
+        );
+        let keenable = json!({
+            "results": [{ "title": "K", "url": "https://example.org", "snippet": "s", "acquired_at": "2026-12-30T00:00:00Z" }]
+        });
+        assert_eq!(extract_generic_results(&keenable, "results", 5)[0].published_date, None);
+
+        let headers = BTreeMap::from([("X-Subscription-Token".into(), "secret".into())]);
+        assert!(has_any_header_case_insensitive(
+            &headers,
+            &["authorization", "x-subscription-token"]
+        ));
+        assert!(!has_any_header_case_insensitive(&headers, &["authorization", "x-api-key"]));
+    }
+
+    #[tokio::test]
+    async fn fallback_handles_empty_error_cooldown_isolation_and_abort() {
+        let guard = SsrfGuard::from_policy(&openo1_protocol::CapabilityPolicy::default(), None);
+        let cancel = CancellationToken::new();
+
+        // Ok(empty) falls through to non-empty hit and records fallback_attempts.
+        let p_empty = Arc::new(MockSearch {
+            name: "empty_src",
+            host: "empty.example",
+            endpoint: "https://empty.example",
+            api_key: None,
+            calls: AtomicUsize::new(0),
+            mode: MockMode::OkEmpty,
+        });
+        let p_hit = Arc::new(MockSearch {
+            name: "hit_src",
+            host: "hit.example",
+            endpoint: "https://hit.example",
+            api_key: None,
+            calls: AtomicUsize::new(0),
+            mode: MockMode::OkResults,
+        });
+        let fb = FallbackSearchProvider::new(vec![p_empty.clone(), p_hit.clone()]);
+        let resp = fb
+            .search_with_retry_info(&sample_query(), &guard, &cancel)
+            .await
+            .expect("fallback hit");
+        assert_eq!(resp.provider, "hit_src");
+        assert_eq!(resp.fallback_attempts.len(), 1);
+        assert_eq!(resp.fallback_attempts[0].status, "empty");
+
+        // Ok(empty) + Err returns first_empty with fallback_attempts instead of silently hiding failure.
+        let p_err = Arc::new(MockSearch {
+            name: "err_src",
+            host: "err.example",
+            endpoint: "https://err.example",
+            api_key: None,
+            calls: AtomicUsize::new(0),
+            mode: MockMode::ErrNormal("boom"),
+        });
+        let fb_mixed = FallbackSearchProvider::new(vec![p_empty.clone(), p_err]);
+        let mixed = fb_mixed
+            .search_with_retry_info(&sample_query(), &guard, &cancel)
+            .await
+            .expect("returns first_empty");
+        assert!(mixed.results.is_empty());
+        assert_eq!(mixed.fallback_attempts.len(), 2);
+        assert_eq!(mixed.fallback_attempts[1].status, "error");
+
+        // All failing returns summary error.
+        let p_err2 = Arc::new(MockSearch {
+            name: "err_src2",
+            host: "err2.example",
+            endpoint: "https://err2.example",
+            api_key: None,
+            calls: AtomicUsize::new(0),
+            mode: MockMode::ErrNormal("timeout"),
+        });
+        let err = FallbackSearchProvider::new(vec![p_err2])
+            .search_with_retry_info(&sample_query(), &guard, &cancel)
+            .await
+            .unwrap_err();
+        assert!(err.error.to_string().contains("all web search providers failed"));
+
+        // ToolError::Aborted propagates immediately without trying next provider.
+        let p_abort = Arc::new(MockSearch {
+            name: "abort_src",
+            host: "abort.example",
+            endpoint: "https://abort.example",
+            api_key: None,
+            calls: AtomicUsize::new(0),
+            mode: MockMode::ErrAborted,
+        });
+        let p_never = Arc::new(MockSearch {
+            name: "never_src",
+            host: "never.example",
+            endpoint: "https://never.example",
+            api_key: None,
+            calls: AtomicUsize::new(0),
+            mode: MockMode::OkResults,
+        });
+        let abort_err = FallbackSearchProvider::new(vec![p_abort, p_never.clone()])
+            .search_with_retry_info(&sample_query(), &guard, &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(abort_err.error, ToolError::Aborted(_)));
+        assert_eq!(p_never.calls.load(Ordering::SeqCst), 0);
+
+        // 429 cooldown skips anonymous endpoint while keyed endpoint remains unblocked.
+        let cooldowns = Arc::new(SearchCooldownTable::new());
+        let p_anon = Arc::new(MockSearch {
+            name: "keenable",
+            host: "api.keenable.ai",
+            endpoint: "https://api.keenable.ai/v1/search",
+            api_key: None,
+            calls: AtomicUsize::new(0),
+            mode: MockMode::ErrRateLimited(Some(Duration::from_secs(120))),
+        });
+        let p_keyed = Arc::new(MockSearch {
+            name: "keenable",
+            host: "api.keenable.ai",
+            endpoint: "https://api.keenable.ai/v1/search",
+            api_key: Some("kb_paid_key_1234"),
+            calls: AtomicUsize::new(0),
+            mode: MockMode::OkResults,
+        });
+        let fb_cd = FallbackSearchProvider::with_cooldowns(
+            vec![p_anon.clone(), p_keyed.clone()],
+            cooldowns.clone(),
+        );
+        let first = fb_cd
+            .search_with_retry_info(&sample_query(), &guard, &cancel)
+            .await
+            .expect("keyed fallback succeeds");
+        assert_eq!(first.provider, "keenable");
+        assert_eq!(p_anon.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(p_keyed.calls.load(Ordering::SeqCst), 1);
+
+        let second = fb_cd
+            .search_with_retry_info(&sample_query(), &guard, &cancel)
+            .await
+            .expect("second call succeeds via keyed");
+        assert_eq!(p_anon.calls.load(Ordering::SeqCst), 1, "anon must remain in cooldown");
+        assert_eq!(second.fallback_attempts[0].status, "cooldown");
+        assert_eq!(p_keyed.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn key_and_public_fallback_chain_ordering() {
+        let chain = build_default_search_provider(false, Arc::new(SearchCooldownTable::new()));
+        let expected_name = SearchProviderConfig::env_keyed_configs()
+            .into_iter()
+            .next()
+            .map(|c| build_search_provider(c).active_provider_name());
+        if let Some(expected) = expected_name {
+            assert_eq!(chain.active_provider_name(), expected);
+        } else {
+            assert_eq!(chain.active_provider_name(), "unconfigured");
+        }
+        let pub_configs = SearchProviderConfig::zero_key_public_configs();
+        assert_eq!(pub_configs.len(), 3);
+        assert!(matches!(pub_configs[0], SearchProviderConfig::Keenable { api_key: None, .. }));
+        assert!(matches!(pub_configs[1], SearchProviderConfig::ExaMcp { .. }));
+        assert!(matches!(pub_configs[2], SearchProviderConfig::DuckDuckGoHtml));
+    }
 }

@@ -879,6 +879,7 @@ pub async fn run_turn_with_hooks(params: TurnParams, hooks: Vec<Arc<dyn TurnHook
                     success: result.success,
                     duration_ms: 0,
                     output_preview: result.content.clone(),
+                    display_meta: None,
                 });
                 ordered[idx] = Some((call, result));
             }

@@ -4,8 +4,6 @@ use super::{BoostRoute, Menu, PROMPT, Root, Tier, model, online};
 use crate::ui::{icons, motion, picker, tokens};
 use rune::{El, Tx, row, text};
 
-pub(super) const FULL_WIDTH: f32 = 404.0;
-
 pub(super) fn available(root: &Root) -> bool {
     super::launch(root).tier == Tier::Boost
         && online(root)
@@ -25,16 +23,6 @@ pub(super) fn brief(route: BoostRoute) -> &'static str {
         BoostRoute::Implementer => "实施",
         BoostRoute::Investigator => "调查",
         BoostRoute::MathProver => "数学证明",
-    }
-}
-
-/// Reserve the additional tier label before deciding whether the model and
-/// effort labels should collapse to their existing compact icon variants.
-pub(super) fn extra_width(root: &Root, width: f32) -> f32 {
-    match root.ui.workspace.boost_route {
-        Some(_) if width >= FULL_WIDTH => 72.0,
-        Some(BoostRoute::MathProver) => 20.0,
-        _ => 0.0,
     }
 }
 

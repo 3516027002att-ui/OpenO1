@@ -113,6 +113,21 @@ pub struct OpenUiRepo {
     chats: ChatsRepo,
 }
 
+// Keep every read, including the read-back after a write, in row_to_doc order.
+macro_rules! select_document {
+    ($predicate:literal) => {
+        concat!(
+            "SELECT doc_id, owner_kind, chat_id, branch_id, node_id, work_id,
+                    title, surface, library_id, library_version,
+                    source_text, state_json, saved_queries_json,
+                    revision, archived, created_at_ms, updated_at_ms,
+                    source_revision, state_revision
+             FROM openui_documents WHERE ",
+            $predicate
+        )
+    };
+}
+
 impl OpenUiRepo {
     pub fn new(db: DbEngine, chats: ChatsRepo) -> Self {
         Self { db, chats }
@@ -225,12 +240,7 @@ impl OpenUiRepo {
             )?;
 
             let doc = tx.query_row(
-                "SELECT doc_id, owner_kind, chat_id, branch_id, node_id, work_id,
-                        title, surface, library_id, library_version,
-                        source_text, state_json, saved_queries_json,
-                        revision, archived, created_at_ms, updated_at_ms,
-                        source_revision, state_revision
-                 FROM openui_documents WHERE doc_id = ?1",
+                select_document!("doc_id = ?1"),
                 params![doc_id_clone],
                 row_to_doc,
             )?;
@@ -270,12 +280,7 @@ impl OpenUiRepo {
         let doc_id_owned = doc_id.to_owned();
         let read_op = move |conn: &rusqlite::Connection| -> StorageResult<Option<OpenUiDocument>> {
             conn.query_row(
-                "SELECT doc_id, owner_kind, chat_id, branch_id, node_id, work_id,
-                        title, surface, library_id, library_version,
-                        source_text, state_json, saved_queries_json,
-                        revision, archived, created_at_ms, updated_at_ms,
-                        source_revision, state_revision
-                 FROM openui_documents WHERE doc_id = ?1",
+                select_document!("doc_id = ?1"),
                 params![doc_id_owned],
                 row_to_doc,
             )
@@ -300,21 +305,11 @@ impl OpenUiRepo {
             .chat_db(chat_id)
             .read_interactive(move |conn| {
                 let sql = if branch_owned.is_some() {
-                    "SELECT doc_id, owner_kind, chat_id, branch_id, node_id, work_id,
-                            title, surface, library_id, library_version,
-                            source_text, state_json, saved_queries_json,
-                            revision, archived, created_at_ms, updated_at_ms
-                     FROM openui_documents
-                     WHERE chat_id = ?1 AND (branch_id IS NULL OR branch_id = ?2) AND archived = 0
-                     ORDER BY updated_at_ms DESC"
+                    select_document!("chat_id = ?1 AND (branch_id IS NULL OR branch_id = ?2) AND archived = 0
+                     ORDER BY updated_at_ms DESC")
                 } else {
-                    "SELECT doc_id, owner_kind, chat_id, branch_id, node_id, work_id,
-                            title, surface, library_id, library_version,
-                            source_text, state_json, saved_queries_json,
-                            revision, archived, created_at_ms, updated_at_ms
-                     FROM openui_documents
-                     WHERE chat_id = ?1 AND archived = 0
-                     ORDER BY updated_at_ms DESC"
+                    select_document!("chat_id = ?1 AND archived = 0
+                     ORDER BY updated_at_ms DESC")
                 };
                 let mut stmt = conn.prepare(sql)?;
                 let rows = if let Some(br) = branch_owned {
@@ -334,13 +329,8 @@ impl OpenUiRepo {
         self.db
             .read_interactive(move |conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT doc_id, owner_kind, chat_id, branch_id, node_id, work_id,
-                            title, surface, library_id, library_version,
-                            source_text, state_json, saved_queries_json,
-                            revision, archived, created_at_ms, updated_at_ms
-                     FROM openui_documents
-                     WHERE work_id = ?1 AND archived = 0
-                     ORDER BY updated_at_ms DESC",
+                    select_document!("work_id = ?1 AND archived = 0
+                     ORDER BY updated_at_ms DESC"),
                 )?;
                 let rows = stmt
                     .query_map(params![work_id_owned], row_to_doc)?
@@ -394,12 +384,7 @@ impl OpenUiRepo {
                 };
             }
             let doc = tx.query_row(
-                "SELECT doc_id, owner_kind, chat_id, branch_id, node_id, work_id,
-                        title, surface, library_id, library_version,
-                        source_text, state_json, saved_queries_json,
-                        revision, archived, created_at_ms, updated_at_ms,
-                        source_revision, state_revision
-                 FROM openui_documents WHERE doc_id = ?1",
+                select_document!("doc_id = ?1"),
                 params![doc_id_owned],
                 row_to_doc,
             )?;
@@ -488,12 +473,7 @@ impl OpenUiRepo {
                 };
             }
             let doc = tx.query_row(
-                "SELECT doc_id, owner_kind, chat_id, branch_id, node_id, work_id,
-                        title, surface, library_id, library_version,
-                        source_text, state_json, saved_queries_json,
-                        revision, archived, created_at_ms, updated_at_ms,
-                        source_revision, state_revision
-                 FROM openui_documents WHERE doc_id = ?1",
+                select_document!("doc_id = ?1"),
                 params![doc_id_owned],
                 row_to_doc,
             )?;
@@ -661,6 +641,41 @@ fn sync_artifact_refs(
 mod tests {
     use super::*;
     use crate::{Storage, StorageConfig};
+
+    #[tokio::test]
+    async fn document_lists_restore_both_revisions_for_chats_branches_and_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(StorageConfig::in_dir(dir.path())).unwrap();
+        let repo = storage.openui();
+        let mut request = UpsertOpenUiDocument {
+            doc_id: None,
+            owner_kind: OpenUiOwnerKind::ChatNode,
+            chat_id: Some("c1".into()),
+            branch_id: Some("b1".into()),
+            node_id: Some("n1".into()),
+            work_id: None,
+            title: "季度数据".into(),
+            surface: OpenUiSurface::Inline,
+            library_id: "openo1-core".into(),
+            library_version: "1.0.0".into(),
+            source_text: "root = Text(\"ok\")".into(),
+            state_json: None,
+            saved_queries_json: None,
+        };
+        let chat = repo.upsert_document(request.clone()).await.unwrap();
+        let updated = repo.patch_state_cas(&chat.doc_id, None, 1, r#"{"n":2}"#.into()).await.unwrap();
+        for branch in [None, Some("b1")] {
+            assert_eq!(repo.list_for_chat("c1", branch).await.unwrap(), [updated.clone()]);
+        }
+        assert!(repo.list_for_chat("c1", Some("b2")).await.unwrap().is_empty());
+        request.owner_kind = OpenUiOwnerKind::Work;
+        request.work_id = Some("w1".into());
+        request.chat_id = None;
+        request.node_id = None;
+        request.branch_id = None;
+        let work = repo.upsert_document(request).await.unwrap();
+        assert_eq!(repo.list_for_work("w1").await.unwrap(), [work]);
+    }
 
     #[tokio::test]
     async fn dual_revisions_prevent_state_updates_from_conflicting_source_patch() {

@@ -33,14 +33,17 @@ impl Menu {
     }
 }
 
-pub(super) fn model_label(root: &Root) -> &str {
-    if let Some(model) = root
+fn live_model(root: &Root) -> Option<&str> {
+    root
         .app
         .visible_live()
         .filter(|live| live.active)
         .and_then(|live| live.model.as_deref())
         .filter(|m| !m.trim().is_empty())
-    {
+}
+
+pub(super) fn model_label(root: &Root) -> &str {
+    if let Some(model) = live_model(root) {
         return model;
     }
     let models = &root.app.models;
@@ -71,6 +74,14 @@ pub(super) fn effort_label(root: &Root) -> &'static str {
 pub(super) fn trigger(root: &Root, menu: Menu, label: Option<&str>, max: f32) -> El {
     let open = root.ui.compose.menu == Some(menu);
     let help = match (menu, label) {
+        (Menu::Model, Some(model)) => match (live_model(root), root.app.models.chat_choice()) {
+            (Some(active), Some(default)) if active != default.id => {
+                format!("本轮模型 · {active}\nChat 默认模型 · {} · {}", default.provider.name, default.id)
+            }
+            (Some(active), _) => format!("本轮模型 · {active}"),
+            (None, Some(current)) => format!("Chat 默认模型 · {} · {model}", current.provider.name),
+            (None, None) => format!("Chat 默认模型 · {model}"),
+        },
         (Menu::Effort, _) => {
             let current = effort_label(root);
             if current == menu.title() {
@@ -425,7 +436,7 @@ fn models(root: &Root, mut list: El) -> El {
     }
     list.child(widgets::divider())
         .child(entry("管理模型", count, None, |r, tx| {
-            shell::go(r, Screen::Models, tx)
+            shell::go_settings(r, crate::app::state::SettingsTab::Models, tx)
         }))
 }
 

@@ -4,6 +4,6 @@ OpenO1 源自于我最底层的热爱——对 AI 技术那片星辰大海的无
 
 ## 项目定位
 
-OpenO1 是一个个人智能体（Personal Agent），探索如何用更充足的推理资源提高问题的求解质量。Chat 通过多层记忆逐渐了解你，也可以把任务交给 Work。你也可以直接使用 Work，选择 Standard 处理日常任务，或选择 Boost 委派专员并独立核验结果。
+OpenO1 是一个个人智能体（Personal Agent），探索如何用更充足的推理资源提高问题的求解质量。Chat 通过多层记忆逐渐了解你，也可以把任务交给 Work。你也可以直接使用 Work。Standard 处理日常任务，Boost 委派专员并独立核验结果，Dynamic Workflow 按脚本编排多个代理，Swarm 让团队分工协作、交叉核验。选择 Swarm 后，可在「工作区 → 团队」查看分工、消息和交付。
 
 [产品需求](./docs/PRD.md) · [后续设想](./docs/ROADMAP.md)

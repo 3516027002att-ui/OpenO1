@@ -103,6 +103,15 @@ pub async fn update_chat(
     Ok(Json(json!({ "chat": chat })))
 }
 
+/// `POST /v1/chats/{id}/fork`
+pub async fn fork_chat(
+    State(state): State<DaemonState>,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let chat = state.runtime.fork_chat(&id).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "chat": chat }))))
+}
+
 /// `DELETE /v1/chats/{id}`
 pub async fn delete_chat(
     State(state): State<DaemonState>,
@@ -583,6 +592,79 @@ mod tests {
         let Json(view) = tree().await.unwrap();
         assert_eq!(view.get("streaming_turn_id"), Some(&Value::Null));
         assert_eq!(view.get("streaming_turn_start_seq"), Some(&Value::Null));
+        runtime.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fork_chat_route_isolates_temporary_and_returns_created() -> anyhow::Result<()> {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Method, Request, header};
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir()?;
+        let runtime = OpenO1Runtime::open_in_dir(home.path()).await?;
+        let state = DaemonState::new(
+            Arc::clone(&runtime),
+            crate::SecurityConfig::new("test-token", 0, vec![]),
+            0,
+            CancellationToken::new(),
+        );
+        let app = crate::build_router(state);
+
+        let src_tmp = runtime
+            .create_chat(CreateChat {
+                temporary: true,
+                title: Some("Tmp HTTP".into()),
+                ..Default::default()
+            })
+            .await?;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/chats/{}/fork", src_tmp.id))
+            .header(header::HOST, "localhost")
+            .header(header::ORIGIN, "http://localhost")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())?;
+        let res = app.clone().oneshot(req).await?;
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body: Value = serde_json::from_slice(&to_bytes(res.into_body(), 16_384).await?)?;
+        let forked_id = body["chat"]["id"].as_str().expect("forked id");
+        assert!(forked_id.starts_with("chat_tmp_"));
+        assert_ne!(forked_id, src_tmp.id);
+        assert_eq!(body["chat"]["temporary"], json!(true));
+        assert!(body["chat"]["external_source"].is_null());
+        assert!(body["chat"]["external_id"].is_null());
+
+        let disk_count: i64 = runtime
+            .storage()
+            .db()
+            .read_interactive(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM chats", [], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .await?;
+        assert_eq!(disk_count, 0, "temporary HTTP fork must not write openo1.db");
+
+        let src_perm = runtime
+            .create_chat(CreateChat {
+                title: Some("Perm HTTP".into()),
+                ..Default::default()
+            })
+            .await?;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/chats/{}/fork", src_perm.id))
+            .header(header::HOST, "localhost")
+            .header(header::ORIGIN, "http://localhost")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())?;
+        let res = app.oneshot(req).await?;
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body: Value = serde_json::from_slice(&to_bytes(res.into_body(), 16_384).await?)?;
+        assert_eq!(body["chat"]["temporary"], json!(false));
+        assert_ne!(body["chat"]["id"].as_str(), Some(src_perm.id.as_str()));
+
         runtime.shutdown().await?;
         Ok(())
     }

@@ -4,18 +4,16 @@ mod entrance;
 
 use rune::{El, TextStyle, col, el, row, text};
 use crate::app::{Command, Screen};
-use crate::ui::{Root, adapter, composer, compress, icons, library_view, memory_view, models_view,
+use crate::ui::{Root, adapter, composer, compress, icons, library_view,
     motion, settings_view, shell, tokens, transcript, workdesk};
 
-pub fn view(root: &Root, width: f32, compact: bool, height: f32) -> El {
+pub fn view(root: &Root, width: f32, compact: bool, hide_outline: bool, height: f32) -> El {
     let t = tokens::tokens();
     let body = match root.app.nav.screen {
-        Screen::Chat => chat(root, width, height, compact),
+        Screen::Chat => chat(root, width, height, compact, hide_outline),
         Screen::Work => workdesk::view(root, width, height),
-        Screen::Library => library_view::view(root),
-        Screen::Memory => memory_view::view(root),
-        Screen::Models => models_view::view(root),
-        Screen::Settings => settings_view::view(root),
+        Screen::Library => library_view::view(root, width),
+        Screen::Settings => settings_view::view(root, width),
     };
     let mut stage = col().key("stage").w(width).min_w(0.0).h_full().min_h(0.0)
         .fill(t.bg).clip_corners([0.0; 4])
@@ -29,15 +27,15 @@ pub fn view(root: &Root, width: f32, compact: bool, height: f32) -> El {
     stage
 }
 
-fn chat(root: &Root, width: f32, height: f32, compact: bool) -> El {
+fn chat(root: &Root, width: f32, height: f32, compact: bool, hide_outline: bool) -> El {
     let existing = root.app.has_chat_surface();
-    let rail = existing && !root.app.prefs.compress_collapsed;
+    let rail = existing && !hide_outline && !root.app.prefs.compress_collapsed;
     let strip = if !rail { 0.0 } else if compact { tokens::COMPRESS_ICON_W } else { tokens::COMPRESS_W };
     let available = width - strip;
     let measure = if existing {
         tokens::column_width(available)
     } else {
-        (available - if available >= 600.0 { 72.0 } else { 40.0 }).clamp(1.0, tokens::WRITING_W)
+        tokens::writing_width(available)
     };
     let mut column = col().key("chat-column").w(available).min_w(0.0).h_full().min_h(0.0).pb(tokens::S4);
     if existing {
@@ -77,14 +75,17 @@ pub(super) fn context(root: &Root) -> El {
         Screen::Work => root.app.nav.work_project().as_ref().and_then(|id|
             root.app.visible_projects().iter().find(|p| &p.id == id).map(|p| p.name.clone())) ,
         Screen::Library => Some("资料库".into()),
-        Screen::Memory => Some("记忆".into()),
-        Screen::Models => Some("模型".into()),
-        Screen::Settings => Some("设置".into()),
+        Screen::Settings => Some(match root.app.nav.settings_tab {
+            crate::app::state::SettingsTab::General => "设置 · 常规",
+            crate::app::state::SettingsTab::Models => "设置 · 模型",
+            crate::app::state::SettingsTab::Memory => "设置 · 记忆",
+            crate::app::state::SettingsTab::Shortcuts => "设置 · 快捷键",
+        }.into()),
     };
     if let Some(label) = label {
         area = area.child(text(label.clone()).key("stage-title").font(tokens::body())
             .color(t.text_secondary).min_w(0.0).shrink()
-            .truncate().help_when_truncated(label));
+            .truncate_middle().help_when_truncated(label));
     }
     if in_chat {
         area = area.child(branch_button(root));
@@ -92,7 +93,7 @@ pub(super) fn context(root: &Root) -> El {
     area
 }
 
-pub(super) fn branch_button(root: &Root) -> El {
+fn branch_button(root: &Root) -> El {
     icons::button("branch", "会话分支", open_tree)
         .key("stage-branch").expanded(root.ui.tree_modal_open)
 }

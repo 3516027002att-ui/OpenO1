@@ -5,16 +5,16 @@
 //!
 //! Keys are scoped by node id so two rows never collide.
 
+mod linked_works;
 mod tools;
+use linked_works::Operation;
 
 use std::borrow::Cow;
 
 use rune::{El, ScrollSpec, SurfaceFit, Tx, auto_grow, col, el, row, text, text_input};
 use serde_json::Value;
 
-use crate::api::dto::{
-    ChatNode, ChatRole, ContentItem, EditNodeRequest, NodeVisibility, RevertNodeRequest,
-};
+use crate::api::dto::{ChatNode, ChatRole, ContentItem, NodeVisibility};
 use crate::app::Command;
 use crate::app::state::{LiveSegment, LiveTurn, StoppedReply, ToolCallView};
 use crate::app::thinking::Reasoning;
@@ -62,7 +62,7 @@ fn node_thinking_ms(node: &ChatNode) -> Option<u64> {
     {
         return None;
     }
-    node.metadata.get("thinking_ms").and_then(Value::as_u64)
+    node.metadata.get("thinking_ms").and_then(Value::as_u64).filter(|&ms| ms >= 1000)
 }
 
 fn elapsed_caption(key: String, label: &str, ms: u64) -> El {
@@ -71,6 +71,11 @@ fn elapsed_caption(key: String, label: &str, ms: u64) -> El {
         .key(key)
         .font(tokens::tabular(tokens::caption()))
         .color(t.text_tertiary)
+}
+
+fn expects_openui(node: &ChatNode) -> bool {
+    node.role == ChatRole::Assistant
+        && node.metadata.get("openui_blocks").and_then(Value::as_u64).is_some_and(|n| n > 0)
 }
 
 pub fn node_row(root: &Root, node: &ChatNode, width: f32) -> El {
@@ -108,6 +113,7 @@ pub fn node_row(root: &Root, node: &ChatNode, width: f32) -> El {
         || !node.reactions.is_empty()
         || !node.tool_calls.is_empty()
         || has_imported_reasoning
+        || expects_openui(node)
         || crate::ui::openui::node_has_openui(root, &node.id, &node.content_text)
     {
         return build();
@@ -240,18 +246,36 @@ fn render_assistant_text_block(
     outer
 }
 
-/// Shared persistent, expandable lightweight stage milestone bar used by both
-/// Chat and Work timelines for `TimelineTextRole::Milestone` entries.
+fn milestone_text(raw_text: &str) -> (&str, &str, &str) {
+    let trimmed = raw_text.trim();
+    let (status, body) = match trimmed.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        Some((tag @ ("verified" | "started" | "pivoted" | "blocked" | "progress"), text)) => {
+            (tag, text.trim())
+        }
+        _ => ("progress", trimmed),
+    };
+    let mut summary = body;
+    for _ in 0..2 {
+        let (marker, end) = if summary.ends_with(']') {
+            ("[blocker_source=", ']')
+        } else {
+            ("(evidence:", ')')
+        };
+        let Some((head, value)) = summary.strip_suffix(end).and_then(|s| s.rsplit_once(marker))
+        else {
+            break;
+        };
+        if value.contains(end) || (!head.is_empty() && !head.ends_with(char::is_whitespace)) {
+            break;
+        }
+        summary = head.trim_end();
+    }
+    (status, body, summary)
+}
+
 pub(super) fn milestone_bar(root: &Root, key: String, raw_text: &str) -> El {
     let t = tokens::tokens();
-    let trimmed = raw_text.trim();
-    let (status_tag, body_text) = if let Some(rest) = trimmed.strip_prefix('[')
-        && let Some(end) = rest.find(']')
-    {
-        (&rest[..end], rest[end + 1..].trim())
-    } else {
-        ("progress", trimmed)
-    };
+    let (status_tag, body_text, summary_preview) = milestone_text(raw_text);
     let (label, dot_color) = match status_tag {
         "verified" => ("已核实", t.success),
         "pivoted" => ("已转向", t.accent),
@@ -261,19 +285,12 @@ pub(super) fn milestone_bar(root: &Root, key: String, raw_text: &str) -> El {
     };
     let expand_key = format!("ms:{key}");
     let expanded = root.app.chat.expanded_tool_calls.contains(&expand_key);
-    let summary_preview = if let Some((head, _)) = body_text.split_once(" (evidence:") {
-        head.trim()
-    } else {
-        body_text
-    };
-    let needs_toggle = body_text.len() > 96
-        || body_text.contains("(evidence:")
-        || body_text.contains("[blocker_source=");
-    let header_text = if expanded || !needs_toggle {
-        summary_preview.to_owned()
-    } else {
-        let cut = summary_preview.floor_char_boundary(summary_preview.len().min(96));
+    let needs_toggle = summary_preview.len() > 96 || summary_preview.len() != body_text.len();
+    let header_text = if !expanded && summary_preview.len() > 96 {
+        let cut = summary_preview.floor_char_boundary(96);
         format!("{}…", &summary_preview[..cut])
+    } else {
+        summary_preview.to_owned()
     };
     let mut header = row()
         .w_full()
@@ -296,15 +313,16 @@ pub(super) fn milestone_bar(root: &Root, key: String, raw_text: &str) -> El {
                 .wrap_anywhere(),
         );
     if needs_toggle {
-        header = header.child(crate::ui::icons::icon(
-            if expanded {
-                "chevron-down"
-            } else {
-                "chevron-right"
-            },
-            13.0,
-            t.text_tertiary,
-        ));
+        header = header
+            .role("button")
+            .focusable(true)
+            .expanded(expanded)
+            .label(if expanded { "收起进展详情" } else { "查看进展详情" })
+            .child(crate::ui::icons::icon(
+                if expanded { "chevron-down" } else { "chevron-right" },
+                13.0,
+                t.text_tertiary,
+            ));
     }
     let mut wrap = col().key(key).w_full().min_w(0.0).gap(4.0);
     if needs_toggle {
@@ -337,57 +355,101 @@ pub(super) fn milestone_bar(root: &Root, key: String, raw_text: &str) -> El {
     wrap
 }
 
-fn push_dedup_note<'a>(notes: &mut Vec<&'a str>, candidate: &'a str) {
-    let trimmed = candidate.trim();
-    if trimmed.is_empty() || notes.iter().any(|existing| existing.trim() == trimmed) {
-        return;
-    }
-    notes.push(trimmed);
+fn normalize_note_key(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_end_matches(['.', '。', '…', '!', '！', ':', '：', ';', '；']);
+    trimmed.chars().flat_map(char::to_lowercase).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flush_episode<'a>(
-    root: &Root,
-    scope: &str,
-    turn_id: Option<&str>,
-    episode_idx: &mut usize,
-    ep_calls: &mut Vec<tools::Receipt<'a>>,
-    ep_notes: &mut Vec<&'a str>,
+fn note_paragraph(key: String, selectable_id: String, raw_text: &str) -> El {
+    let t = tokens::tokens();
+    let style = rune::TextStyle::new(14.0, 400.0).lh(22.0);
+    crate::ui::annotations::selectable(
+        col().key(key).w_full().min_w(0.0).py(1.0).child(
+            text(raw_text.trim().to_owned())
+                .font(style)
+                .color(t.text.mix(t.text_secondary, 0.35))
+                .w_full()
+                .wrap(),
+        ),
+        selectable_id,
+        None,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderedItemKind<'a> {
+    Note(&'a str),
+    LiveStatus(&'a str),
+    Milestone(&'a str),
+    Body(&'a str),
+    Tools { start: usize, end: usize },
+    OpenUi(usize),
+}
+
+/// Pure chronological timeline planner shared by live and persisted assistant rows.
+///
+/// Guarantees:
+/// - Never hoists `Note` entries above preceding or subsequent `Tools` batches.
+/// - Coalesces only *adjacent* `Tools` segments into one compact action capsule.
+/// - Deduplicates identical/normalized repeated notes within one turn without
+///   dropping substantive updates.
+fn order_timeline_items<'a, I>(
+    raw: I,
     active: bool,
-    width: f32,
-    selectable_id: &str,
-    out: &mut Vec<El>,
-) {
-    if !ep_calls.is_empty() {
-        let calls = std::mem::take(ep_calls);
-        let notes = std::mem::take(ep_notes);
-        let idx = *episode_idx;
-        *episode_idx += 1;
-        out.push(tools::episode(root, turn_id, idx, calls, notes));
-    } else if !ep_notes.is_empty() {
-        let notes = std::mem::take(ep_notes);
-        if active {
-            let latest = notes.last().copied().unwrap_or("");
-            out.push(tools::live_status_capsule(
-                format!("{scope}/status-capsule-{}", *episode_idx),
-                latest,
-            ));
-        } else {
-            for (i, note) in notes.into_iter().enumerate() {
-                out.push(render_assistant_text_block(
-                    root,
-                    &format!("{scope}/note-body-{}-{i}", *episode_idx),
-                    selectable_id.to_owned(),
-                    note,
-                    width,
-                    false,
-                    false,
-                    true,
-                    true,
-                ));
+    last_raw_idx: usize,
+) -> Vec<OrderedItemKind<'a>>
+where
+    I: Iterator<Item = (usize, OrderedItemKind<'a>)>,
+{
+    let mut out: Vec<OrderedItemKind<'a>> = Vec::new();
+    let mut seen_notes = std::collections::HashSet::<String>::new();
+    for (idx, item) in raw {
+        match item {
+            OrderedItemKind::Note(slice) => {
+                let trimmed = slice.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if active && idx == last_raw_idx {
+                    out.push(OrderedItemKind::LiveStatus(trimmed));
+                    continue;
+                }
+                let key = normalize_note_key(trimmed);
+                if key.is_empty() || !seen_notes.insert(key) {
+                    continue;
+                }
+                out.push(OrderedItemKind::Note(trimmed));
             }
+            OrderedItemKind::Tools { start, end } if start < end => {
+                if let Some(OrderedItemKind::Tools { end: prev_end, .. }) = out.last_mut()
+                    && *prev_end == start
+                {
+                    *prev_end = end;
+                } else {
+                    out.push(OrderedItemKind::Tools { start, end });
+                }
+            }
+            OrderedItemKind::Tools { .. } => {}
+            other => out.push(other),
         }
     }
+    out
+}
+
+fn flush_tools<'a>(
+    root: &Root,
+    turn_id: Option<&str>,
+    episode_idx: &mut usize,
+    calls: Vec<tools::Receipt<'a>>,
+    out: &mut Vec<El>,
+) {
+    if calls.is_empty() {
+        return;
+    }
+    let idx = *episode_idx;
+    *episode_idx += 1;
+    out.push(tools::episode(root, turn_id, idx, calls));
 }
 
 fn render_live_segments(
@@ -407,11 +469,8 @@ fn render_live_segments(
     let last_tools_idx = segments
         .iter()
         .rposition(|s| matches!(s, LiveSegment::Tools { start, end } if *start < *end));
-    let mut out: Vec<El> = Vec::new();
-    let mut ep_calls: Vec<tools::Receipt<'_>> = Vec::new();
-    let mut ep_notes: Vec<&str> = Vec::new();
-    let mut episode_idx = 0usize;
-    let selectable_id = format!("turn:{scope}");
+    let mut raw: Vec<(usize, OrderedItemKind<'_>)> = Vec::with_capacity(segments.len());
+    let mut has_live_body_tail = false;
     for (idx, seg) in segments.iter().enumerate() {
         match *seg {
             LiveSegment::Text {
@@ -420,57 +479,71 @@ fn render_live_segments(
                 finalized,
                 role,
             } => {
-                let Some(slice) = full_message.get(start..end) else {
-                    return None;
-                };
+                let slice = full_message.get(start..end)?;
                 if slice.trim().is_empty() {
-                    continue;
-                }
-                if role == openo1_protocol::TimelineTextRole::Milestone {
-                    flush_episode(
-                        root,
-                        scope,
-                        turn_id,
-                        &mut episode_idx,
-                        &mut ep_calls,
-                        &mut ep_notes,
-                        active,
-                        width,
-                        &selectable_id,
-                        &mut out,
-                    );
-                    out.push(milestone_bar(
-                        root,
-                        format!("{scope}/ms-{idx}"),
-                        slice,
-                    ));
                     continue;
                 }
                 let is_tail = active && !finalized && idx + 1 == segments.len();
                 let has_openui = crate::ui::openui::text_has_openui(slice);
                 let before_tools = last_tools_idx.is_some_and(|ti| idx < ti);
-                let is_note = role == openo1_protocol::TimelineTextRole::Note
+                if role == openo1_protocol::TimelineTextRole::Milestone {
+                    raw.push((idx, OrderedItemKind::Milestone(slice)));
+                } else if role == openo1_protocol::TimelineTextRole::Note
                     || (role != openo1_protocol::TimelineTextRole::Answer
                         && !is_tail
                         && !has_openui
                         && openo1_protocol::is_interim_note_text(slice)
-                        && (before_tools || active));
-                if is_note {
-                    push_dedup_note(&mut ep_notes, slice);
-                    continue;
+                        && (before_tools || active))
+                {
+                    raw.push((idx, OrderedItemKind::Note(slice)));
+                } else {
+                    raw.push((idx, OrderedItemKind::Body(slice)));
+                    if is_tail {
+                        has_live_body_tail = true;
+                    }
                 }
-                flush_episode(
-                    root,
-                    scope,
-                    turn_id,
-                    &mut episode_idx,
-                    &mut ep_calls,
-                    &mut ep_notes,
-                    active,
-                    width,
-                    &selectable_id,
-                    &mut out,
-                );
+            }
+            LiveSegment::Tools { start, end } => {
+                if end > tool_calls.len() {
+                    return None;
+                }
+                raw.push((idx, OrderedItemKind::Tools { start, end }));
+            }
+        }
+    }
+    let last_idx = raw.last().map_or(0, |(idx, _)| *idx);
+    let ordered = order_timeline_items(raw.into_iter(), active, last_idx);
+    let selectable_id = format!("turn:{scope}");
+    let mut out: Vec<El> = Vec::with_capacity(ordered.len());
+    let mut episode_idx = 0usize;
+    let mut body_cursor = 0usize;
+    let total_bodies = ordered
+        .iter()
+        .filter(|i| matches!(i, OrderedItemKind::Body(_)))
+        .count();
+
+    for (idx, item) in ordered.into_iter().enumerate() {
+        match item {
+            OrderedItemKind::LiveStatus(note) => {
+                out.push(tools::live_status_capsule(
+                    format!("{scope}/status-capsule-{idx}"),
+                    note,
+                ));
+            }
+            OrderedItemKind::Note(note) => {
+                out.push(note_paragraph(
+                    format!("{scope}/note-{idx}"),
+                    selectable_id.clone(),
+                    note,
+                ));
+            }
+            OrderedItemKind::Milestone(slice) => {
+                out.push(milestone_bar(root, format!("{scope}/ms-{idx}"), slice));
+            }
+            OrderedItemKind::Body(slice) => {
+                body_cursor += 1;
+                let is_tail = active && body_cursor == total_bodies && has_live_body_tail;
+                let has_openui = crate::ui::openui::text_has_openui(slice);
                 let animate = is_tail && animate_last && !has_openui;
                 out.push(render_assistant_text_block(
                     root,
@@ -484,33 +557,20 @@ fn render_live_segments(
                     true,
                 ));
             }
-            LiveSegment::Tools { start, end } => {
-                let Some(slice) = tool_calls.get(start..end) else {
-                    return None;
-                };
-                let calls = tools::Calls::Stream(slice, active);
-                for i in 0..calls.len() {
-                    ep_calls.push(calls.at(i));
-                }
+            OrderedItemKind::Tools { start, end } => {
+                let slice = tool_calls.get(start..end)?;
+                let calls_view = tools::Calls::Stream(slice, active);
+                let calls: Vec<tools::Receipt<'_>> =
+                    (0..calls_view.len()).map(|i| calls_view.at(i)).collect();
+                flush_tools(root, turn_id, &mut episode_idx, calls, &mut out);
             }
+            OrderedItemKind::OpenUi(_) => {}
         }
     }
-    flush_episode(
-        root,
-        scope,
-        turn_id,
-        &mut episode_idx,
-        &mut ep_calls,
-        &mut ep_notes,
-        active,
-        width,
-        &selectable_id,
-        &mut out,
-    );
     if out.is_empty() {
         return None;
     }
-    let mut wrap = col().w_full().gap(6.0);
+    let mut wrap = col().w_full().gap(10.0);
     for child in out {
         wrap = wrap.child(child);
     }
@@ -585,65 +645,50 @@ fn build_node(
     };
 
     if let Some(segments) = timeline {
-        let last_tools_idx = segments
-            .iter()
-            .rposition(|s| matches!(s, NodeSegment::Tools { start, end } if *start < *end));
         let turn = node.metadata.get("turn_id").and_then(Value::as_str).unwrap_or(scope);
-        let mut rendered_openui: Vec<String> = Vec::new();
-        let mut out: Vec<El> = Vec::new();
-        let mut ep_calls: Vec<tools::Receipt<'_>> = Vec::new();
-        let mut ep_notes: Vec<&str> = Vec::new();
-        let mut episode_idx = 0usize;
-        let selectable_id = node.id.clone();
-        for (idx, seg) in segments.into_iter().enumerate() {
-            match seg {
-                NodeSegment::Text { start, end, role } => {
-                    let slice = &node.content_text[start..end];
-                    if slice.trim().is_empty() {
-                        continue;
-                    }
+        let last_raw_idx = segments.len().saturating_sub(1);
+        let raw = segments.into_iter().enumerate().filter_map(|(idx, seg)| match seg {
+            NodeSegment::Text { start, end, role } => {
+                let slice = &node.content_text[start..end];
+                if slice.trim().is_empty() {
+                    return None;
+                }
+                Some((
+                    idx,
                     match role {
                         openo1_protocol::TimelineTextRole::Milestone => {
-                            flush_episode(
-                                root,
-                                scope,
-                                Some(turn),
-                                &mut episode_idx,
-                                &mut ep_calls,
-                                &mut ep_notes,
-                                false,
-                                width,
-                                &selectable_id,
-                                &mut out,
-                            );
-                            out.push(milestone_bar(
-                                root,
-                                format!("{scope}/ms-{idx}"),
-                                slice,
-                            ));
-                            continue;
+                            OrderedItemKind::Milestone(slice)
                         }
-                        openo1_protocol::TimelineTextRole::Note => {
-                            push_dedup_note(&mut ep_notes, slice);
-                            continue;
-                        }
+                        openo1_protocol::TimelineTextRole::Note => OrderedItemKind::Note(slice),
                         openo1_protocol::TimelineTextRole::Body
                         | openo1_protocol::TimelineTextRole::Answer => {
-                            let _ = last_tools_idx;
+                            OrderedItemKind::Body(slice)
                         }
-                    }
-                    flush_episode(
-                        root,
-                        scope,
-                        Some(turn),
-                        &mut episode_idx,
-                        &mut ep_calls,
-                        &mut ep_notes,
-                        false,
-                        width,
-                        &selectable_id,
-                        &mut out,
-                    );
+                    },
+                ))
+            }
+            NodeSegment::Tools { start, end } => Some((idx, OrderedItemKind::Tools { start, end })),
+            NodeSegment::OpenUi { index } => Some((idx, OrderedItemKind::OpenUi(index))),
+        });
+        let ordered = order_timeline_items(raw, false, last_raw_idx);
+        let mut rendered_openui: Vec<String> = Vec::new();
+        let mut timeline_col = col().w_full().gap(10.0);
+        let mut out: Vec<El> = Vec::with_capacity(ordered.len());
+        let mut episode_idx = 0usize;
+        let selectable_id = node.id.clone();
+        for (idx, item) in ordered.into_iter().enumerate() {
+            match item {
+                OrderedItemKind::Milestone(slice) => {
+                    out.push(milestone_bar(root, format!("{scope}/ms-{idx}"), slice));
+                }
+                OrderedItemKind::Note(slice) | OrderedItemKind::LiveStatus(slice) => {
+                    out.push(note_paragraph(
+                        format!("{scope}/note-{idx}"),
+                        selectable_id.clone(),
+                        slice,
+                    ));
+                }
+                OrderedItemKind::Body(slice) => {
                     out.push(render_assistant_text_block(
                         root,
                         &format!("{scope}/seg-{idx}"),
@@ -656,25 +701,13 @@ fn build_node(
                         true,
                     ));
                 }
-                NodeSegment::Tools { start, end } => {
-                    let calls = tools::Calls::Saved(&node.tool_calls[start..end]);
-                    for i in 0..calls.len() {
-                        ep_calls.push(calls.at(i));
-                    }
+                OrderedItemKind::Tools { start, end } => {
+                    let calls_view = tools::Calls::Saved(&node.tool_calls[start..end]);
+                    let calls: Vec<tools::Receipt<'_>> =
+                        (0..calls_view.len()).map(|i| calls_view.at(i)).collect();
+                    flush_tools(root, Some(turn), &mut episode_idx, calls, &mut out);
                 }
-                NodeSegment::OpenUi { index } => {
-                    flush_episode(
-                        root,
-                        scope,
-                        Some(turn),
-                        &mut episode_idx,
-                        &mut ep_calls,
-                        &mut ep_notes,
-                        false,
-                        width,
-                        &selectable_id,
-                        &mut out,
-                    );
+                OrderedItemKind::OpenUi(index) => {
                     let doc_id = if index == 0 {
                         format!("ouid_{}", node.id)
                     } else {
@@ -689,21 +722,10 @@ fn build_node(
                 }
             }
         }
-        flush_episode(
-            root,
-            scope,
-            Some(turn),
-            &mut episode_idx,
-            &mut ep_calls,
-            &mut ep_notes,
-            false,
-            width,
-            &selectable_id,
-            &mut out,
-        );
         for child in out {
-            body = body.child(child);
+            timeline_col = timeline_col.child(child);
         }
+        body = body.child(timeline_col);
         if !node.attachments.is_empty() {
             body = body.child(attachments(root, scope, &node.attachments, width));
         }
@@ -720,9 +742,19 @@ fn build_node(
 
         if editing {
             body = body.child(editor(root, scope, node));
-        } else if !inline_files::body(root, node).trim().is_empty() || !node.attachments.is_empty() {
+        } else if !inline_files::body(root, node).trim().is_empty()
+            || !node.attachments.is_empty()
+            || root.app.openui.by_node.contains_key(&node.id)
+        {
             body = body.child(content(root, scope, node, width));
         }
+    }
+
+    if !editing && expects_openui(node)
+        && !crate::ui::openui::text_has_openui(&node.content_text)
+        && let Some(retry) = crate::ui::openui::retry_missing(root, &node.id)
+    {
+        body = body.child(retry);
     }
 
     if !node.annotations.is_empty() {
@@ -762,7 +794,11 @@ fn build_node(
         );
     }
 
-    body.child(meta(root, scope, node, width, actions_visible, menu_open))
+    body = body.child(meta(root, scope, node, width, actions_visible, menu_open));
+    if menu_open && let Some(panel) = linked_works::panel(root, node, Operation::Revert) {
+        body = body.child(panel);
+    }
+    body
 }
 
 fn content(root: &Root, scope: &str, node: &ChatNode, width: f32) -> El {
@@ -783,7 +819,7 @@ fn content(root: &Root, scope: &str, node: &ChatNode, width: f32) -> El {
                         .max_w(limit)
                         .px(16.0)
                         .py(10.0)
-                        .radius(22.0)
+                        .radius(tokens::RADIUS_COMPOSER)
                         .fill(t.bg.mix(t.text, 0.055))
                         .child(
                             text(body.to_owned())
@@ -927,7 +963,7 @@ fn attachments(root: &Root, scope: &str, items: &[ContentItem], limit: f32) -> E
                 if let Some(image) = root.ui.previews.get(artifact_id) {
                     let open_id = artifact_id.clone();
                     let open_mime = mime_type.clone();
-                    let open_name = image_tab_name(artifact_id, mime_type);
+                    let open_name = attachment_name(None, mime_type, position);
                     tile = tile
                         .role("button")
                         .label("打开图片附件")
@@ -956,7 +992,7 @@ fn attachments(root: &Root, scope: &str, items: &[ContentItem], limit: f32) -> E
                         "图片附件"
                     };
                     tile = tile.child(
-                        text(format!("{label} · {mime_type}"))
+                        text(label)
                             .font(tokens::caption())
                             .wrap()
                             .color(t.text_secondary),
@@ -978,7 +1014,7 @@ fn attachments(root: &Root, scope: &str, items: &[ContentItem], limit: f32) -> E
                     } else {
                         let open_id = artifact_id.clone();
                         let open_mime = mime_type.clone();
-                        let open_name = image_tab_name(artifact_id, mime_type);
+                        let open_name = attachment_name(None, mime_type, position);
                         tile = tile
                             .role("button")
                             .label("打开图片附件")
@@ -1005,7 +1041,7 @@ fn attachments(root: &Root, scope: &str, items: &[ContentItem], limit: f32) -> E
                 name,
                 byte_len,
             } => {
-                let display_name = name.as_deref().unwrap_or(artifact_id.as_str()).to_string();
+                let display_name = attachment_name(name.as_deref(), mime_type, position);
                 let suggested = sanitize_save_name(&display_name, "attachment");
                 let id = artifact_id.clone();
                 let open_id = artifact_id.clone();
@@ -1029,7 +1065,7 @@ fn attachments(root: &Root, scope: &str, items: &[ContentItem], limit: f32) -> E
                             row()
                                 .role("button")
                                 .label(format!("打开附件 {display_name}"))
-                                .help("在右侧工作区打开")
+                                .help(format!("在右侧工作区打开\n{mime_type}"))
                                 .focusable(true)
                                 .h(30.0)
                                 .items_center()
@@ -1037,7 +1073,7 @@ fn attachments(root: &Root, scope: &str, items: &[ContentItem], limit: f32) -> E
                                 .press(t.press_overlay)
                                 .press_scale(motion::PRESS_SCALE)
                                 .child(
-                                    text(format!("{display_name} · {mime_type}{size}"))
+                                    text(format!("{display_name}{size}"))
                                         .font(tokens::caption())
                                         .color(t.text_secondary)
                                         .max_w((limit - 76.0).clamp(1.0, 300.0))
@@ -1094,10 +1130,11 @@ fn attachments(root: &Root, scope: &str, items: &[ContentItem], limit: f32) -> E
                 transcription,
                 ..
             } => {
-                let label = name
-                    .as_deref()
-                    .or(mime_type.as_deref())
-                    .unwrap_or(kind.as_str());
+                let label = attachment_name(
+                    name.as_deref(),
+                    mime_type.as_deref().unwrap_or(kind.as_str()),
+                    position,
+                );
                 let size = byte_len
                     .map(|n| format!(" · {}", tokens::human_bytes(n)))
                     .unwrap_or_default();
@@ -1233,6 +1270,7 @@ fn meta(root: &Root, scope: &str, node: &ChatNode, width: f32, actions_visible: 
     if width > space + 56.0 {
         line = line.child(
             text(details.clone())
+                .key(format!("{scope}/details"))
                 .font(tokens::tabular(tokens::caption()))
                 .color(t.text_tertiary)
                 .max_w(width - space)
@@ -1247,42 +1285,26 @@ fn meta(root: &Root, scope: &str, node: &ChatNode, width: f32, actions_visible: 
                 if let Some(node) = root.app.chat.node(&id) {
                     tx.copy(inline_files::body(root, node).to_owned());
                 }
-            }));
+            }).key(format!("{scope}/copy")));
         }
 
         if node.role == ChatRole::User {
             let id = node.id.clone();
             line = line.child(action("编辑", move |root: &mut Root, _tx: &mut Tx| {
                 adapter::begin_edit(root, &id);
-            }));
+            }).key(format!("{scope}/edit")));
         }
 
         let id = node.id.clone();
         line = line.child(action("分叉", move |root: &mut Root, _tx: &mut Tx| {
             adapter::begin_fork(root, &id);
-        }));
+        }).key(format!("{scope}/fork")));
     }
     if menu_open {
-        let id = node.id.clone();
+        let revert = Operation::Revert.action(root, node);
         line = line.child(action("撤回", move |root: &mut Root, _tx: &mut Tx| {
-            let Some(chat_id) = root.app.chat.chat_id.clone() else {
-                return;
-            };
-            let req = RevertNodeRequest {
-                cancel_running_works: root.ui.revert_cancel_works,
-                revert_turn_l_a2: false,
-            };
-            let idem = root.app.next_idempotency_key();
-            adapter::dispatch(
-                root,
-                Command::RevertNode {
-                    chat_id,
-                    node_id: id.clone(),
-                    req,
-                    idem,
-                },
-            );
-        }));
+            revert.submit(root);
+        }).key(format!("{scope}/revert")).help("只撤回消息，保留关联任务"));
     }
 
     // Persistent keyboard/touch-reachable toggle so actions never rely on hover alone.
@@ -1308,6 +1330,7 @@ fn meta(root: &Root, scope: &str, node: &ChatNode, width: f32, actions_visible: 
                 if root.ui.node_menu_open.as_deref() == Some(toggle_id.as_str()) {
                     root.ui.node_menu_open = None;
                 } else {
+                    root.ui.message_action_id = root.app.next_operation();
                     root.ui.node_menu_open = Some(toggle_id.clone());
                 }
             }),
@@ -1329,51 +1352,20 @@ fn action(label: &str, handler: impl Fn(&mut Root, &mut Tx) + 'static) -> El {
         .on_press(handler)
 }
 
-fn submit_edit(root: &mut Root, id: &str) {
-    let Some(chat_id) = root.app.chat.chat_id.clone() else {
-        return;
-    };
-    if root.ui.editing_node.as_deref() != Some(id)
-        || root.ui.edit_draft.is_composing()
-        || root.ui.edit_draft.text.trim().is_empty()
-        || crate::ui::slash::Field::Chat.issue_for(root, &root.ui.edit_draft.text).is_some()
-    {
-        return;
-    }
-    let content = root.ui.edit_draft.text.clone();
-    let req = EditNodeRequest {
-        content,
-        attachments: None,
-        annotations: None,
-        cancel_running_works: root.ui.revert_cancel_works,
-        revert_turn_l_a2: false,
-        regenerate: true,
-    };
-    let idem = root.app.next_idempotency_key();
-    adapter::dispatch(
-        root,
-        Command::EditNode {
-            chat_id,
-            node_id: id.to_owned(),
-            req,
-            idem,
-        },
-    );
-}
-
 fn editor(root: &Root, scope: &str, node: &ChatNode) -> El {
     let t = tokens::tokens();
-    let id = node.id.clone();
-    let submit_id = node.id.clone();
+    let on_enter = Operation::Edit.action(root, node);
+    let save = Operation::Edit.action(root, node);
     let field = text_input(&root.ui.edit_draft, tokens::body())
         .key(format!("{scope}/edit-draft"))
         .label(crate::ui::composer::input_label(root, "编辑消息", "保存并重新生成"))
         .return_inserts_newline(root.app.prefs.display.send_key.enter_newline())
         .no_focus_ring()
         .color(t.text)
+        .caret_blink(false)
         .w_full()
         .on_edit(|root: &mut Root| &mut root.ui.edit_draft)
-        .on_submit(move |root: &mut Root, _| submit_edit(root, &submit_id));
+        .on_submit(move |root: &mut Root, _| on_enter.submit(root));
 
     let mut editor = col()
         .key(format!("{scope}/editor"))
@@ -1394,23 +1386,15 @@ fn editor(root: &Root, scope: &str, node: &ChatNode) -> El {
                 .key(format!("{scope}/review-edit")),
         );
     }
-    let cancel_works = root.ui.revert_cancel_works;
+    if let Some(panel) = linked_works::panel(root, node, Operation::Edit) {
+        editor = editor.child(panel);
+    }
     editor.child(
         row()
+            .key(format!("{scope}/edit-actions"))
             .gap(tokens::S2)
             .flex_wrap()
             .items_center()
-            .child(
-                widgets::chip(
-                    "编辑/撤回时同时取消关联运行中 Work",
-                    cancel_works,
-                    |root| {
-                        root.ui.revert_cancel_works = !root.ui.revert_cancel_works;
-                    },
-                )
-                .key(format!("{scope}/cancel-works"))
-                .h(24.0),
-            )
             .child(el().grow(1.0))
             .child(widgets::button(
                 "取消",
@@ -1419,14 +1403,16 @@ fn editor(root: &Root, scope: &str, node: &ChatNode) -> El {
                     root.ui.editing_node = None;
                     root.ui.edit_draft = rune::TextEdit::new("");
                 },
-            ))
+            ).key(format!("{scope}/edit-cancel")))
             .child(
                 widgets::button(
                     "保存并重新生成",
                     widgets::Tone::Primary,
-                    move |root: &mut Root| submit_edit(root, &id),
+                    move |root: &mut Root| save.submit(root),
                 )
-                .disabled(issue.is_some())
+                .key(format!("{scope}/edit-save"))
+                .disabled(issue.is_some() || root.ui.edit_draft.text.trim().is_empty()
+                    || root.ui.edit_draft.is_composing())
                 .help(crate::ui::composer::send_help(root, "保存并重新生成")),
             ),
     )
@@ -1518,18 +1504,20 @@ fn branch_pill(
         .key(format!("{scope}/branches"))
         .gap(tokens::S1)
         .items_center()
+        .flex_wrap()
         .child(
-            text(format!("{} 个分支 · 切换", siblings.total()))
+            text(format!("共 {} 个分支", siblings.total()))
                 .font(tokens::caption())
                 .color(t.text_secondary),
         );
-    for branch_id in siblings.alternatives() {
+    for (index, branch_id) in siblings.alternatives().enumerate() {
+        let label = format!("备选分支 {}", index + 1);
         let branch_id = branch_id.to_owned();
         let chat_id = root.app.chat.chat_id.clone().unwrap_or_default();
         bar = bar.child(
             el().key(format!("{scope}/branch-{branch_id}"))
                 .role("button")
-                .label(format!("切换到分支 {branch_id}"))
+                .label(format!("切换到{label}"))
                 .focusable(true)
                 .h(20.0)
                 .px(tokens::S2)
@@ -1539,7 +1527,7 @@ fn branch_pill(
                 .press(t.press_overlay)
                 .press_scale(motion::PRESS_SCALE)
                 .child(
-                    text(branch_id.clone())
+                    text(label)
                         .font(tokens::caption())
                         .color(t.text)
                         .truncate(),
@@ -1764,11 +1752,11 @@ fn tool_call_card(
         None if active => "进行中",
         None => "结果未确认",
     };
-    let out_lines = output_preview.map(|s| s.lines().count()).unwrap_or(0);
+    let action = activity_name(tool_name);
     let mut header = row()
         .key(format!("{key}/toggle"))
         .role("button")
-        .label(format!("工具调用 {tool_name}，{status}"))
+        .label(format!("{action}，{status}"))
         .expanded(expanded)
         .focusable(true)
         .w_full()
@@ -1780,30 +1768,23 @@ fn tool_call_card(
         .press(t.press_overlay)
         .child(super::icons::icon(if expanded { "chevron-down" } else { "chevron-right" }, 13.0, t.text_tertiary))
         .child(
-            text(tool_name)
-                .font(tokens::mono())
+            text(action)
+                .font(tokens::body())
                 .color(t.text)
                 .min_w(0.0)
                 .shrink()
                 .truncate()
-                .help_when_truncated(tool_name),
+                .help_when_truncated(action),
         )
         .child(text(status).font(tokens::caption()).color(match success {
             Some(false) => t.error,
             Some(true) => t.success,
             None => t.text_secondary,
         }));
-    if out_lines > 0 {
-        header = header.child(
-            text(format!("{out_lines} 行"))
-                .font(tokens::tabular(tokens::caption()))
-                .color(t.text_tertiary),
-        );
-    }
     if let Some(ms) = duration_ms {
         header = header.child(el().grow(1.0)).child(
-            text(format!("{ms} ms"))
-                .font(tokens::tabular(tokens::mono()))
+            text(elapsed_label(ms))
+                .font(tokens::tabular(tokens::caption()))
                 .color(t.text_tertiary),
         );
     }
@@ -1821,6 +1802,7 @@ fn tool_call_card(
             .scroll(ScrollSpec {
                 stick_bottom: false,
             });
+        detail = detail.child(widgets::caption(tool_name).wrap_anywhere());
         if !arguments_preview.trim().is_empty() {
             detail = detail.child(widgets::caption("参数")).child(
                 text(arguments_preview.to_owned())
@@ -1859,6 +1841,7 @@ pub fn live_row(root: &Root, live: &LiveTurn, width: f32) -> El {
             .unwrap_or(ThinkingLabel::Default)
     } else {
         live.elapsed_ms
+            .filter(|&ms| ms >= 1000)
             .map_or(ThinkingLabel::Default, ThinkingLabel::Done)
     };
     if live.reasoning.visible() {
@@ -2012,20 +1995,40 @@ pub fn stopped_row(root: &Root, reply: &StoppedReply, width: f32) -> El {
 }
 
 pub(in crate::ui) fn image_ext(mime_type: &str) -> &'static str {
-    match mime_type.trim().to_ascii_lowercase().as_str() {
-        "image/jpeg" | "image/jpg" => "jpg",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "image/bmp" => "bmp",
-        "image/svg+xml" => "svg",
-        _ => "png",
+    known_image_ext(&mime_type.trim().to_ascii_lowercase()).unwrap_or("png")
+}
+
+fn known_image_ext(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/bmp" => Some("bmp"),
+        "image/svg+xml" => Some("svg"),
+        _ => None,
     }
 }
 
-fn image_tab_name(artifact_id: &str, mime_type: &str) -> String {
-    let ext = image_ext(mime_type);
-    let short: String = artifact_id.chars().take(12).collect();
-    format!("image-{short}.{ext}")
+fn attachment_name(name: Option<&str>, mime: &str, position: usize) -> String {
+    if let Some(name) = name.filter(|s| !s.trim().is_empty()) {
+        return name.to_owned();
+    }
+    let n = position + 1;
+    let mime = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "application/pdf" => format!("附件 {n}.pdf"),
+        "text/plain" => format!("附件 {n}.txt"),
+        _ => match mime.split('/').next() {
+            Some("image") => match known_image_ext(&mime) {
+                Some(ext) => format!("图片 {n}.{ext}"),
+                None => format!("图片 {n}"),
+            },
+            Some("audio") => format!("音频 {n}"),
+            Some("video") => format!("视频 {n}"),
+            _ => format!("附件 {n}"),
+        },
+    }
 }
 
 fn is_windows_reserved_name(name: &str) -> bool {
@@ -2076,4 +2079,65 @@ pub(in crate::ui) fn sanitize_save_name(raw: &str, fallback: &str) -> String {
 
 fn clock(ms: u64) -> String {
     crate::platform::time::format_local(ms)
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::{OrderedItemKind, milestone_text, order_timeline_items};
+
+    #[test]
+    fn milestone_hides_only_trailing_metadata_and_preserves_details() {
+        let body = "等待确认 (evidence: tool_1) [blocker_source=approval]";
+        assert_eq!(
+            milestone_text(&format!("[blocked] {body}")),
+            ("blocked", body, "等待确认")
+        );
+        assert_eq!(milestone_text("等待确认 [blocker_source=approval]").2, "等待确认");
+        assert_eq!(
+            milestone_text("等待确认 [blocker_source=approval] (evidence: tool_1)").2,
+            "等待确认"
+        );
+        let prose = "[第 2 轮] 解释 (evidence: 示例) 的含义 (保留原文)";
+        assert_eq!(milestone_text(prose), ("progress", prose, prose));
+    }
+
+    #[test]
+    fn preserves_chronological_interleaving_and_dedups_repeated_notes() {
+        let raw = vec![
+            (0, OrderedItemKind::Note("先读一下配置文件。")),
+            (1, OrderedItemKind::Tools { start: 0, end: 2 }),
+            (2, OrderedItemKind::Tools { start: 2, end: 3 }),
+            (3, OrderedItemKind::Note("  先读一下配置文件  ")),
+            (4, OrderedItemKind::Note("发现版本字段需要同步。")),
+            (5, OrderedItemKind::Tools { start: 3, end: 4 }),
+            (6, OrderedItemKind::Body("已完成修改。")),
+        ];
+        let ordered = order_timeline_items(raw.into_iter(), false, 6);
+        assert_eq!(
+            ordered,
+            vec![
+                OrderedItemKind::Note("先读一下配置文件。"),
+                OrderedItemKind::Tools { start: 0, end: 3 },
+                OrderedItemKind::Note("发现版本字段需要同步。"),
+                OrderedItemKind::Tools { start: 3, end: 4 },
+                OrderedItemKind::Body("已完成修改。"),
+            ]
+        );
+
+        let live = vec![
+            (0, OrderedItemKind::Note("正在检查")),
+            (1, OrderedItemKind::Tools { start: 0, end: 1 }),
+            (2, OrderedItemKind::Note("正在检查。")),
+        ];
+        // Active tail LiveStatus stays visible even when matching an earlier note.
+        let live_ordered = order_timeline_items(live.into_iter(), true, 2);
+        assert_eq!(
+            live_ordered,
+            vec![
+                OrderedItemKind::Note("正在检查"),
+                OrderedItemKind::Tools { start: 0, end: 1 },
+                OrderedItemKind::LiveStatus("正在检查。"),
+            ]
+        );
+    }
 }

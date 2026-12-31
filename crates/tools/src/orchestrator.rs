@@ -106,6 +106,7 @@ impl ToolOrchestrator {
         emitter
             .emit(EventMsg::ToolCallEnd {
                 call_id,
+                display_meta: openo1_protocol::event::attachment_display_meta(&tool_name, &result.metadata),
                 tool_name,
                 success: result.success,
                 duration_ms,
@@ -116,7 +117,7 @@ impl ToolOrchestrator {
         result
     }
 
-    pub(crate) async fn execute_inner(
+    pub async fn execute_inner(
         handler: &dyn ToolHandler,
         invocation: ToolInvocation,
     ) -> Result<ToolResult, ToolError> {
@@ -165,7 +166,7 @@ impl ToolOrchestrator {
         }
 
         // 1. Enforce ToolAccessScope BEFORE checking SessionApprovals or handler policy.
-        let commit = handler.prepare_blocking_commit(&invocation)?;
+        let commit = handler.prepare_blocking_commit_async(&invocation).await?;
         let domain = match &commit {
             Some(plan) => plan.concurrency_domain(&invocation),
             None => handler.concurrency_domain(&invocation),
@@ -296,8 +297,18 @@ impl ToolOrchestrator {
             .cloned();
 
         dispatched.store(true, std::sync::atomic::Ordering::Relaxed);
+        let commit_ctx = Arc::clone(&invocation.context);
+        let had_commit = commit.is_some();
         let mut out = if let Some(commit) = commit {
-            run_blocking_commit(invocation, resource_guard, commit).await?
+            match run_blocking_commit(invocation, resource_guard, commit).await {
+                Ok(res) => res,
+                Err(err) => {
+                    if had_commit {
+                        handler.after_commit(&commit_ctx, &call_id, false).await;
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             let handle_fut = handler.handle(invocation);
             tokio::pin!(handle_fut);
@@ -314,6 +325,11 @@ impl ToolOrchestrator {
                 }
             }
         };
+        if had_commit {
+            handler
+                .after_commit(&commit_ctx, &call_id, out.success)
+                .await;
+        }
 
         // 4. Record full raw output BEFORE performing the single truncation pass.
         let raw_bytes = out.content.len();

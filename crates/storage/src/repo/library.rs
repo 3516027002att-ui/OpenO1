@@ -51,6 +51,18 @@ use crate::time::u64_to_i64;
 /// row commits.
 const ARTIFACT_GC_GRACE_PERIOD_MS: u64 = 5 * 60 * 1000;
 
+#[derive(Debug, Clone)]
+pub struct WritableAttachmentTarget {
+    pub ref_id: String,
+    pub display_name: String,
+    pub mime_type: String,
+    pub source_kind: &'static str,
+    pub canonical_path: std::path::PathBuf,
+    pub expected_volume_guid: Option<String>,
+    pub expected_file_id_128: Option<String>,
+    pub fallback_byte_len: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct LibraryRepo {
     db: DbEngine,
@@ -634,10 +646,24 @@ impl LibraryRepo {
             .await
     }
 
-    /// Marks any tracked `external_file_refs` matching `path` (or its Windows FileId)
-    /// as `modified_by_agent` and snapshots the post-patch fingerprint so subsequent
-    /// external user modifications still transition cleanly to `modified`.
+    /// Marks the single latest active `external_file_refs` row matching `path`
+    /// (or its Windows FileId) as `modified_by_agent` and snapshots the post-write
+    /// fingerprint so subsequent external user modifications still transition cleanly to `modified`.
     pub async fn mark_external_refs_modified_by_agent(&self, path: &Path) -> StorageResult<usize> {
+        self.mark_external_refs_modified_by_agent_with_reason(
+            path,
+            "已由 Agent 通过 apply_patch 修改",
+        )
+        .await
+    }
+
+    /// Same as [`Self::mark_external_refs_modified_by_agent`] with a caller-supplied reason string.
+    pub async fn mark_external_refs_modified_by_agent_with_reason(
+        &self,
+        path: &Path,
+        reason: &str,
+    ) -> StorageResult<usize> {
+        let reason = reason.to_owned();
         let raw_buf = path.to_path_buf();
         let probed = tokio::task::spawn_blocking(move || {
             let canonical = std::fs::canonicalize(&raw_buf).unwrap_or_else(|_| raw_buf.clone());
@@ -770,7 +796,7 @@ impl LibraryRepo {
                                  ELSE content_sha256
                              END,
                              last_verified_at_ms = ?8,
-                             last_error = '已由 Agent 通过 apply_patch 修改',
+                             last_error = ?9,
                              updated_at_ms = ?8
                          WHERE id = ?1",
                         params![
@@ -782,6 +808,7 @@ impl LibraryRepo {
                             safe_mtime,
                             partial,
                             u64_to_i64(now),
+                            reason,
                         ],
                     )?;
                     tx.execute(
@@ -805,15 +832,222 @@ impl LibraryRepo {
                     tx.execute(
                         "UPDATE external_file_refs
                          SET status = 'modified_by_agent',
-                             last_error = '已由 Agent 通过 apply_patch 修改',
+                             last_error = ?3,
                              updated_at_ms = ?2
                          WHERE id = ?1",
-                        params![xref_id, u64_to_i64(now)],
+                        params![xref_id, u64_to_i64(now), reason],
                     )?;
                 }
                 Ok(1)
             })
             .await
+    }
+
+    /// Resolves a writable local filesystem target for an attachment handle
+    /// (`xref_...` or `art_...` linked via `library_entries.source_*`).
+    ///
+    /// Never allows writing directly into immutable `ArtifactStore` blobs,
+    /// Recycle Bin entries, cloud placeholders, or non-cloud reparse points
+    /// (symlinks / NTFS junctions). If a tracked Windows `FileId` still exists
+    /// at a different path, refuses to overwrite the replacement file sitting
+    /// at the old path.
+    pub async fn resolve_writable_attachment_target(
+        &self,
+        ref_id: &str,
+    ) -> StorageResult<WritableAttachmentTarget> {
+        let trimmed = ref_id.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidArgument("ref_id 不能为空。".into()));
+        }
+
+        let (display_name, mime_type, source_kind, stored_path, stored_vol, stored_fid, fallback_byte_len) =
+            if trimmed.starts_with("xref_") {
+                let xref = self
+                    .get_external_ref(&trimmed)
+                    .await?
+                    .ok_or_else(|| StorageError::NotFound {
+                        entity: "external_file_ref",
+                        id: trimmed.clone(),
+                    })?;
+                if !is_text_mime(&xref.mime_type) {
+                    return Err(StorageError::InvalidArgument(format!(
+                        "附件 '{}' ({}) 不是可写回的文本文件。",
+                        xref.display_name, xref.mime_type
+                    )));
+                }
+                (
+                    xref.display_name,
+                    xref.mime_type,
+                    "external_ref",
+                    Some(std::path::PathBuf::from(xref.canonical_path)),
+                    xref.volume_guid_path,
+                    xref.file_id_128,
+                    Some(xref.byte_len),
+                )
+            } else {
+                validate_artifact_id(&trimmed)?;
+                let id_for_q = trimmed.clone();
+                let meta: Option<(String, String, i64)> = self
+                    .db
+                    .read_interactive(move |conn| {
+                        conn.query_row(
+                            "SELECT COALESCE(NULLIF(TRIM(original_name), ''), artifact_id), mime_type, byte_len
+                             FROM artifacts WHERE artifact_id = ?1",
+                            params![id_for_q],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(StorageError::from)
+                    })
+                    .await?;
+                let Some((name, mime, byte_len)) = meta else {
+                    return Err(StorageError::NotFound {
+                        entity: "artifact",
+                        id: trimmed.clone(),
+                    });
+                };
+                if !is_text_mime(&mime) {
+                    return Err(StorageError::InvalidArgument(format!(
+                        "附件 '{name}' ({mime}) 不是可写回的文本文件。"
+                    )));
+                }
+                let id_for_lib = trimmed.clone();
+                let source_row: Option<(Option<String>, Option<String>, Option<String>)> = self
+                    .db
+                    .read_interactive(move |conn| {
+                        conn.query_row(
+                            "SELECT source_volume_guid, source_file_id_128, source_path_norm
+                             FROM library_entries
+                             WHERE artifact_id = ?1
+                               AND (
+                                   (source_path_norm IS NOT NULL AND TRIM(source_path_norm) <> '')
+                                   OR (
+                                       source_volume_guid IS NOT NULL AND TRIM(source_volume_guid) <> ''
+                                       AND source_file_id_128 IS NOT NULL AND TRIM(source_file_id_128) <> ''
+                                   )
+                               )
+                             ORDER BY updated_at_ms DESC, id DESC
+                             LIMIT 1",
+                            params![id_for_lib],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(StorageError::from)
+                    })
+                    .await?;
+                let Some((vol, fid, path_norm)) = source_row else {
+                    return Err(StorageError::InvalidArgument(format!(
+                        "附件 '{name}' 是不可变的资料库副本（无关联的本地磁盘原文件），无法直接写回磁盘。请将原文件直接拖入后再试。"
+                    )));
+                };
+                (
+                    name,
+                    mime,
+                    "managed_source",
+                    path_norm
+                        .filter(|s| !s.trim().is_empty())
+                        .map(std::path::PathBuf::from),
+                    vol.filter(|s| !s.trim().is_empty()),
+                    fid.filter(|s| !s.trim().is_empty()),
+                    Some(i64_to_u64(byte_len)),
+                )
+            };
+
+        let ref_id_owned = trimmed.clone();
+        tokio::task::spawn_blocking(move || -> StorageResult<WritableAttachmentTarget> {
+            use crate::file_locator::{
+                is_cloud_placeholder, is_non_cloud_reparse_point, resolve_file_by_id,
+            };
+
+            let resolved_by_id = stored_vol
+                .as_deref()
+                .zip(stored_fid.as_deref())
+                .and_then(|(v, f)| resolve_file_by_id(v, f));
+
+            let candidate = if let Some(ref sp) = stored_path {
+                if let Some(ref by_id) = resolved_by_id {
+                    let sp_norm = normalize_local_path(&sp.to_string_lossy());
+                    let id_norm = normalize_local_path(&by_id.to_string_lossy());
+                    if !sp_norm.is_empty() && sp_norm != id_norm {
+                        if sp.exists() {
+                            return Err(StorageError::InvalidArgument(format!(
+                                "附件 '{display_name}' 对应的原文件已被移动，原路径处现为其他文件。为防误写已拒绝，请重新定位或重新拖入该文件。"
+                            )));
+                        }
+                        by_id.clone()
+                    } else {
+                        by_id.clone()
+                    }
+                } else {
+                    sp.clone()
+                }
+            } else if let Some(by_id) = resolved_by_id {
+                by_id
+            } else {
+                return Err(StorageError::InvalidArgument(format!(
+                    "无法定位附件 '{display_name}' 对应的本地原文件，请重新拖入或定位。"
+                )));
+            };
+
+            if is_in_recycle_bin(&candidate) {
+                return Err(StorageError::InvalidArgument(format!(
+                    "附件 '{display_name}' 位于回收站中，已拒绝写入。"
+                )));
+            }
+            if is_cloud_placeholder(&candidate) {
+                return Err(StorageError::InvalidArgument(format!(
+                    "附件 '{display_name}' 当前为云端占位符（未下载到本地），已拒绝写入。"
+                )));
+            }
+            if is_non_cloud_reparse_point(&candidate) {
+                return Err(StorageError::InvalidArgument(format!(
+                    "附件 '{display_name}' 为符号链接或 NTFS 联接点，已拒绝直接写入。"
+                )));
+            }
+            let sym_meta = std::fs::symlink_metadata(&candidate).map_err(|_| {
+                StorageError::InvalidArgument(format!(
+                    "附件 '{display_name}' 对应的本地原文件不存在或无法访问，请重新拖入或定位。"
+                ))
+            })?;
+            if !sym_meta.is_file() {
+                return Err(StorageError::InvalidArgument(format!(
+                    "附件 '{display_name}' 对应的目标不是普通文件，已拒绝写入。"
+                )));
+            }
+            let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
+                StorageError::InvalidArgument(format!(
+                    "无法规范化附件 '{display_name}' 路径: {e}"
+                ))
+            })?;
+            if is_in_recycle_bin(&canonical)
+                || is_cloud_placeholder(&canonical)
+                || is_non_cloud_reparse_point(&canonical)
+            {
+                return Err(StorageError::InvalidArgument(format!(
+                    "附件 '{display_name}' 的真实路径受安全策略限制（回收站/云占位符/链接），已拒绝写入。"
+                )));
+            }
+            let norm_cand = normalize_local_path(&candidate.to_string_lossy());
+            let norm_canon = normalize_local_path(&canonical.to_string_lossy());
+            if norm_cand != norm_canon {
+                return Err(StorageError::InvalidArgument(format!(
+                    "附件 '{display_name}' 路径包含链接重定向，已拒绝写入。"
+                )));
+            }
+
+            Ok(WritableAttachmentTarget {
+                ref_id: ref_id_owned,
+                display_name,
+                mime_type,
+                source_kind,
+                canonical_path: canonical,
+                expected_volume_guid: stored_vol,
+                expected_file_id_128: stored_fid,
+                fallback_byte_len,
+            })
+        })
+        .await
+        .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?
     }
 
     /// Lightweight metadata lookup for Work attachments without exposing SettingsRepo.

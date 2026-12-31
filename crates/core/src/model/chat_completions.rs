@@ -5,10 +5,14 @@ use async_trait::async_trait;
 use openo1_protocol::ContentItem;
 use openo1_protocol::ProviderDialect;
 use openo1_protocol::ReasoningEffort;
+use openo1_protocol::ReasoningReplayMode;
 use openo1_protocol::ResponseItem;
 use openo1_protocol::Role;
 use openo1_protocol::TokenUsage;
 use openo1_protocol::ToolOutputPayload;
+use openo1_protocol::is_obviously_non_deepseek_model;
+use openo1_protocol::join_endpoint_path;
+use openo1_protocol::normalize_provider_base_url;
 use openo1_tools::ApplyPatchMode;
 use openo1_tools::ToolSpec;
 use serde_json::Value;
@@ -49,16 +53,14 @@ enum ReasoningReplay {
 
 impl ChatCompletionsClient {
     pub fn new(mut config: ProviderConfig) -> Result<Self, ModelError> {
+        config.base_url = normalize_provider_base_url(&config.base_url);
         config.dialect = config.dialect.for_endpoint(&config.base_url);
         let client = build_http_client(&config.base_url, config.request_timeout)?;
         Ok(Self { client, config })
     }
 
     fn endpoint(&self) -> String {
-        format!(
-            "{}/chat/completions",
-            self.config.base_url.trim_end_matches('/')
-        )
+        join_endpoint_path(&self.config.base_url, "/chat/completions")
     }
 
     fn map_tools(tools: &[ToolSpec]) -> Vec<Value> {
@@ -431,21 +433,42 @@ impl ChatCompletionsClient {
     }
 
     fn prepare_request(&self, req: &ModelRequest) -> (Value, ReasoningReplay) {
-        let replay = if self.config.dialect != ProviderDialect::DeepSeek
-            || self
-                .config
-                .capabilities(&req.model)
-                .normalize(req.reasoning_effort)
-                == Some(ReasoningEffort::Off)
-            || req.model.eq_ignore_ascii_case("deepseek-chat")
-        {
-            ReasoningReplay::Omit
-        } else if req.tools.is_empty() {
-            ReasoningReplay::Active
-        } else {
-            // Even a text-only response belongs to the tool conversation
-            // when the request advertised tools. Keep its same-client trace.
-            ReasoningReplay::ToolHistory
+        let effort_off = self
+            .config
+            .capabilities(&req.model)
+            .normalize(req.reasoning_effort)
+            == Some(ReasoningEffort::Off);
+        let replay = match self.config.reasoning_replay_mode {
+            ReasoningReplayMode::Omit => ReasoningReplay::Omit,
+            ReasoningReplayMode::Active => {
+                if effort_off {
+                    ReasoningReplay::Omit
+                } else {
+                    ReasoningReplay::Active
+                }
+            }
+            ReasoningReplayMode::ToolHistory => {
+                if effort_off {
+                    ReasoningReplay::Omit
+                } else {
+                    ReasoningReplay::ToolHistory
+                }
+            }
+            ReasoningReplayMode::Auto => {
+                if self.config.dialect != ProviderDialect::DeepSeek
+                    || is_obviously_non_deepseek_model(&req.model)
+                    || effort_off
+                    || req.model.eq_ignore_ascii_case("deepseek-chat")
+                {
+                    ReasoningReplay::Omit
+                } else if req.tools.is_empty() {
+                    ReasoningReplay::Active
+                } else {
+                    // Even a text-only response belongs to the tool conversation
+                    // when the request advertised tools. Keep its same-client trace.
+                    ReasoningReplay::ToolHistory
+                }
+            }
         };
         let mut body = json!({
             "model": req.model,
@@ -503,6 +526,8 @@ struct ChatOutput {
     calls: BTreeMap<u64, StreamedToolCall>,
     usage: TokenUsage,
     finished: bool,
+    seen_msg_keys: Vec<String>,
+    seen_reasoning_detail_types: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -621,6 +646,35 @@ impl ChatOutput {
         }
         if let Some(msg) = choice.get(if stream { "delta" } else { "message" }) {
             check_provider_error(msg)?;
+            if let Some(obj) = msg.as_object() {
+                let mut added = false;
+                for k in obj.keys() {
+                    if !self.seen_msg_keys.iter().any(|seen| seen == k) {
+                        self.seen_msg_keys.push(k.clone());
+                        added = true;
+                    }
+                }
+                if let Some(details) = obj.get("reasoning_details").and_then(Value::as_array) {
+                    for part in details {
+                        if let Some(t) = part.get("type").and_then(Value::as_str)
+                            && !self.seen_reasoning_detail_types.iter().any(|seen| seen == t)
+                        {
+                            self.seen_reasoning_detail_types.push(t.to_string());
+                            added = true;
+                        }
+                    }
+                }
+                if added {
+                    // Field-name-only diagnostics (never log values, reasoning text, or secrets).
+                    tracing::debug!(
+                        target: "openo1.sse_schema",
+                        stream,
+                        msg_keys = ?self.seen_msg_keys,
+                        reasoning_detail_types = ?self.seen_reasoning_detail_types,
+                        "chat completions payload field names observed"
+                    );
+                }
+            }
             if msg.get("function_call").is_some_and(|v| !v.is_null()) {
                 // Legacy calls have no stable call_id for replay or pairing.
                 return Err(ModelError::invalid_tool());
@@ -1409,5 +1463,74 @@ mod tests {
             obs_frames[1]["content"][1]["image_url"]["url"],
             "data:image/png;base64,AQIDBA=="
         );
+    }
+
+    #[test]
+    fn reasoning_replay_mode_defaults_safe_and_honors_opt_in_and_non_deepseek_guard() {
+        let items = vec![
+            ResponseItem::message(Role::User, "hi"),
+            ResponseItem::Reasoning {
+                content: "private-thought".into(),
+            },
+            ResponseItem::FunctionCall {
+                call_id: "c1".into(),
+                name: "web_search".into(),
+                arguments: "{}".into(),
+            },
+            ResponseItem::FunctionCallOutput {
+                call_id: "c1".into(),
+                output: ToolOutputPayload::with_success("ok", true),
+            },
+        ];
+        let tool = vec![ToolSpec::Function(openo1_tools::FunctionToolSpec {
+            name: "web_search".into(),
+            description: "search".into(),
+            parameters: serde_json::json!({"type": "object"}),
+            strict: false,
+        })];
+        let req_muse = ModelRequest::new("muse-ember-1.1", "sys", items.clone(), tool.clone());
+
+        // Untrusted OpenAI-compatible gateway must NOT auto-replay reasoning_content.
+        let compat_cfg = ProviderConfig::new(
+            "https://gw.example/v1",
+            "sk-1",
+            "muse-ember-1.1",
+            WireApi::ChatCompletions,
+        );
+        let compat_body = ChatCompletionsClient::new(compat_cfg.clone())
+            .unwrap()
+            .build_request_body(&req_muse);
+        assert!(compat_body["messages"][2].get("reasoning_content").is_none());
+
+        // Explicit opt-in ToolHistory replays reasoning_content.
+        let mut opt_in_cfg = compat_cfg;
+        opt_in_cfg.reasoning_replay_mode = ReasoningReplayMode::ToolHistory;
+        let opt_in_body = ChatCompletionsClient::new(opt_in_cfg)
+            .unwrap()
+            .build_request_body(&req_muse);
+        assert_eq!(
+            opt_in_body["messages"][2]["reasoning_content"],
+            "private-thought"
+        );
+
+        // Even with dialect = deep_seek, clearly non-DeepSeek models downgrade Auto to Omit.
+        let ds_gw_cfg = ProviderConfig::new(
+            "https://gw.example/v1",
+            "sk-1",
+            "muse-ember-1.1",
+            WireApi::ChatCompletions,
+        )
+        .with_dialect(ProviderDialect::DeepSeek);
+        let ds_muse_body = ChatCompletionsClient::new(ds_gw_cfg.clone())
+            .unwrap()
+            .build_request_body(&req_muse);
+        assert!(ds_muse_body["messages"][2].get("reasoning_content").is_none());
+
+        // DeepSeek family model under dialect = deep_seek still auto-replays tool history.
+        let req_ds = ModelRequest::new("deepseek-flash", "sys", items, tool);
+        let ds_body = ChatCompletionsClient::new(ds_gw_cfg)
+            .unwrap()
+            .build_request_body(&req_ds);
+        assert_eq!(ds_body["messages"][2]["reasoning_content"], "private-thought");
     }
 }

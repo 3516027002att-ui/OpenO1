@@ -368,6 +368,18 @@ fn old_selection_and_disconnected_force_keep_the_exact_actions_and_cannot_replay
         let mut next = old;
         next.checkpoint_seq = Some(43);
         apply::diff(&mut app, Ok(next));
+        assert!(!app.can_rollback_work("A"));
+        let mut refreshed = work;
+        refreshed.checkpoint_seq = 43;
+        apply::work_detail(
+            &mut app,
+            Ok(crate::api::dto::WorkDetailResponse {
+                work: refreshed,
+                pending_approvals: Vec::new(),
+                independent_workflow: None,
+                context_stats: None,
+            }),
+        );
         assert!(app.can_rollback_work("A"));
     }
 }

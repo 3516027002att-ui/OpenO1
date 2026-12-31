@@ -40,7 +40,7 @@ fn busy(root: &Root) -> bool {
         }
         return root.app.nav.right_tab == RightTab::Approvals;
     }
-    matches!(ed.space, Space::Search | Space::Terminal)
+    matches!(ed.space, Space::Search | Space::Terminal | Space::Swarm)
         || ed.active.and_then(|id| ed.docs.get(&id)).is_some_and(|doc| {
             doc.dirty() || doc.saving || matches!(doc.buffer, Buffer::Loading)
                 || matches!(&doc.buffer, Buffer::Text { edit, .. } if edit.focused || edit.is_composing())

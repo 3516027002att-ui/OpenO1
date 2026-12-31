@@ -419,6 +419,36 @@ impl RecoveryRepo {
         to_state: WorkInjectionState,
         checkpoint_seq: Option<u64>,
     ) -> StorageResult<Option<WorkInjectionRecord>> {
+        self.transition_injection(None, injection_id, to_state, checkpoint_seq)
+            .await
+    }
+
+    pub async fn transition_work_injection_state(
+        &self,
+        work_id: &str,
+        injection_id: &str,
+        to_state: WorkInjectionState,
+        checkpoint_seq: Option<u64>,
+    ) -> StorageResult<Option<WorkInjectionRecord>> {
+        if to_state == WorkInjectionState::Delivered
+            && !checkpoint_seq.is_some_and(|seq| (1..=i64::MAX as u64).contains(&seq))
+        {
+            return Err(StorageError::InvalidArgument(
+                "injection delivery requires a saved checkpoint".into(),
+            ));
+        }
+        self.transition_injection(Some(work_id), injection_id, to_state, checkpoint_seq)
+            .await
+    }
+
+    async fn transition_injection(
+        &self,
+        work_id: Option<&str>,
+        injection_id: &str,
+        to_state: WorkInjectionState,
+        checkpoint_seq: Option<u64>,
+    ) -> StorageResult<Option<WorkInjectionRecord>> {
+        let work_id = work_id.map(str::to_owned);
         let iid = injection_id.to_owned();
         let now = now_epoch_ms();
         let delivered = (to_state == WorkInjectionState::Delivered).then_some(u64_to_i64(now));
@@ -439,11 +469,18 @@ impl RecoveryRepo {
                          checkpoint_seq = COALESCE(?3, checkpoint_seq),
                          updated_at_ms = ?4,
                          delivered_at_ms = COALESCE(?5, delivered_at_ms)
-                     WHERE id = ?1 AND {where_guard}"
+                     WHERE id = ?1 AND (?6 IS NULL OR work_id = ?6) AND {where_guard}"
                 );
                 let changed = tx.execute(
                     &sql,
-                    params![iid, to_state.as_str(), ckpt, u64_to_i64(now), delivered],
+                    params![
+                        iid,
+                        to_state.as_str(),
+                        ckpt,
+                        u64_to_i64(now),
+                        delivered,
+                        work_id
+                    ],
                 )?;
                 if changed == 0 {
                     return Ok(None);
@@ -480,7 +517,7 @@ impl RecoveryRepo {
                              checkpoint_seq = ?3,
                              updated_at_ms = ?4,
                              delivered_at_ms = COALESCE(delivered_at_ms, ?4)
-                         WHERE id = ?1 AND work_id = ?2 AND state <> 'cancelled'",
+                         WHERE id = ?1 AND work_id = ?2 AND state IN ('queued', 'in_context')",
                         params![iid, wid, u64_to_i64(checkpoint_seq), u64_to_i64(now)],
                     )?;
                 }

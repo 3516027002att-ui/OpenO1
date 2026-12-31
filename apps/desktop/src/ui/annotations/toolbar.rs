@@ -186,7 +186,7 @@ fn control(
         .gap(4.0)
         .px(6.0)
         .h(28.0)
-        .radius(7.0)
+        .radius(tokens::RADIUS_SM)
         .hover(t.press_overlay)
         .press(t.press_overlay)
         .motion(motion::indicator())
@@ -202,7 +202,6 @@ pub(in crate::ui) fn toolbar(root: &Root, cx: &Cx<Root>) -> Option<El> {
     let app = &root.app;
     if !matches!(app.nav.screen, Screen::Chat | Screen::Work)
         || root.ui.tree_modal_open
-        || root.ui.shortcuts_open
         || root.ui.screenshot_menu_open
         || root.ui.shell.project_form
         || (!app.prefs.right_collapsed
@@ -269,7 +268,7 @@ pub(in crate::ui) fn toolbar(root: &Root, cx: &Cx<Root>) -> Option<El> {
         .h(36.0)
         .gap(1.0)
         .px(4.0)
-        .radius(11.0)
+        .radius(tokens::RADIUS_MD)
         .fill(t.card)
         .border(1.0, t.separator)
         .shadow(3.0, 12.0, t.text.alpha(0.13));

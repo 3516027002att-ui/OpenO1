@@ -301,6 +301,9 @@ pub struct HealthResponse {
     pub user_questions: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat_interrupt_turn_id: bool,
+    /// This daemon limits edit/revert cancellation to the explicit task ids.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_cancel_work_ids: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat_typing_lease: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -311,6 +314,8 @@ pub struct HealthResponse {
     pub chat_compact: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub work_dynamic_workflow: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_swarm: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub artifact_library: bool,
     #[serde(default)]
@@ -428,6 +433,95 @@ pub enum StoredProviderDialect {
     CustomHttp,
 }
 
+pub use openo1_protocol::{
+    AuthMode, OutputTokenField, ReasoningReplayMode, TemperaturePolicy,
+};
+
+/// Safe public view of per-model overrides stored in `model_profiles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProfileView {
+    pub provider_id: String,
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_base_url: Option<String>,
+    #[serde(default)]
+    pub has_override_api_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_api_key_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_extra_headers: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<AuthMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect_override: Option<openo1_protocol::ProviderDialect>,
+    #[serde(default)]
+    pub reasoning_replay_mode: ReasoningReplayMode,
+    #[serde(default)]
+    pub temperature_policy: TemperaturePolicy,
+    #[serde(default)]
+    pub output_token_field: OutputTokenField,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_documents: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tool_role_images: Option<bool>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+/// Input payload for `PUT /v1/models/providers/{id}/models/{model_id}`.
+/// Outer `Option` encodes omission (`None` = unchanged); inner `Option` encodes explicit clear (`Some(None)`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UpsertModelProfile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub override_base_url: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub override_api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub override_extra_headers: Option<Option<std::collections::BTreeMap<String, String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<Option<AuthMode>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialect_override: Option<Option<openo1_protocol::ProviderDialect>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_replay_mode: Option<ReasoningReplayMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature_policy: Option<TemperaturePolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_token_field: Option<OutputTokenField>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<Option<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_documents: Option<Option<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<Option<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_tool_role_images: Option<Option<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProfileResponse {
+    pub profile: ModelProfileView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProfileDeleteResponse {
+    pub deleted: bool,
+    pub provider_id: String,
+    pub model_id: String,
+}
+
 /// Safe public view of a configured model/search provider (never carries plaintext API keys).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelProviderView {
@@ -435,6 +529,8 @@ pub struct ModelProviderView {
     pub name: String,
     pub kind: ModelProviderKind,
     pub dialect: StoredProviderDialect,
+    #[serde(default)]
+    pub auth_mode: AuthMode,
     pub base_url: String,
     pub default_model: String,
     pub models: Vec<String>,
@@ -446,6 +542,8 @@ pub struct ModelProviderView {
     pub api_key_hint: Option<String>,
     pub extra_headers: std::collections::BTreeMap<String, String>,
     pub search_config: Value,
+    #[serde(default)]
+    pub model_profiles: Vec<ModelProfileView>,
     pub enabled: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -460,6 +558,8 @@ pub struct UpsertModelProvider {
     #[serde(default)]
     pub kind: ModelProviderKind,
     pub dialect: StoredProviderDialect,
+    #[serde(default)]
+    pub auth_mode: AuthMode,
     pub base_url: String,
     #[serde(default)]
     pub default_model: String,
@@ -539,9 +639,36 @@ pub struct UpsertModelBinding {
     pub max_output_tokens: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingSource {
+    Explicit,
+    FallbackRole,
+    AutoProvider,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedBindingInfo {
+    pub role: String,
+    pub source: BindingSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelBindingsResponse {
     pub bindings: Vec<ModelBinding>,
+    #[serde(default)]
+    pub resolved: Vec<ResolvedBindingInfo>,
 }
 
 /// Request body for `PUT /v1/models/bindings` (batch form; single-object form is also accepted).
@@ -554,6 +681,8 @@ pub struct PutModelBindingsRequest {
 pub struct ModelBindingDeleteResponse {
     pub deleted: bool,
     pub role: String,
+    #[serde(default)]
+    pub resolved: Vec<ResolvedBindingInfo>,
 }
 
 // --- 5. Artifacts --------------------------------------------------------------------------
@@ -1498,9 +1627,11 @@ pub struct EditNodeRequest {
     pub attachments: Option<Vec<String>>,
     #[serde(default)]
     pub annotations: Option<Vec<InlineAnnotation>>,
-    /// Explicit opt-in: never silently kills running child Works unless true.
+    /// Legacy opt-in to all linked tasks. Desktop always sends false.
     #[serde(default)]
     pub cancel_running_works: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_work_ids: Option<Vec<String>>,
     /// Explicit opt-in: never silently deletes turn-created L-A2 memories unless true.
     #[serde(default)]
     pub revert_turn_l_a2: bool,
@@ -1524,6 +1655,8 @@ pub struct BranchNodeRequest {
 pub struct RevertNodeRequest {
     #[serde(default)]
     pub cancel_running_works: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_work_ids: Option<Vec<String>>,
     #[serde(default)]
     pub revert_turn_l_a2: bool,
 }
@@ -2572,6 +2705,11 @@ pub enum TurnAbortReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventMsg {
+    SwarmUpdated {
+        work_id: String,
+        revision: u64,
+        head_seq: u64,
+    },
     QuestionsChanged {
         pending: usize,
     },
@@ -2633,6 +2771,8 @@ pub enum EventMsg {
         success: bool,
         duration_ms: u64,
         output_preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_meta: Option<Value>,
     },
     ApprovalRequested {
         approval_id: String,
@@ -2779,6 +2919,7 @@ impl EventMsg {
             Self::DreamLifecycle { .. } => "dream_lifecycle",
             Self::WorkNotification { .. } => "work_notification",
             Self::WorkStateChanged { .. } => "work_state_changed",
+            Self::SwarmUpdated { .. } => "swarm_updated",
             Self::ChatNodeUpdated { .. } => "chat_node_updated",
             Self::OrchestrationPhaseChanged { .. } => "orchestration_phase_changed",
             Self::BoostProgress { .. } => "boost_progress",

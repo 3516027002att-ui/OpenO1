@@ -61,6 +61,7 @@ use openo1_storage::MemoryLayer;
 use openo1_storage::MemoryMeshEdge;
 use openo1_storage::MemoryStatus;
 use openo1_storage::ModelBinding;
+use openo1_storage::ModelProfileView;
 use openo1_storage::ModelProviderKind;
 use openo1_storage::ModelProviderView;
 use openo1_storage::NodeReaction;
@@ -81,6 +82,7 @@ use openo1_storage::UpdateProject;
 use openo1_storage::UpdateProjectMemory;
 use openo1_storage::UpdateThinkingThread;
 use openo1_storage::UpsertModelBinding;
+use openo1_storage::UpsertModelProfile;
 use openo1_storage::UpsertModelProvider;
 use openo1_storage::WorkNotification;
 use openo1_storage::WorkNotificationStatus;
@@ -126,8 +128,12 @@ pub use event_bus::EventSubscription;
 pub use memory_service::MemoryService;
 pub use memory_service::SaveExplicitMemoryInput;
 pub use memory_service::SaveExplicitMemoryOutcome;
+pub use model_pool::BindingSource;
 pub use model_pool::DynamicSearchProvider;
+pub use model_pool::EffectiveModelConfig;
 pub use model_pool::ModelPool;
+pub use model_pool::ResolvedBindingInfo;
+pub use model_pool::resolve_effective_model_config;
 pub use model_pool::ProviderTestResult;
 pub use model_pool::ROLE_BOOST_DEFAULT;
 pub use model_pool::ROLE_CHAT;
@@ -512,6 +518,16 @@ impl OpenO1Runtime {
         } else {
             None
         };
+        let reload_search = if let Some(val) = entries.get("search_allow_public_fallback") {
+            if !val.is_boolean() && !val.is_null() {
+                return Err(RuntimeError::InvalidArgument(
+                    "search_allow_public_fallback must be a boolean or null".to_string(),
+                ));
+            }
+            true
+        } else {
+            false
+        };
         self.storage.settings().put_settings_batch(entries).await?;
         if let Some(limit_opt) = updated_limit {
             self.work_manager.set_max_concurrent_agents(
@@ -519,6 +535,9 @@ impl OpenO1Runtime {
                     openo1_heraclitus::dynamic_workflow::default_max_concurrent_agents,
                 ),
             );
+        }
+        if reload_search {
+            self.model_pool.reload().await?;
         }
         Ok(self.storage.settings().list_settings().await?)
     }
@@ -547,8 +566,43 @@ impl OpenO1Runtime {
         Ok(deleted)
     }
 
+    pub async fn upsert_model_profile(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        input: UpsertModelProfile,
+    ) -> RuntimeResult<ModelProfileView> {
+        let saved = self
+            .storage
+            .settings()
+            .upsert_model_profile(provider_id, model_id, input)
+            .await?;
+        self.model_pool.reload().await?;
+        Ok(saved)
+    }
+
+    pub async fn delete_model_profile(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> RuntimeResult<bool> {
+        let deleted = self
+            .storage
+            .settings()
+            .delete_model_profile(provider_id, model_id)
+            .await?;
+        if deleted {
+            self.model_pool.reload().await?;
+        }
+        Ok(deleted)
+    }
+
     pub async fn list_model_bindings(&self) -> RuntimeResult<Vec<ModelBinding>> {
         Ok(self.storage.settings().list_model_bindings().await?)
+    }
+
+    pub async fn resolved_model_bindings(&self) -> Vec<ResolvedBindingInfo> {
+        self.model_pool.resolved_binding_infos().await
     }
 
     pub async fn put_model_bindings(
@@ -749,6 +803,10 @@ impl OpenO1Runtime {
 
     pub async fn create_chat(&self, input: CreateChat) -> RuntimeResult<Chat> {
         self.chat_engine.create_chat(input).await
+    }
+
+    pub async fn fork_chat(&self, chat_id: &str) -> RuntimeResult<Chat> {
+        self.chat_engine.fork_chat(chat_id).await
     }
 
     pub async fn update_chat(&self, chat_id: &str, patch: UpdateChat) -> RuntimeResult<Chat> {

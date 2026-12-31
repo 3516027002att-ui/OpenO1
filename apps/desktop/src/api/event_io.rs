@@ -334,7 +334,7 @@ mod tests {
             };
             assert_eq!(request.method(), "GET");
             let mut path =
-                "/v1/events?work_state_events=true&work_progress_events=true".to_owned();
+                "/v1/events?work_state_events=true&work_progress_events=true&work_swarm_events=true".to_owned();
             if let Some(seq) = cursor {
                 path.push_str(&format!("&since_seq={seq}"));
             }

@@ -2,14 +2,15 @@
 //! owns the execution details, approvals, files and command console.
 mod activity;
 mod history;
+mod overview;
 pub(super) use history::History;
 pub(in crate::ui) use history::poll;
 
-use super::{Root, WorkRecord, WorkStatus, online, status_color, status_label, tier_name};
+use super::{Root, WorkRecord, WorkStatus, online, swarm};
 use crate::api::dto::{WorkHistoryKind as Kind, WorkInjectionRecord, WorkInjectionState};
 use crate::app::{Command, RightTab};
 use crate::ui::{
-    adapter, annotations, composer, icons, kit, message, motion, right_panel, shell, tokens,
+    adapter, annotations, composer, kit, message, motion, right_panel, shell, tokens,
     widgets,
 };
 use rune::{El, ScrollSpec, col, el, row, text};
@@ -107,7 +108,7 @@ fn instruction(key: &str, width: f32, body: El) -> El {
             .px(16.0)
             .py(10.0)
             .gap(6.0)
-            .radius(20.0)
+            .radius(tokens::RADIUS_COMPOSER)
             .fill(t.bg.mix(t.text, 0.055))
             .child(body),
     )
@@ -126,6 +127,32 @@ fn answer(work: &WorkRecord, suffix: &str, message: &str, width: f32, live: bool
     )
 }
 
+fn result(root: &Root, work: &WorkRecord, body: &str, width: f32) -> El {
+    let rendered = answer(work, "", body, width, false);
+    if work.status != WorkStatus::Completed
+        || body.trim_start().starts_with('#')
+        || !history::events(root).iter().any(|e| {
+            matches!(
+                e.kind,
+                Kind::ToolCall { .. } | Kind::Verification { .. } | Kind::Plan { .. }
+            ) || matches!(&e.kind, Kind::AgentMessage { role: Some(r), .. } if r == "milestone")
+        })
+    {
+        return rendered;
+    }
+    col()
+        .w_full()
+        .min_w(0.0)
+        .pt(tokens::S2)
+        .gap(tokens::S2)
+        .child(
+            text("任务结果")
+                .font(tokens::section())
+                .color(tokens::tokens().text),
+        )
+        .child(rendered)
+}
+
 fn injection_state_label(state: WorkInjectionState) -> &'static str {
     match state {
         WorkInjectionState::Queued => "补充指令 · 排队中",
@@ -137,6 +164,7 @@ fn injection_state_label(state: WorkInjectionState) -> &'static str {
 
 fn sent(
     column: El,
+    root: &Root,
     work: &WorkRecord,
     width: f32,
     entry: &crate::app::work::injection::Accepted,
@@ -149,6 +177,10 @@ fn sent(
     let key = format!("sent-{}-{}", work.id, entry.operation);
     let req = &attempt.request;
     let mut body = col().min_w(0.0).gap(5.0);
+    if let Some(target) = &req.target_worker_id {
+        let name = swarm::display_name(root, target);
+        body = body.child(widgets::caption(&format!("发给 {name}")).wrap_anywhere());
+    }
     if !req.message.is_empty() {
         body = body.child(annotations::work_instruction(&key, &req.message));
     }
@@ -174,6 +206,10 @@ fn remote_injection(
     let selection = root.app.works.selection_generation();
     let key = format!("remote-inj-{}-{}", work.id, entry.id);
     let mut body = col().min_w(0.0).gap(5.0);
+    if let Some(target) = &entry.target_worker_id {
+        let name = swarm::display_name(root, target);
+        body = body.child(widgets::caption(&format!("发给 {name}")).wrap_anywhere());
+    }
     let msg = entry.message.trim();
     if !msg.is_empty() {
         const PREVIEW_CHARS: usize = 1200;
@@ -220,34 +256,11 @@ impl TimelineInjection<'_> {
     }
 }
 
-fn worked_ms(work: &WorkRecord) -> Option<u64> {
-    if work.status != WorkStatus::Completed {
-        return None;
-    }
-    work.result
-        .as_ref()
-        .and_then(|r| r.get("worked_ms"))
-        .and_then(serde_json::Value::as_u64)
-        .or_else(|| {
-            work.finished_at_ms
-                .and_then(|end| end.checked_sub(work.created_at_ms))
-        })
-}
-
-fn worked_label(ms: u64) -> El {
-    let t = tokens::tokens();
-    text(format!("已工作 {}", activity::elapsed(ms)))
-        .key("work-worked-elapsed")
-        .font(tokens::tabular(tokens::caption()))
-        .color(t.text_tertiary)
-}
-
 fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
     let latest = history::latest(root);
     let earliest = history::earliest(root);
     let events = history::events(root);
     let final_text = latest.then(|| summary(work)).flatten();
-    let worked = latest.then(|| worked_ms(work)).flatten();
     let mut final_shown = false;
     if earliest && !work.prompt.trim().is_empty() {
         column = column.child(instruction(
@@ -261,8 +274,7 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
     }
     // Live thinking belongs near the current reply, even when this page
     // starts with messages from a previous execution of the same task.
-    let mut thinking = latest.then(|| activity::thinking(root, work, worked)).flatten();
-    let worked_in_thinking = thinking.is_some();
+    let mut thinking = latest.then(|| activity::thinking(root, work)).flatten();
     // Merge locally accepted injections with persisted rows from SQLite
     // (including Chat `steer_work` calls). Match one-to-one so a message sent
     // from this client keeps its local attachments and gains its server status.
@@ -293,6 +305,7 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
         let matched = remote.iter().enumerate().find(|(idx, rec)| {
             if used_remote[*idx]
                 || rec.state == WorkInjectionState::Cancelled
+                || rec.target_worker_id != entry.attempt.request.target_worker_id
                 || rec.message.trim() != local_msg
                 || rec.created_at_ms.abs_diff(entry.at) > 60_000
             {
@@ -336,11 +349,13 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
     };
     let mut next = start;
     let mut group = 0;
-    let last_message = events
-        .iter()
-        .rposition(|e| matches!(e.kind, Kind::AgentMessage { .. }));
+    let last_message = events.iter().rposition(|e| {
+        matches!(&e.kind, Kind::AgentMessage { message, role }
+            if role.as_deref() != Some("milestone")
+                && (role.as_deref() != Some("note") || final_text == Some(message.trim())))
+    });
     let emit_inj = |column: El, item: &TimelineInjection<'_>| match item {
-        TimelineInjection::Local(entry, state) => sent(column, work, width, entry, *state),
+        TimelineInjection::Local(entry, state) => sent(column, root, work, width, entry, *state),
         TimelineInjection::Remote(entry) => remote_injection(column, root, work, width, entry),
     };
     let last_activity_idx = events.iter().rposition(|e| {
@@ -351,7 +366,7 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
     let mut delivered_parts: Vec<&str> = Vec::new();
     for (i, entry) in events.iter().enumerate() {
         if merged.get(next).is_some_and(|s| s.at() <= entry.ts_ms) {
-            column = activity::append(column, root, &events[group..i]);
+            column = activity::append(column, root, &events[group..i], None);
             group = i;
             while let Some(s) = merged.get(next).filter(|s| s.at() <= entry.ts_ms) {
                 column = emit_inj(column, s);
@@ -360,7 +375,7 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
         }
         match &entry.kind {
             Kind::Reasoning { text } => {
-                column = activity::append(column, root, &events[group..i]);
+                column = activity::append(column, root, &events[group..i], None);
                 group = i + 1;
                 column = column.child(activity::persisted_reasoning(root, entry.seq, text));
             }
@@ -390,23 +405,20 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
                 } else if seen_answer_role && !is_milestone {
                     delivered_parts.push(message.trim());
                 }
-                column = activity::append(column, root, &events[group..i]);
+                column = activity::append(
+                    column,
+                    root,
+                    &events[group..i],
+                    is_milestone.then_some((entry.seq, message.as_str())),
+                );
                 group = i + 1;
                 if is_final {
                     final_shown = true;
                     if let Some(disclosure) = thinking.take() {
                         column = column.child(disclosure);
-                    } else if let Some(ms) = worked {
-                        column = column.child(worked_label(ms));
                     }
-                    column = column.child(answer(work, "", message, width, false));
-                } else if is_milestone {
-                    column = column.child(crate::ui::message::milestone_bar(
-                        root,
-                        format!("{}/ms-{}", work.id, entry.seq),
-                        message,
-                    ));
-                } else {
+                    column = column.child(result(root, work, message, width));
+                } else if !is_milestone {
                     column = column.child(answer(
                         work,
                         &format!("/message/{}", entry.seq),
@@ -419,7 +431,7 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
             _ => {}
         }
     }
-    column = activity::append(column, root, &events[group..]);
+    column = activity::append(column, root, &events[group..], None);
     if !final_shown
         && seen_answer_role
         && let Some(body) = final_text
@@ -447,21 +459,19 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
     if let Some(disclosure) = thinking {
         column = column.child(disclosure);
     }
-    if !view.active_tools.is_empty()
+    if online(root) && !view.detail_failed && !view.active_tools.is_empty()
         && matches!(
             work.status,
             WorkStatus::Running | WorkStatus::WaitingApproval
         )
     {
         let t = tokens::tokens();
-        let reduce = tokens::display_preferences().local.reduce_motion;
+        let reduce = tokens::display_preferences().reduced_motion();
         for call in view.active_tools.values() {
-            let action = message::activity_name(&call.tool_name);
-            let title = if action == "调用工具" {
-                call.tool_name.as_str()
-            } else {
-                action
-            };
+            if activity::team_action(&call.tool_name) {
+                continue;
+            }
+            let title = message::activity_name(&call.tool_name);
             let secs = call.started_at.elapsed().as_secs();
             let elapsed = if secs >= 60 {
                 format!("{}分{}秒", secs / 60, secs % 60)
@@ -516,15 +526,10 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
             WorkStatus::Running | WorkStatus::WaitingApproval
         )
     {
-        column = column.child(answer(work, "/stream", &live.message, width, true));
+        column = column.child(answer(work, "/stream", &live.message, width, online(root)));
     }
     if !final_shown && let Some(body) = final_text {
-        if !worked_in_thinking && let Some(ms) = worked {
-            column = column.child(worked_label(ms));
-        }
-        column = column.child(answer(work, "", body, width, false));
-    } else if !final_shown && !worked_in_thinking && let Some(ms) = worked {
-        column = column.child(worked_label(ms));
+        column = column.child(result(root, work, body, width));
     }
     if let Some(reason) = work
         .error_message
@@ -538,96 +543,6 @@ fn timeline(mut column: El, root: &Root, work: &WorkRecord, width: f32) -> El {
         )));
     }
     column
-}
-
-fn status(root: &Root, work: &WorkRecord, _width: f32, panel: bool) -> El {
-    let t = tokens::tokens();
-    let selected = root.app.works.selection_generation();
-    let display_status = super::display_status(root, work);
-    let active = matches!(display_status, WorkStatus::Running | WorkStatus::Queued);
-    let phase = super::phase_label(&work.phase);
-    let label = status_label(display_status, work);
-    let active_step = active.then(|| {
-        root.app
-            .works
-            .plan
-            .iter()
-            .find(|s| s.status == crate::api::dto::StepStatus::InProgress)
-            .map(|s| s.step.as_str())
-    }).flatten();
-    let running_elapsed = active.then(|| {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        now_ms.saturating_sub(work.created_at_ms)
-    }).filter(|ms| *ms >= 1000);
-    let mut dot = el()
-        .size(6.0, 6.0)
-        .radius(3.0)
-        .fill(status_color(display_status));
-    if active && !tokens::display_preferences().local.reduce_motion {
-        dot = dot.motion(motion::indicator());
-    }
-    let mut line = row()
-        .key("work-state-line")
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .gap(8.0)
-        .child(dot)
-        .child(motion::status_text(
-            text(label)
-                .key(format!("task-state-{label}"))
-                .font(tokens::caption())
-                .color(status_color(display_status)),
-        ));
-    if active && !phase.is_empty() && phase != label && !phase.contains('_') {
-        line = line.child(widgets::caption(phase).min_w(0.0).shrink().truncate());
-    }
-    if let Some(step) = active_step {
-        line = line.child(
-            widgets::caption(step)
-                .min_w(0.0)
-                .shrink()
-                .truncate()
-                .color(t.text_secondary)
-                .help_when_truncated(step.to_owned()),
-        );
-    }
-    if let Some(ms) = running_elapsed {
-        line = line.child(
-            text(activity::elapsed(ms))
-                .font(tokens::tabular(tokens::caption()))
-                .color(t.text_tertiary),
-        );
-    } else if !active
-        && display_status != WorkStatus::Completed
-        && let Some(ms) = work
-            .finished_at_ms
-            .and_then(|end| end.checked_sub(work.created_at_ms))
-            .filter(|n| *n >= 1000)
-    {
-        line = line.child(widgets::caption(&format!("用时 {}", activity::elapsed(ms))));
-    }
-    line = line
-        .child(widgets::caption(tier_name(work.execution_tier)).color(t.text_tertiary))
-        .child(el().grow(1.0));
-    if !history::latest(root) || history::detached(root) {
-        line = line.child(history::return_to_end(root));
-    }
-    if !panel {
-        let open = root.ui.workspace.meta_for == Some(selected);
-        line = line.child(
-            icons::button("layers", "执行详情", move |root| {
-                if selected == root.app.works.selection_generation() {
-                    root.ui.workspace.meta_for = (!open).then_some(selected);
-                }
-            })
-            .key("task-inspect")
-            .expanded(open),
-        );
-    }
-    line
 }
 
 fn retry(root: &mut Root) {
@@ -688,84 +603,6 @@ pub(in crate::ui) fn panel_view(root: &Root, width: f32, height: f32, show_back:
     render(root, width, height, true, show_back)
 }
 
-fn panel_header(root: &Root, work: &WorkRecord, show_back: bool) -> El {
-    let t = tokens::tokens();
-    let app = &root.app;
-    let view = &app.works;
-    let selection = view.selection_generation();
-    let id = work.id.clone();
-    let display = super::display_status(root, work);
-    let title = if work.title.trim().is_empty() {
-        "未命名任务"
-    } else {
-        work.title.as_str()
-    };
-    let mut header = row()
-        .key("work-panel-header")
-        .w_full()
-        .min_w(0.0)
-        .px(12.0)
-        .py(8.0)
-        .items_center()
-        .gap(8.0);
-    if show_back {
-        header = header.child(
-            icons::button("chevron-left", "返回任务列表", move |root| {
-                if root.app.works.selection_generation() == selection {
-                    root.ui.workspace.list_for = Some(selection);
-                    root.ui.workspace.cancel_for = None;
-                }
-            })
-            .key("work-panel-back"),
-        );
-    }
-    header = header
-        .child(
-            el().size(7.0, 7.0)
-                .radius(4.0)
-                .fill(status_color(display)),
-        )
-        .child(
-            text(title)
-                .font(tokens::section())
-                .color(t.text)
-                .min_w(0.0)
-                .grow(1.0)
-                .truncate()
-                .help_when_truncated(title.to_owned()),
-        );
-    if online(root) && !app.work_busy(&id) {
-        header = header.child(
-            icons::button("refresh-cw", "刷新任务和更改", move |root| {
-                if root.app.works.selection_generation() == selection
-                    && root.app.works.selected.as_ref() == Some(&id)
-                    && !root.app.work_busy(&id)
-                    && root.app.works.conflict.is_none()
-                {
-                    adapter::dispatch(
-                        root,
-                        Command::LoadWork {
-                            work_id: id.clone(),
-                        },
-                    );
-                    adapter::dispatch(
-                        root,
-                        Command::LoadDiff {
-                            work_id: id.clone(),
-                        },
-                    );
-                }
-            })
-            .disabled(view.detail_loading || view.diff_loading || view.conflict.is_some()),
-        );
-    }
-    col()
-        .w_full()
-        .min_w(0.0)
-        .child(header)
-        .child(widgets::divider())
-}
-
 fn render(root: &Root, width: f32, height: f32, panel: bool, show_back: bool) -> El {
     let Some(work) = root.app.selected_work() else {
         return unavailable(root);
@@ -773,38 +610,40 @@ fn render(root: &Root, width: f32, height: f32, panel: bool, show_back: bool) ->
     let app = &root.app;
     let selection = app.works.selection_generation();
     let measure = if panel {
-        (width - 28.0).max(160.0)
+        (width - 2.0 * tokens::S3).clamp(160.0, tokens::COLUMN_W)
     } else {
         tokens::column_width(width)
     };
-    let mut body = col()
-        .key(if panel {
-            format!("panel-task-content-{selection}")
-        } else {
-            format!("task-content-{selection}")
-        })
-        .w(measure)
-        .min_w(0.0)
-        .pt(if panel { 14.0 } else { 24.0 })
-        .pb(if panel { 14.0 } else { 20.0 })
-        .gap(12.0)
-        .items_start();
-    body = timeline(body, root, work, measure);
-    let stream_key = if panel { PANEL_SCROLL } else { SCROLL };
-    let stream = col()
-        .key(stream_key)
-        .w_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .grow(1.0)
-        .items_center()
-        .scroll(ScrollSpec {
-            stick_bottom: history::latest(root) && !history::selecting(root),
-        })
-        .on_scroll_tail_gap_if(96.0, move |root: &mut Root, far| {
-            history::set_detached(root, selection, far)
-        })
-        .child(body);
+    let stream = {
+        let mut body = col()
+            .key(if panel {
+                format!("panel-task-content-{selection}")
+            } else {
+                format!("task-content-{selection}")
+            })
+            .w(measure)
+            .min_w(0.0)
+            .pt(if panel { tokens::S3 } else { tokens::S4 })
+            .pb(if panel { tokens::S3 } else { tokens::S4 })
+            .gap(tokens::S3)
+            .items_start();
+        body = timeline(body, root, work, measure);
+        let stream_key = if panel { PANEL_SCROLL } else { SCROLL };
+        col()
+            .key(stream_key)
+            .w_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .grow(1.0)
+            .items_center()
+            .scroll(ScrollSpec {
+                stick_bottom: history::latest(root) && !history::selecting(root),
+            })
+            .on_scroll_tail_gap_if(96.0, move |root: &mut Root, far| {
+                history::set_detached(root, selection, far)
+            })
+            .child(body)
+    };
     let mut bottom = col()
         .key(if panel {
             "panel-task-compose-area"
@@ -818,8 +657,10 @@ fn render(root: &Root, width: f32, height: f32, panel: bool, show_back: bool) ->
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .gap(5.0)
-        .child(status(root, work, measure, panel));
+        .gap(tokens::S1);
+    if !history::latest(root) || history::detached(root) {
+        bottom = bottom.child(history::return_to_end(root).self_center());
+    }
     if online(root) && app.works.detail_failed {
         bottom = bottom.child(widgets::button(
             "任务详情同步失败，重试",
@@ -843,7 +684,7 @@ fn render(root: &Root, width: f32, height: f32, panel: bool, show_back: bool) ->
     if let Some(usage) = composer::work_usage(root, work) {
         bottom = bottom.child(usage);
     }
-    let mut container = col()
+    let container = col()
         .key(if panel {
             format!("work-panel-conversation-{selection}")
         } else {
@@ -853,17 +694,7 @@ fn render(root: &Root, width: f32, height: f32, panel: bool, show_back: bool) ->
         .grow(1.0)
         .min_h(0.0)
         .items_center()
-        .pb(12.0);
-    if panel {
-        container = container.child(panel_header(root, work, show_back));
-    }
-    if let Some(meta) = right_panel::detail::meta_disclosure(root, work, height) {
-        let bar = col()
-            .w(measure)
-            .min_w(0.0)
-            .pt(if panel { 6.0 } else { 10.0 })
-            .child(meta);
-        container = container.child(bar);
-    }
-    container.child(stream).child(bottom)
+        .pb(tokens::S3)
+        .child(overview::view(root, work, measure, height, panel, show_back));
+    crate::ui::editor::injection_drop_zone(container.child(stream).child(bottom), selection)
 }

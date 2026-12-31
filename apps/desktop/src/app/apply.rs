@@ -11,7 +11,8 @@ use crate::api::dto::{
     ChatRevertResult, CompactChatResponse, DesktopLeaseResponse, DreamCancelResponse,
     DreamConfigEnvelope, DreamConfigResponse, DreamRunsResponse, DreamTriggerResponse,
     HealthResponse, MemoriesResponse, MemoryDeleteResponse, MemoryMeshResponse, MemoryResponse,
-    ModelBindingDeleteResponse, ModelBindingsResponse, ModelProviderDeleteResponse,
+    ModelBindingDeleteResponse, ModelBindingsResponse, ModelProfileDeleteResponse,
+    ModelProfileResponse, ModelProviderDeleteResponse,
     ModelProviderResponse, ModelProvidersResponse, NodeReactionsResponse, ProjectDeleteResponse,
     ProjectMemoriesResponse, ProjectMemoryDeleteResponse, ProjectMemoryResponse, ProjectResponse,
     ProjectsResponse, ProviderTestResult, RecallResponse, SendMessageResponse, SettingsResponse,
@@ -497,7 +498,7 @@ fn describe_effects(
     reverted: usize,
 ) -> String {
     if !effects.linked_work_ids.is_empty() || !effects.linked_active_work_ids.is_empty() || cancelled > 0 {
-        note.push_str(&format!("。关联 {} 个 Work，其中 {} 个尚未结束，本次已取消 {} 个",
+        note.push_str(&format!("。关联 {} 个 Work，操作前有 {} 个尚未结束，本次已取消 {} 个",
             effects.linked_work_ids.len(), effects.linked_active_work_ids.len(), cancelled));
     }
     if !effects.linked_la2_memory_ids.is_empty() || reverted > 0 {
@@ -546,14 +547,15 @@ pub fn revert(state: &mut AppState, res: Result<ChatRevertResult, ApiError>) -> 
     }
 }
 
-pub fn undo_revert(state: &mut AppState, res: Result<UndoRevertResult, ApiError>) -> UiHint {
+pub fn undo_revert(state: &mut AppState, res: Result<(UndoRevertResult, usize), ApiError>) -> UiHint {
     match res {
-        Ok(r) => {
+        Ok((r, cancelled)) => {
             if state.chat.chat_id.as_ref() != Some(&r.chat_id) { return UiHint::None; }
-            state.toast(
-                ToastKind::Success,
-                format!("已恢复 {} 条节点", r.restored_count),
-            );
+            let mut note = format!("已恢复 {} 条消息", r.restored_count);
+            if cancelled > 0 {
+                note.push_str(&format!("。此前取消的 {cancelled} 个任务未恢复"));
+            }
+            state.toast(ToastKind::Success, note);
             state.chat.stale = true;
             UiHint::Animated
         }
@@ -1059,6 +1061,7 @@ pub fn bindings(state: &mut AppState, res: Result<ModelBindingsResponse, ApiErro
     match res {
         Ok(r) => {
             state.models.bindings = r.bindings;
+            state.models.resolved_bindings = r.resolved;
             UiHint::Instant
         }
         Err(e) => {
@@ -1079,6 +1082,9 @@ pub fn bindings_saved(state: &mut AppState, res: Result<ModelBindingsResponse, A
                     state.models.bindings.push(binding);
                 }
             }
+            if !r.resolved.is_empty() {
+                state.models.resolved_bindings = r.resolved;
+            }
             state.toast(ToastKind::Success, "角色绑定已保存");
             UiHint::Instant
         }
@@ -1096,6 +1102,9 @@ pub fn binding_deleted(
     match res {
         Ok(r) => {
             state.models.bindings.retain(|b| b.role != r.role);
+            if !r.resolved.is_empty() {
+                state.models.resolved_bindings = r.resolved;
+            }
             UiHint::None
         }
         Err(e) => {
@@ -1105,11 +1114,67 @@ pub fn binding_deleted(
     }
 }
 
+pub fn model_profile_saved(
+    state: &mut AppState,
+    res: Result<ModelProfileResponse, ApiError>,
+) -> UiHint {
+    match res {
+        Ok(r) => {
+            if let Some(prov) = state
+                .models
+                .providers
+                .iter_mut()
+                .find(|p| p.id == r.profile.provider_id)
+            {
+                if let Some(slot) = prov
+                    .model_profiles
+                    .iter_mut()
+                    .find(|pf| pf.model_id == r.profile.model_id)
+                {
+                    *slot = r.profile;
+                } else {
+                    prov.model_profiles.push(r.profile);
+                }
+            }
+            state.toast(ToastKind::Success, "模型独立配置已保存");
+            UiHint::Instant
+        }
+        Err(e) => {
+            fail(state, "保存模型配置失败", &e);
+            UiHint::None
+        }
+    }
+}
+
+pub fn model_profile_deleted(
+    state: &mut AppState,
+    res: Result<ModelProfileDeleteResponse, ApiError>,
+) -> UiHint {
+    match res {
+        Ok(r) => {
+            if let Some(prov) = state
+                .models
+                .providers
+                .iter_mut()
+                .find(|p| p.id == r.provider_id)
+            {
+                prov.model_profiles.retain(|pf| pf.model_id != r.model_id);
+            }
+            state.toast(ToastKind::Success, "已恢复继承供应商默认配置");
+            UiHint::Instant
+        }
+        Err(e) => {
+            fail(state, "删除模型配置失败", &e);
+            UiHint::None
+        }
+    }
+}
+
 pub fn settings(state: &mut AppState, res: Result<SettingsResponse, ApiError>) -> UiHint {
     match res {
         Ok(r) => {
             state.models.settings = r.settings;
-            UiHint::None
+            UiHint::Instant
         }
         Err(e) => {
             fail(state, "设置读取失败", &e);

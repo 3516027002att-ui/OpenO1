@@ -118,7 +118,7 @@ fn input(root: &Root) -> El {
         .gap(6.0)
         .pl(9.0)
         .pr(3.0)
-        .radius(9.0)
+        .radius(tokens::RADIUS_SM)
         .fill(t.sidebar_bg)
         .border(
             1.0,
@@ -179,7 +179,7 @@ fn filter(label: &str, active: bool, change: impl Fn(&mut Options) + 'static) ->
         .h(26.0)
         .px(7.0)
         .center()
-        .radius(7.0)
+        .radius(tokens::RADIUS_SM)
         .hover(t.press_overlay)
         .press(t.press_overlay)
         .motion(motion::indicator())

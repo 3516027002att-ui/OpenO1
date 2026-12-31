@@ -1,5 +1,5 @@
 //! Work choices belong to the unsent task. A role binding is never edited here.
-use super::{Menu, PROMPT, Root, Screen, Tier, WorkModelSelection, online};
+use super::{Menu, PROMPT, Root, Tier, WorkModelSelection, online};
 use crate::api::dto::ModelProviderKind;
 use crate::app::model_choice::{Choice, model_ids};
 use crate::app::panels::PanelWrite;
@@ -9,6 +9,8 @@ use rune::{El, Tx};
 
 pub(super) const MODEL: &str = "work-model";
 pub(super) const EFFORT: &str = "work-effort";
+const COMPACT_EFFORT_W: f32 = 28.0 + 4.0;
+pub(super) const MIN_CONTROLS_W: f32 = picker::MODEL_MIN_W + COMPACT_EFFORT_W;
 const OLD_SERVER: &str = "本机服务版本较旧。请更新服务，或改用角色设置。";
 
 fn choice(root: &Root) -> Option<Choice<'_>> {
@@ -95,16 +97,15 @@ pub(super) fn controls(root: &Root, bar: El, width: f32) -> El {
     };
     let show_effort =
         ui.effort.is_some() || current.is_none_or(|c| !c.capabilities().efforts.is_empty());
-    let compact = width < 448.0;
-    let reserved = 228.0
-        + if !show_effort {
-            0.0
-        } else if compact {
-            32.0
-        } else {
-            108.0
-        };
-    let max = (width - reserved).clamp(28.0, 192.0);
+    let compact = width < 220.0;
+    let effort_width = if !show_effort {
+        0.0
+    } else if compact {
+        COMPACT_EFFORT_W
+    } else {
+        108.0
+    };
+    let max = (width - effort_width).clamp(picker::MODEL_MIN_W, 192.0);
     let help = match current {
         Some(c) => format!(
             "{} · {} · {model}",
@@ -119,7 +120,7 @@ pub(super) fn controls(root: &Root, bar: El, width: f32) -> El {
     };
     let bar = bar.child(picker::trigger(
         MODEL,
-        (max >= 64.0).then_some(model),
+        Some(model),
         "model",
         help,
         max,
@@ -238,7 +239,7 @@ pub(super) fn models(root: &Root, mut list: El) -> El {
         "管理模型",
         count,
         None,
-        |r, tx| shell::go(r, Screen::Models, tx),
+        |r, tx| shell::go_settings(r, crate::app::state::SettingsTab::Models, tx),
     ))
 }
 

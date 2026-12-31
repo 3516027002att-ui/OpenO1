@@ -29,7 +29,7 @@ pub(super) fn effective_base_url(form: &ProviderForm) -> &str {
 }
 
 pub(super) fn keenable_notice() -> El {
-    hint("留空 API 密钥将调用 Keenable 公共接口（/v1/search/public，无零数据留存 ZDR 保证）；默认启用 realtime 模式并禁用卡片生成（disable_cards=true），避免高延迟与过期链接。查询词及可选 objective 会发送至 api.keenable.ai。")
+    hint("留空 API 密钥时，将按顺序使用免费公共搜索兜底链（Keenable Public → Exa Hosted MCP → DuckDuckGo HTML）。Keenable Public 与 Exa Hosted MCP 均无零数据留存（ZDR）保证，且会按 IP 记录或限流查询词；可在上方「允许免 Key 公共搜索兜底」开关一键关闭。Keenable 默认启用 realtime 模式并禁用卡片生成（disable_cards=true）。")
 }
 
 fn changing_address(form: &ProviderForm) -> bool {

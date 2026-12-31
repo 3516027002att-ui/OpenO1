@@ -545,6 +545,63 @@ impl ChatsRepo {
             .await
     }
 
+    /// Forks a chat from its active branch leaf into a new independent chat.
+    ///
+    /// Persistent chats fork atomically inside `openo1.db` (cloning lineage nodes,
+    /// `search_fts`, `artifact_refs`, and matching `openui_documents`), skipping
+    /// `chat_turns`, clearing `external_source`/`external_id`, and marking copied
+    /// nodes `dream_state = 'skipped'`. Temporary chats fork into a brand-new
+    /// private in-memory SQLite DB with zero writes to `openo1.db`.
+    pub async fn fork_chat(&self, source_chat_id: &str) -> StorageResult<Chat> {
+        let now = now_epoch_ms();
+        let source_id = source_chat_id.to_owned();
+        if self.is_temporary_id(&source_id) {
+            let src_id = source_id.clone();
+            let snapshot = self
+                .chat_db(&src_id)
+                .read_interactive(move |conn| load_fork_snapshot_tx(conn, &src_id, true))
+                .await?;
+            let new_chat_id = new_id("chat_tmp");
+            let new_branch_id = new_id("br");
+            let doc_ids: Vec<String> = snapshot.docs.iter().map(|_| new_id("ouid")).collect();
+            let doc_ids_for_tx = doc_ids.clone();
+            let fork_chat = self
+                .insert_chat(new_chat_id.clone(), true, move |tx| {
+                    write_fork_snapshot_tx(
+                        tx,
+                        snapshot,
+                        new_chat_id,
+                        new_branch_id,
+                        doc_ids_for_tx,
+                        now,
+                        true,
+                    )
+                })
+                .await?;
+            for doc_id in doc_ids {
+                self.register_openui_doc(doc_id, fork_chat.id.clone());
+            }
+            return Ok(fork_chat);
+        }
+
+        let new_chat_id = new_id("chat");
+        let new_branch_id = new_id("br");
+        let repo = self.clone();
+        self.db
+            .write_tx(move |tx| {
+                repo.ensure_persistent_id(&new_chat_id)?;
+                let snapshot = load_fork_snapshot_tx(tx, &source_id, false)?;
+                if snapshot.source.temporary {
+                    return Err(StorageError::InvalidArgument(
+                        "旧版磁盘临时聊天不支持直接分叉，请先新建临时聊天。".into(),
+                    ));
+                }
+                let doc_ids: Vec<String> = snapshot.docs.iter().map(|_| new_id("ouid")).collect();
+                write_fork_snapshot_tx(tx, snapshot, new_chat_id, new_branch_id, doc_ids, now, false)
+            })
+            .await
+    }
+
     // -----------------------------------------------------------------------
     // Tree-Structured Chat Nodes (Append, Edit, Branch, Revert, Undo, Reactions)
     // -----------------------------------------------------------------------
@@ -2133,6 +2190,389 @@ fn next_chat_seq(conn: &Connection, chat_id: &str) -> StorageResult<u64> {
     Ok(max_seq.map(i64_to_u64).unwrap_or(0).saturating_add(1))
 }
 
+struct ForkNode {
+    old_id: String,
+    old_parent_id: Option<String>,
+    depth: u32,
+    role: ChatRole,
+    content_text: String,
+    preview_text: String,
+    reasoning_text: Option<String>,
+    attachments_json: String,
+    annotations_json: String,
+    reactions_json: String,
+    tool_calls_json: String,
+    usage_json: Option<String>,
+    metadata_json: String,
+    created_at_ms: i64,
+}
+
+struct ForkOpenUiDoc {
+    old_doc_id: String,
+    owner_kind: String,
+    old_node_id: Option<String>,
+    title: String,
+    surface: String,
+    library_id: String,
+    library_version: String,
+    source_text: String,
+    state_json: String,
+    saved_queries_json: String,
+}
+
+struct ForkSnapshot {
+    source: Chat,
+    nodes: Vec<ForkNode>,
+    docs: Vec<ForkOpenUiDoc>,
+}
+
+fn fork_title(source: &Chat) -> String {
+    let base = source.title.trim();
+    if base.is_empty() {
+        if source.temporary {
+            "临时聊天（分叉）".to_owned()
+        } else {
+            format!("{}（分叉）", titles::EMPTY)
+        }
+    } else {
+        format!("{base}（分叉）")
+    }
+}
+
+fn load_fork_snapshot_tx(
+    conn: &Connection,
+    source_chat_id: &str,
+    temporary: bool,
+) -> StorageResult<ForkSnapshot> {
+    let source = fetch_chat_tx(conn, source_chat_id)?;
+    let mut nodes = Vec::new();
+    let mut lineage_ids = HashSet::new();
+    if let Some(ref leaf_id) = source.active_leaf_node_id {
+        let mut stmt = conn.prepare(
+            "WITH RECURSIVE lineage(id, parent_id, depth) AS (
+                SELECT n.id, n.parent_id, n.depth
+                FROM chat_nodes n
+                WHERE n.id = ?1 AND n.chat_id = ?2 AND n.visibility = 'visible'
+                UNION ALL
+                SELECT p.id, p.parent_id, p.depth
+                FROM chat_nodes p
+                JOIN lineage c ON p.id = c.parent_id AND p.depth + 1 = c.depth
+                WHERE p.chat_id = ?2 AND p.visibility = 'visible'
+             )
+             SELECT n.id, n.parent_id, n.depth, n.role,
+                    n.content_text, n.preview_text, n.reasoning_text,
+                    n.attachments_json, n.annotations_json, n.reactions_json,
+                    n.tool_calls_json, n.usage_json, n.metadata_json, n.created_at_ms
+             FROM lineage l
+             JOIN chat_nodes n ON n.id = l.id
+             ORDER BY n.depth ASC, n.seq ASC",
+        )?;
+        let rows = stmt.query_map(params![leaf_id, source.id], |row| {
+            let role_str: String = row.get(3)?;
+            Ok(ForkNode {
+                old_id: row.get(0)?,
+                old_parent_id: row.get(1)?,
+                depth: u32::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                role: ChatRole::parse(&role_str).unwrap_or(ChatRole::User),
+                content_text: row.get(4)?,
+                preview_text: row.get(5)?,
+                reasoning_text: if temporary { None } else { row.get(6)? },
+                attachments_json: row.get(7)?,
+                annotations_json: row.get(8)?,
+                reactions_json: row.get(9)?,
+                tool_calls_json: row.get(10)?,
+                usage_json: row.get(11)?,
+                metadata_json: row.get(12)?,
+                created_at_ms: row.get(13)?,
+            })
+        })?;
+        for row in rows {
+            let node = row?;
+            lineage_ids.insert(node.old_id.clone());
+            nodes.push(node);
+        }
+    }
+
+    let mut docs = Vec::new();
+    let mut doc_stmt = conn.prepare(
+        "SELECT doc_id, owner_kind, node_id, branch_id, title, surface,
+                library_id, library_version, source_text, state_json, saved_queries_json
+         FROM openui_documents
+         WHERE chat_id = ?1
+           AND archived = 0
+         ORDER BY created_at_ms ASC, doc_id ASC",
+    )?;
+    let doc_rows = doc_stmt.query_map(params![source.id], |row| {
+        Ok((
+            ForkOpenUiDoc {
+                old_doc_id: row.get(0)?,
+                owner_kind: row.get(1)?,
+                old_node_id: row.get(2)?,
+                title: row.get(4)?,
+                surface: row.get(5)?,
+                library_id: row.get(6)?,
+                library_version: row.get(7)?,
+                source_text: row.get(8)?,
+                state_json: row.get(9)?,
+                saved_queries_json: row.get(10)?,
+            },
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    for row in doc_rows {
+        let (doc, doc_branch_id) = row?;
+        let keep = match doc.old_node_id.as_deref() {
+            // Inline node docs belong to the active lineage even if created on an ancestor branch.
+            Some(nid) => lineage_ids.contains(nid),
+            None => {
+                doc_branch_id.is_none()
+                    || doc_branch_id.as_deref() == Some(source.active_branch_id.as_str())
+            }
+        };
+        if keep {
+            docs.push(doc);
+        }
+    }
+
+    Ok(ForkSnapshot {
+        source,
+        nodes,
+        docs,
+    })
+}
+
+fn write_fork_snapshot_tx(
+    tx: &rusqlite::Transaction<'_>,
+    snapshot: ForkSnapshot,
+    new_chat_id: String,
+    new_branch_id: String,
+    new_doc_ids: Vec<String>,
+    now: u64,
+    temporary: bool,
+) -> StorageResult<Chat> {
+    let source = snapshot.source;
+    let project_id = if temporary {
+        None
+    } else {
+        source.project_id.clone()
+    };
+    let do_not_remember = temporary || source.do_not_remember;
+    let (memory_snapshot_version, memory_snapshot_json) =
+        if !temporary && source.reference_memory && !source.do_not_remember {
+            (
+                source.memory_snapshot_version,
+                source.memory_snapshot_json.clone(),
+            )
+        } else {
+            (0, None)
+        };
+    let title = fork_title(&source);
+    let metadata_json = serde_json::to_string(&source.metadata)?;
+    let now_i64 = u64_to_i64(now);
+
+    let mut id_map = HashMap::with_capacity(snapshot.nodes.len());
+    for node in &snapshot.nodes {
+        id_map.insert(node.old_id.clone(), new_id("node"));
+    }
+    let active_leaf_node_id = source
+        .active_leaf_node_id
+        .as_deref()
+        .and_then(|old| id_map.get(old))
+        .cloned();
+
+    // Insert chat row first (clearing external_source/external_id to avoid idx_chats_external_ref).
+    tx.execute(
+        "INSERT INTO chats (
+            id, project_id, title, title_locked, pinned, archived,
+            active_branch_id, active_leaf_node_id, memory_snapshot_version,
+            memory_snapshot_json, reasoning_effort, execution_tier,
+            created_at_ms, updated_at_ms, last_message_at_ms,
+            starred, do_not_remember, external_source, external_id, metadata_json, temporary, reference_memory
+         ) VALUES (
+            ?1, ?2, ?3, ?4, 0, 0,
+            ?5, NULL, ?6,
+            ?7, ?8, ?9,
+            ?10, ?10, ?10,
+            0, ?11, NULL, NULL, ?12, ?13, ?14
+         )",
+        params![
+            new_chat_id,
+            project_id,
+            title,
+            i64::from(source.title_locked),
+            new_branch_id,
+            u64_to_i64(memory_snapshot_version),
+            memory_snapshot_json,
+            source.reasoning_effort.map(|e| e.as_str()),
+            execution_tier_to_str(source.execution_tier),
+            now_i64,
+            i64::from(do_not_remember),
+            metadata_json,
+            temporary,
+            source.reference_memory,
+        ],
+    )?;
+
+    // Copy lineage nodes with dream_state='skipped', external_id=NULL, skipping chat_turns.
+    for (idx, node) in snapshot.nodes.iter().enumerate() {
+        let new_node_id = id_map
+            .get(&node.old_id)
+            .cloned()
+            .ok_or_else(|| StorageError::InvalidArgument("fork node remap missing".into()))?;
+        let new_parent_id = node
+            .old_parent_id
+            .as_deref()
+            .and_then(|old| id_map.get(old))
+            .map(String::as_str);
+        let seq = u64_to_i64((idx as u64).saturating_add(1));
+        tx.execute(
+            "INSERT INTO chat_nodes (
+                id, chat_id, parent_id, branch_id, branch_role, visibility,
+                revert_group_id, dream_state, depth, seq, role,
+                content_text, preview_text, reasoning_text,
+                attachments_json, annotations_json, reactions_json,
+                tool_calls_json, usage_json, metadata_json, created_at_ms, external_id
+             ) VALUES (
+                ?1, ?2, ?3, ?4, 'active', 'visible',
+                NULL, 'skipped', ?5, ?6, ?7,
+                ?8, ?9, ?10,
+                ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, NULL
+             )",
+            params![
+                new_node_id,
+                new_chat_id,
+                new_parent_id,
+                new_branch_id,
+                i64::from(node.depth),
+                seq,
+                node.role.as_str(),
+                node.content_text,
+                node.preview_text,
+                node.reasoning_text,
+                node.attachments_json,
+                node.annotations_json,
+                node.reactions_json,
+                node.tool_calls_json,
+                node.usage_json,
+                node.metadata_json,
+                node.created_at_ms,
+            ],
+        )?;
+
+        if !temporary {
+            if matches!(node.role, ChatRole::User | ChatRole::Assistant) {
+                let metadata: serde_json::Value =
+                    serde_json::from_str(&node.metadata_json).unwrap_or_default();
+                let stripped = openo1_protocol::strip_timeline_notes(&node.content_text, &metadata);
+                let clean_text = openo1_openui::strip_protocol_markers(&stripped);
+                upsert_fts_document(
+                    tx,
+                    RecallEntityKind::ChatNode.as_str(),
+                    &new_node_id,
+                    &new_chat_id,
+                    node.role.as_str(),
+                    &node.preview_text,
+                    &clean_text,
+                )?;
+            }
+            if node.attachments_json.trim() != "[]"
+                && let Ok(attachments) = serde_json::from_str::<Vec<openo1_protocol::ContentItem>>(
+                    &node.attachments_json,
+                )
+            {
+                for item in &attachments {
+                    if let Some(aid) = item.artifact_id()
+                        && aid.starts_with("art_")
+                    {
+                        super::library::upsert_artifact_ref_tx(
+                            tx,
+                            aid,
+                            "chat_node",
+                            &new_node_id,
+                            now,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    if active_leaf_node_id.is_some() {
+        tx.execute(
+            "UPDATE chats SET active_leaf_node_id = ?2 WHERE id = ?1",
+            params![new_chat_id, active_leaf_node_id],
+        )?;
+    }
+
+    // Clone matching OpenUI documents (and persistent `artifact_refs` with owner_kind='openui_document').
+    for (doc, new_doc_id) in snapshot.docs.into_iter().zip(new_doc_ids) {
+        let new_node_id = doc
+            .old_node_id
+            .as_deref()
+            .and_then(|old| id_map.get(old))
+            .map(String::as_str);
+        tx.execute(
+            "INSERT INTO openui_documents (
+                doc_id, owner_kind, chat_id, branch_id, node_id, work_id,
+                title, surface, library_id, library_version,
+                source_text, state_json, saved_queries_json,
+                revision, source_revision, state_revision, archived, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, 1, 1, 0, ?13, ?13)",
+            params![
+                new_doc_id,
+                doc.owner_kind,
+                new_chat_id,
+                new_branch_id,
+                new_node_id,
+                doc.title,
+                doc.surface,
+                doc.library_id,
+                doc.library_version,
+                doc.source_text,
+                doc.state_json,
+                doc.saved_queries_json,
+                now_i64,
+            ],
+        )?;
+        if !temporary {
+            tx.execute(
+                "INSERT OR IGNORE INTO artifact_refs (artifact_id, owner_kind, owner_id, created_at_ms)
+                 SELECT artifact_id, 'openui_document', ?2, ?3
+                 FROM artifact_refs
+                 WHERE owner_kind = 'openui_document' AND owner_id = ?1",
+                params![doc.old_doc_id, new_doc_id, now_i64],
+            )?;
+        }
+    }
+
+    let chat = Chat {
+        id: new_chat_id,
+        project_id,
+        title,
+        title_locked: source.title_locked,
+        pinned: false,
+        archived: false,
+        starred: false,
+        do_not_remember,
+        temporary,
+        reference_memory: source.reference_memory,
+        active_branch_id: new_branch_id,
+        active_leaf_node_id,
+        memory_snapshot_version,
+        memory_snapshot_json,
+        reasoning_effort: source.reasoning_effort,
+        execution_tier: source.execution_tier,
+        external_source: None,
+        external_id: None,
+        metadata: source.metadata,
+        created_at_ms: now,
+        updated_at_ms: now,
+        last_message_at_ms: now,
+    };
+    Ok(chat)
+}
+
 pub(super) fn resolve_lineage_leaf(
     conn: &Connection,
     chat_id: &str,
@@ -2646,5 +3086,389 @@ mod chat_window_tests {
         assert!(!visible_segment.has_more_after);
 
         storage.shutdown().await.expect("shutdown test storage");
+    }
+
+    #[tokio::test]
+    async fn persistent_fork_clones_lineage_openui_and_refs_without_turns_or_dream() {
+        use crate::repo::openui::{OpenUiOwnerKind, OpenUiSurface, UpsertOpenUiDocument};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(crate::StorageConfig::in_dir(temp.path())).expect("open");
+        let project = storage
+            .projects()
+            .create_project(crate::CreateProject {
+                id: None,
+                name: "Fork Project".into(),
+                project_kind: Some(crate::ProjectKind::Chat),
+                instructions: String::new(),
+                description: String::new(),
+                workspace_mode: crate::WorkspaceMode::None,
+                workspace_path: None,
+                permission_tier: Some(openo1_protocol::PermissionTier::Restricted),
+                capability_policy: None,
+                pinned: false,
+            })
+            .await
+            .expect("project");
+        let source = storage
+            .chats()
+            .create_chat(CreateChat {
+                project_id: Some(project.id.clone()),
+                title: Some("Original Chat".into()),
+                external_source: Some("openai".into()),
+                external_id: Some("ext-123".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("chat");
+
+        let (blob, _) = storage
+            .settings()
+            .put_artifact_bytes(
+                b"hello fork".to_vec(),
+                crate::PutArtifactMeta {
+                    kind: "text".into(),
+                    mime_type: "text/plain".into(),
+                    original_name: Some("note.txt".into()),
+                    add_to_library: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("artifact");
+
+        let (n1, _) = storage
+            .chats()
+            .append_at_head_with_title_and_turn(
+                AppendChatNode {
+                    id: None,
+                    chat_id: source.id.clone(),
+                    parent_id: None,
+                    branch_id: Some(source.active_branch_id.clone()),
+                    role: ChatRole::User,
+                    content_text: "unique-fork-token question".into(),
+                    reasoning_text: None,
+                    attachments: vec![openo1_protocol::ContentItem::FileArtifact {
+                        artifact_id: blob.artifact_id.clone(),
+                        mime_type: "text/plain".into(),
+                        name: Some("note.txt".into()),
+                        byte_len: Some(10),
+                    }],
+                    annotations: Vec::new(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    metadata: serde_json::json!({}),
+                    dream_state: DreamState::Pending,
+                },
+                None,
+                "turn_src_1".into(),
+            )
+            .await
+            .expect("append n1");
+        let n2 = storage
+            .chats()
+            .append_node(AppendChatNode {
+                id: None,
+                chat_id: source.id.clone(),
+                parent_id: Some(n1.id.clone()),
+                branch_id: Some(source.active_branch_id.clone()),
+                role: ChatRole::Assistant,
+                content_text: "unique-fork-token answer".into(),
+                reasoning_text: Some("private thought".into()),
+                attachments: Vec::new(),
+                annotations: Vec::new(),
+                tool_calls: Vec::new(),
+                usage: None,
+                metadata: serde_json::json!({}),
+                dream_state: DreamState::Pending,
+            })
+            .await
+            .expect("append n2");
+
+        // Active-branch inline doc + ancestor-branch inline doc on active lineage
+        // + canvas doc (referencing blob) + inactive-branch doc (must NOT copy).
+        let ancestor_doc = storage
+            .openui()
+            .upsert_document(UpsertOpenUiDocument {
+                doc_id: None,
+                owner_kind: OpenUiOwnerKind::ChatNode,
+                chat_id: Some(source.id.clone()),
+                branch_id: Some("br_ancestor".into()),
+                node_id: Some(n1.id.clone()),
+                work_id: None,
+                title: "Ancestor Inline".into(),
+                surface: OpenUiSurface::Inline,
+                library_id: "openo1-core".into(),
+                library_version: "1.0.0".into(),
+                source_text: "root = Text(\"ancestor\")".into(),
+                state_json: None,
+                saved_queries_json: None,
+            })
+            .await
+            .expect("ancestor inline doc");
+        let inline_doc = storage
+            .openui()
+            .upsert_document(UpsertOpenUiDocument {
+                doc_id: None,
+                owner_kind: OpenUiOwnerKind::ChatNode,
+                chat_id: Some(source.id.clone()),
+                branch_id: Some(source.active_branch_id.clone()),
+                node_id: Some(n2.id.clone()),
+                work_id: None,
+                title: "Inline Card".into(),
+                surface: OpenUiSurface::Inline,
+                library_id: "openo1-core".into(),
+                library_version: "1.0.0".into(),
+                source_text: format!("root = Text(\"{}\")", blob.artifact_id),
+                state_json: Some(r#"{"k":1}"#.into()),
+                saved_queries_json: None,
+            })
+            .await
+            .expect("inline doc");
+        let canvas_doc = storage
+            .openui()
+            .upsert_document(UpsertOpenUiDocument {
+                doc_id: None,
+                owner_kind: OpenUiOwnerKind::ChatCanvas,
+                chat_id: Some(source.id.clone()),
+                branch_id: Some(source.active_branch_id.clone()),
+                node_id: None,
+                work_id: None,
+                title: "Canvas Doc".into(),
+                surface: OpenUiSurface::Canvas,
+                library_id: "openo1-core".into(),
+                library_version: "1.0.0".into(),
+                source_text: format!("root = Text(\"{}\")", blob.artifact_id),
+                state_json: None,
+                saved_queries_json: None,
+            })
+            .await
+            .expect("canvas doc");
+        let _other_branch_doc = storage
+            .openui()
+            .upsert_document(UpsertOpenUiDocument {
+                doc_id: None,
+                owner_kind: OpenUiOwnerKind::ChatNode,
+                chat_id: Some(source.id.clone()),
+                branch_id: Some("br_other".into()),
+                node_id: Some("node_other".into()),
+                work_id: None,
+                title: "Other Branch".into(),
+                surface: OpenUiSurface::Inline,
+                library_id: "openo1-core".into(),
+                library_version: "1.0.0".into(),
+                source_text: "root = Text(\"skip\")".into(),
+                state_json: None,
+                saved_queries_json: None,
+            })
+            .await
+            .expect("other doc");
+
+        let forked = storage.chats().fork_chat(&source.id).await.expect("fork");
+        assert_ne!(forked.id, source.id);
+        assert_ne!(forked.active_branch_id, source.active_branch_id);
+        assert_eq!(forked.project_id.as_deref(), Some(project.id.as_str()));
+        assert!(forked.external_source.is_none());
+        assert!(forked.external_id.is_none());
+        assert!(!forked.temporary);
+        assert!(forked.active_leaf_node_id.is_some());
+
+        let forked_win = storage
+            .chats()
+            .get_chat_nodes_window(&forked.id, None, None, None, 10)
+            .await
+            .expect("forked nodes");
+        assert_eq!(forked_win.nodes.len(), 2);
+        let fn1 = &forked_win.nodes[0];
+        let fn2 = &forked_win.nodes[1];
+        assert_ne!(fn1.id, n1.id);
+        assert_ne!(fn2.id, n2.id);
+        assert_eq!(fn1.parent_id, None);
+        assert_eq!(fn2.parent_id.as_deref(), Some(fn1.id.as_str()));
+        assert_eq!(fn1.branch_id, forked.active_branch_id);
+        assert_eq!(fn2.branch_id, forked.active_branch_id);
+        assert_eq!(forked.active_leaf_node_id.as_deref(), Some(fn2.id.as_str()));
+        assert_eq!(fn1.dream_state, DreamState::Skipped);
+        assert_eq!(fn2.dream_state, DreamState::Skipped);
+        assert_eq!(fn2.reasoning_text.as_deref(), Some("private thought"));
+
+        let forked_docs = storage
+            .openui()
+            .list_for_chat(&forked.id, None)
+            .await
+            .expect("forked docs");
+        assert_eq!(forked_docs.len(), 3);
+        let cloned_ancestor = forked_docs
+            .iter()
+            .find(|d| d.title == "Ancestor Inline")
+            .expect("cloned ancestor inline");
+        assert_ne!(cloned_ancestor.doc_id, ancestor_doc.doc_id);
+        assert_eq!(cloned_ancestor.branch_id.as_deref(), Some(forked.active_branch_id.as_str()));
+        assert_eq!(cloned_ancestor.node_id.as_deref(), Some(fn1.id.as_str()));
+        let cloned_inline = forked_docs
+            .iter()
+            .find(|d| d.title == "Inline Card")
+            .expect("cloned inline");
+        let cloned_canvas = forked_docs
+            .iter()
+            .find(|d| d.title == "Canvas Doc")
+            .expect("cloned canvas");
+        assert_ne!(cloned_inline.doc_id, inline_doc.doc_id);
+        assert_ne!(cloned_canvas.doc_id, canvas_doc.doc_id);
+        assert_eq!(cloned_inline.branch_id.as_deref(), Some(forked.active_branch_id.as_str()));
+        assert_eq!(cloned_inline.node_id.as_deref(), Some(fn2.id.as_str()));
+        assert_eq!(cloned_inline.state_json, r#"{"k":1}"#);
+        assert_eq!(cloned_canvas.branch_id.as_deref(), Some(forked.active_branch_id.as_str()));
+        assert_eq!(cloned_canvas.node_id, None);
+
+        let fid = forked.id.clone();
+        let fn1_id = fn1.id.clone();
+        let fn2_id = fn2.id.clone();
+        let ci_id = cloned_inline.doc_id.clone();
+        let cc_id = cloned_canvas.doc_id.clone();
+        let aid = blob.artifact_id.clone();
+        storage
+            .db()
+            .read_interactive(move |conn| {
+                let turns: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM chat_turns WHERE chat_id = ?1",
+                    [&fid],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(turns, 0, "fork must skip chat_turns");
+                let dream_q: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM chat_project_dream_progress WHERE node_id IN (?1, ?2)",
+                    params![fn1_id, fn2_id],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(dream_q, 0, "fork must not enqueue project dream progress");
+                let fts_hits: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM search_fts WHERE scope_id = ?1 AND entity_kind = 'chat_node'",
+                    [&fid],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(fts_hits, 2, "fork must populate search_fts for copied nodes");
+                let node_refs: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM artifact_refs WHERE artifact_id = ?1 AND owner_kind = 'chat_node' AND owner_id = ?2",
+                    params![aid, fn1_id],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(node_refs, 1, "fork must retain chat_node artifact_refs");
+                let doc_refs: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM artifact_refs WHERE artifact_id = ?1 AND owner_kind = 'openui_document' AND owner_id IN (?2, ?3)",
+                    params![aid, ci_id, cc_id],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(doc_refs, 2, "fork must clone openui_document artifact_refs");
+                Ok(())
+            })
+            .await
+            .expect("verify persistent fork invariants");
+
+        storage.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn temporary_fork_stays_isolated_in_memory_with_openui_docs() {
+        use crate::repo::openui::{OpenUiOwnerKind, OpenUiSurface, UpsertOpenUiDocument};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(crate::StorageConfig::in_dir(temp.path())).expect("open");
+        let source = storage
+            .chats()
+            .create_chat(CreateChat {
+                temporary: true,
+                title: Some("Tmp".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("temp chat");
+        let n1 = storage
+            .chats()
+            .append_node(AppendChatNode {
+                id: None,
+                chat_id: source.id.clone(),
+                parent_id: None,
+                branch_id: Some(source.active_branch_id.clone()),
+                role: ChatRole::User,
+                content_text: "ephemeral secret".into(),
+                reasoning_text: Some("never persisted".into()),
+                attachments: Vec::new(),
+                annotations: Vec::new(),
+                tool_calls: Vec::new(),
+                usage: None,
+                metadata: serde_json::json!({}),
+                dream_state: DreamState::Pending,
+            })
+            .await
+            .expect("append");
+        let src_doc = storage
+            .openui()
+            .upsert_document(UpsertOpenUiDocument {
+                doc_id: None,
+                owner_kind: OpenUiOwnerKind::ChatCanvas,
+                chat_id: Some(source.id.clone()),
+                branch_id: Some(source.active_branch_id.clone()),
+                node_id: None,
+                work_id: None,
+                title: "Temp Canvas".into(),
+                surface: OpenUiSurface::Canvas,
+                library_id: "openo1-core".into(),
+                library_version: "1.0.0".into(),
+                source_text: "root = Text(\"temp\")".into(),
+                state_json: None,
+                saved_queries_json: None,
+            })
+            .await
+            .expect("temp doc");
+
+        let forked = storage.chats().fork_chat(&source.id).await.expect("temp fork");
+        assert!(forked.temporary);
+        assert!(forked.id.starts_with("chat_tmp_"));
+        assert_ne!(forked.id, source.id);
+        assert!(forked.project_id.is_none());
+        assert!(forked.do_not_remember);
+
+        let win = storage
+            .chats()
+            .get_chat_nodes_window(&forked.id, None, None, None, 10)
+            .await
+            .expect("temp fork nodes");
+        assert_eq!(win.nodes.len(), 1);
+        assert_ne!(win.nodes[0].id, n1.id);
+        assert_eq!(win.nodes[0].content_text, "ephemeral secret");
+        assert_eq!(win.nodes[0].dream_state, DreamState::Skipped);
+        assert!(win.nodes[0].reasoning_text.is_none());
+
+        let docs = storage
+            .openui()
+            .list_for_chat(&forked.id, None)
+            .await
+            .expect("temp fork docs");
+        assert_eq!(docs.len(), 1);
+        assert_ne!(docs[0].doc_id, src_doc.doc_id);
+        let fetched = storage
+            .openui()
+            .get_document(&docs[0].doc_id, None)
+            .await
+            .expect("lookup temp doc by id")
+            .expect("must resolve in memory");
+        assert_eq!(fetched.chat_id.as_deref(), Some(forked.id.as_str()));
+
+        // Verify zero leakage into persistent openo1.db.
+        storage
+            .db()
+            .read_interactive(move |conn| {
+                for table in ["chats", "chat_nodes", "openui_documents"] {
+                    let count: i64 =
+                        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+                    assert_eq!(count, 0, "temporary fork leaked into disk table {table}");
+                }
+                Ok(())
+            })
+            .await
+            .expect("verify zero disk leakage");
+
+        storage.shutdown().await.expect("shutdown");
     }
 }

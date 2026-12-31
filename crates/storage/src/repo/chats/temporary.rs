@@ -201,14 +201,24 @@ impl ChatsRepo {
             .await
     }
 
-    /// Registers a temporary OpenUI document ID against its owning temporary chat.
+    /// Registers a temporary OpenUI document ID against its owning temporary chat
+    /// while that chat is still live (avoiding stale entries after concurrent delete).
     pub(crate) fn register_openui_doc(&self, doc_id: String, chat_id: String) {
-        self.db
+        let is_live = self
+            .db
             .temporary_chats
-            .openui_docs
-            .write()
+            .active
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(doc_id, chat_id);
+            .contains_key(&chat_id);
+        if is_live {
+            self.db
+                .temporary_chats
+                .openui_docs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(doc_id, chat_id);
+        }
     }
 
     /// Resolves the temporary chat owning `doc_id`, if any.

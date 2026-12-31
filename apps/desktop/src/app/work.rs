@@ -182,36 +182,21 @@ impl ActiveWorkCache {
 }
 
 pub(crate) fn summarize_tool_args(tool_name: &str, raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if !matches!(tool_name, "read_file" | "list_dir" | "grep_files" | "apply_patch") {
         return String::new();
     }
-    let extracted = serde_json::from_str::<serde_json::Value>(trimmed)
-        .ok()
-        .and_then(|val| {
-            for key in ["cmd", "command", "path", "file_path", "rel_path", "query", "url", "title"] {
-                if let Some(s) = val.get(key).and_then(serde_json::Value::as_str)
-                    && !s.trim().is_empty()
-                {
-                    return Some(s.trim().to_owned());
-                }
-            }
-            None
-        })
-        .unwrap_or_else(|| {
-            if is_shell(tool_name) || !trimmed.starts_with('{') {
-                trimmed.to_owned()
-            } else {
-                String::new()
-            }
-        });
-    let line = extracted.lines().next().unwrap_or("").trim();
-    let end = line.floor_char_boundary(line.len().min(120));
-    if end < line.len() {
-        format!("{}…", &line[..end])
-    } else {
-        line.to_owned()
-    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return String::new();
+    };
+    ["path", "file_path", "rel_path"]
+        .iter()
+        .find_map(|key| value.get(key)?.as_str())
+        .and_then(|path| path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
+        .filter(|name| !matches!(*name, "." | "..") && !name.chars().any(char::is_control))
+        .unwrap_or_default()
+        .chars()
+        .take(80)
+        .collect()
 }
 
 /// Only public completions observed for the selection. Worker call IDs can
@@ -335,6 +320,7 @@ pub struct WorkView {
     pub tool_receipts: VecDeque<WorkToolReceipt>,
     pub command_events: CommandTail,
     pub workers: BTreeMap<String, WorkerEntry>,
+    pub(crate) swarm_revision: u64,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -488,12 +474,14 @@ impl WorkView {
         self.tool_receipts.clear();
         self.command_events.clear();
         self.workers.clear();
+        self.swarm_revision = 0;
         self.dismiss_conflict();
     }
 
     /// A recovery barrier invalidates callbacks, including a pending force
     /// confirmation, even if the selected Work ID has not changed.
     pub fn invalidate_requests(&mut self) {
+        self.swarm_revision = 0;
         self.workflow = None;
         self.transcript.interrupt();
         self.pending_start = None;

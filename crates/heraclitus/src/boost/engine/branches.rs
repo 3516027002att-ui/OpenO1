@@ -2,7 +2,7 @@
 //! The graph advances only after ExecutionRound has accepted a whole batch.
 use super::*;
 use crate::boost::supervisor::WorkerStatus;
-use crate::gates::{BranchGraph, uses_pro_branches};
+use crate::gates::{BranchGraph, uses_branch_plan};
 use crate::types::{IndependentBranchSpec, WorkerReport};
 use std::collections::HashMap;
 
@@ -19,9 +19,9 @@ pub(super) fn invalidate_current_nodes(state: &SharedState, update: &mut ModuleR
 fn invalidate_nodes_matching(
     state: &SharedState,
     update: &mut ModuleResult,
-    should_invalidate: impl Fn(&PlanNode) -> bool,
+    mut should_invalidate: impl FnMut(&PlanNode) -> bool,
 ) {
-    if !uses_pro_branches(state) {
+    if !uses_branch_plan(state) {
         return;
     }
     let prefix = format!("r{}_", state.current_round);
@@ -52,13 +52,79 @@ fn invalidate_nodes_matching(
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SwarmBoundary {
+    Workers,
+    Review,
+    Delivery,
+}
+
+/// Reuse accepted work outside the affected dependency closure. A late question
+/// cannot rerun a cancelled leaf, and a new answer always needs fresh review.
+pub(super) async fn revisit(
+    team: &Arc<crate::swarm::Runtime>,
+    state: &mut SharedState,
+    rx: &mut Option<mpsc::UnboundedReceiver<WorkInjection>>,
+    boundary: SwarmBoundary,
+    seal: Option<&InjectionSeal>,
+) -> bool {
+    if let Some(rx) = rx {
+        loop {
+            while let Ok(inj) = rx.try_recv() {
+                if inj.injection_id.as_ref().is_some_and(|id| state.consumed_injection_ids.contains(id)) {
+                    continue;
+                }
+                let text = format_injection_text(&inj);
+                team.enqueue(inj.target_worker_id.as_deref(), inj.injection_id, text);
+            }
+            if boundary != SwarmBoundary::Delivery || rx.is_closed() || !team.pending().is_empty() {
+                break;
+            }
+            if let Some(seal) = seal {
+                seal(rx);
+            } else {
+                rx.close();
+            }
+            if rx.is_closed() && rx.is_empty() {
+                break;
+            }
+        }
+    }
+    let mut targets = team.followups().await;
+    let review_only = boundary != SwarmBoundary::Workers && team.pending().contains("verifier");
+    if targets.is_empty() && !review_only {
+        return false;
+    }
+    let saved = state.swarm.as_mut().expect("active Swarm");
+    if saved.followups >= state.profile.max_reorg_rounds {
+        team.fail("Swarm 多次追问后仍有未处理的新要求，已停止自动重派。".into());
+        return true;
+    }
+    if boundary == SwarmBoundary::Delivery {
+        state.current_round = state.current_round.saturating_sub(1);
+    }
+    let mut update = ModuleResult::runtime("swarm_revisit");
+    invalidate_nodes_matching(state, &mut update, |node| {
+        node.status == PlanNodeStatus::Completed
+            && crate::swarm::branch_name(&node.node_id).is_some_and(|name| targets.remove(name))
+    });
+    if !targets.is_empty() || state.apply_module_result(update).is_err() {
+        team.fail("Swarm 收件人已停止或分工已失效，未将消息转发给其他成员。".into());
+        return true;
+    }
+    state.swarm.as_mut().expect("active Swarm").followups += 1;
+    begin_execution_round(state);
+    state.round_guidance = Some("Revisit the new request or the updated prerequisite. Inspect current files first. Preserve prior work and do not repeat completed side effects. Submit a fresh report with current evidence.".into());
+    true
+}
+
 /// A new user instruction must reach an executor, even if every worker had
 /// finished just before interruption. Keep explicitly cancelled leaves out.
 pub(super) fn apply_resume_guidance(
     state: &mut SharedState,
     guidance: &str,
 ) -> Result<(), ResumeError> {
-    if !uses_pro_branches(state) || guidance.trim().is_empty() {
+    if !uses_branch_plan(state) || guidance.trim().is_empty() {
         return Ok(());
     }
     let plan = DelegationGate::evaluate(state).1;
@@ -139,8 +205,8 @@ fn matches_report(report: &WorkerReport, route: &str, node: &str, role: WorkerAr
 }
 
 pub(super) fn requires_citation_sources(state: &SharedState) -> bool {
-    state.is_boost()
-        || (uses_pro_branches(state)
+    state.is_boost() || state.is_swarm()
+        || (uses_branch_plan(state)
             && state.goal.verification_mode == VerificationMode::CitationAndEvidence)
 }
 
@@ -160,7 +226,7 @@ pub(super) fn current_reports<'a>(state: &'a SharedState, route: &str) -> Vec<&'
             .into_iter()
             .collect();
     }
-    if !uses_pro_branches(state) {
+    if !uses_branch_plan(state) {
         return state
             .reports
             .iter()
@@ -232,16 +298,21 @@ impl BranchQueue {
         }
         let map = state.problem_map.as_ref().ok_or("缺少执行计划。")?;
         let branches = &map.independent_branches;
-        if !uses_pro_branches(state) || branches.is_empty() {
+        if !uses_branch_plan(state) || branches.is_empty() {
             return Ok(None);
         }
         let mut graph = BranchGraph::checked(map)?;
-        let width = match plan {
+        let mut width = match plan {
             DelegationPlan::SingleWorker { .. } => 1,
             DelegationPlan::FanOut { max_parallel, .. } => *max_parallel,
         }
         .min(state.profile.max_parallel_workers)
         .max(1);
+        // Keep a second read-only peer ready even at cap 1. An actual model
+        // or tool step must acquire the shared gate, which a parked peer yields.
+        if state.is_swarm() && width == 1 && branches.iter().all(|b| b.archetype != WorkerArchetype::Implementer) {
+            width = 2;
+        }
         let indices: HashMap<_, _> = branches
             .iter()
             .enumerate()
@@ -294,7 +365,7 @@ impl BranchQueue {
         let branch = &state
             .problem_map
             .as_ref()
-            .expect("validated Pro plan")
+            .expect("validated branch plan")
             .independent_branches[self.indices[node]];
         dependencies(state.current_round, branch)
     }
@@ -309,7 +380,7 @@ impl BranchQueue {
         let branches = &state
             .problem_map
             .as_ref()
-            .expect("validated Pro plan")
+            .expect("validated branch plan")
             .independent_branches;
         for (index, report) in state.reports.iter().enumerate().skip(first_report) {
             if let Some(&id) = self.indices.get(&report.node_id)
@@ -360,7 +431,7 @@ pub(super) fn can_resume_synthesis(state: &SharedState) -> bool {
     let Some(previous) = state.current_round.checked_sub(1) else {
         return false;
     };
-    if !uses_pro_branches(state)
+    if !uses_branch_plan(state)
         || state.round_guidance.is_some()
         || !matches!(
             state.phase,
@@ -568,7 +639,7 @@ impl<F: Fn(EventMsg)> merge::ExecutionRound<'_, F> {
             if self.cancel.is_cancelled() {
                 return Err(TurnAbortReason::Interrupted.into());
             }
-            if uses_pro_branches(self.state) || self.state.is_boost() {
+            if uses_branch_plan(self.state) || self.state.is_boost() {
                 self.state.budget.elapsed_wall_ms = self
                     .state
                     .budget
@@ -588,7 +659,7 @@ impl<F: Fn(EventMsg)> merge::ExecutionRound<'_, F> {
                 }
                 queue.graph.ready().take(queue.width).collect::<Vec<_>>()
             } else {
-                if uses_pro_branches(self.state)
+                if uses_branch_plan(self.state)
                     && has_single_completion(self.state, plan, self.state.current_round)
                 {
                     return Ok(());
@@ -627,6 +698,10 @@ impl<F: Fn(EventMsg)> merge::ExecutionRound<'_, F> {
                             .is_some_and(|snapshot| snapshot.status == WorkerStatus::Cancelled)
                     })
                     .map_err(|failure| self.stop_batch(failure))?;
+                if let Some(team) = &self.supervisor.swarm {
+                    team.accept(&self.state.reports[first_report..]).await
+                        .map_err(|error| self.stop_batch((TurnAbortReason::Error, error)))?;
+                }
             } else if self.state.is_boost() {
                 let report = self.state.reports.get(first_report).ok_or_else(|| {
                     self.stop_batch((
@@ -638,7 +713,7 @@ impl<F: Fn(EventMsg)> merge::ExecutionRound<'_, F> {
                     session.report_id = Some(report.report_id.clone());
                     session.gaps.clone_from(&report.remaining_gaps);
                 }
-            } else if !uses_pro_branches(self.state) {
+            } else if !uses_branch_plan(self.state) {
                 return Ok(());
             }
             let (wf_u, wf_c) = self.supervisor.take_workflow_usage();

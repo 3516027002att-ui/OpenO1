@@ -3,6 +3,9 @@
 
 pub(super) mod drafts;
 pub(super) mod conversation;
+pub(super) mod swarm;
+#[cfg(all(test, debug_assertions))]
+mod layout_tests;
 mod model;
 pub(super) mod permissions;
 mod route;
@@ -21,6 +24,7 @@ use crate::ui::{Root, adapter, icons, models_view, motion, shell, tokens, widget
 use crate::ui::slash::{self, Field};
 
 const PROJECT: &str = "work-project";
+const TITLE: &str = "new-work-title";
 const TIER: &str = "work-tier";
 pub(super) const PROMPT: &str = "new-work-prompt";
 
@@ -34,12 +38,34 @@ enum Menu {
     Effort,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Scope {
+    daemon: u64,
+    stream: u64,
+    resync: u64,
+    selection: u64,
+}
+
+impl Scope {
+    fn current(root: &Root) -> Self {
+        let app = &root.app;
+        Self {
+            daemon: app.conn.daemon_generation,
+            stream: app.conn.stream_generation,
+            resync: app.conn.resync_generation,
+            selection: app.works.selection_generation(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WorkUi {
     pub(in crate::ui) conversation: bool,
     history: conversation::History,
+    swarm: swarm::SwarmUi,
     drafts: drafts::Drafts,
     menu: Option<Menu>,
+    naming: bool,
     permission_menu: Option<permissions::LiveMenu>,
     permission_choice: u64,
     // Temporary overrides exist only when Settings specifies a fixed default.
@@ -55,6 +81,7 @@ pub struct WorkUi {
     pub(crate) worker_selection: Option<u64>,
     pub(crate) list_for: Option<u64>,
     pub(crate) files_for: Option<u64>,
+    pub(in crate::ui) drop_for: Option<u64>,
     pub(crate) cancel_for: Option<u64>,
     pub(crate) progress_for: Option<u64>,
     pub(crate) meta_for: Option<u64>,
@@ -63,6 +90,7 @@ pub struct WorkUi {
 impl WorkUi {
     pub(crate) fn reset_choices(&mut self) {
         self.menu = None;
+        self.naming = false;
         self.tier_override = None;
         self.permission_override = None;
         self.boost_route = None;
@@ -135,6 +163,10 @@ pub(super) fn status_color(status: WorkStatus) -> Color {
 pub(super) fn phase_label(phase: &str) -> &str {
     match phase {
         "intake" => "接收",
+        "queued" => "排队中",
+        "resuming" => "恢复",
+        "goal_blocked" => "等待补充信息",
+        "goal_stalled" => "进展暂停",
         "planning" | "plan" | "decomposition" => "规划",
         "delegation" => "分派任务",
         "running" | "executing" | "execute" | "execution" | "fast_path" => "执行",
@@ -151,6 +183,7 @@ pub(super) fn phase_label(phase: &str) -> &str {
         "finalizing" | "finalize" => "收尾",
         "workspace_review_required" => "工作区待核对",
         "rollback_review_required" => "回滚后待核对",
+        other if other.is_ascii() && !other.contains(' ') => "",
         other => other,
     }
 }
@@ -216,7 +249,21 @@ pub(super) fn tier_name(tier: Tier) -> &'static str {
         Tier::Standard => "Standard",
         Tier::Boost => "Boost",
         Tier::Workflow => "Dynamic Workflow",
+        Tier::Swarm => "Swarm",
         Tier::Pro => "Pro",
+    }
+}
+
+fn tier_issue(root: &Root) -> Option<&'static str> {
+    let health = root.app.health.as_ref();
+    match launch(root).tier {
+        Tier::Swarm if health.is_none_or(|h| !h.work_swarm) => {
+            Some("请更新本机服务后再使用 Swarm 团队协作。")
+        }
+        Tier::Workflow if health.is_none_or(|h| !h.work_dynamic_workflow) => {
+            Some("请更新本机服务后再使用 Dynamic Workflow 模式。")
+        }
+        _ => None,
     }
 }
 
@@ -326,6 +373,7 @@ pub(crate) fn same_draft(root: &Root, req: &StartWorkRequest) -> bool {
 pub(crate) fn accepts_request(root: &Root, req: &StartWorkRequest) -> bool {
     has_instruction(root)
         && same_draft(root, req)
+        && tier_issue(root).is_none()
         && permissions::issue(root).is_none()
         && parent_node(root).is_ok_and(|node| node == req.parent_node_id.as_deref())
         && (req.boost_route.is_none() || (route::available(root) && req.workflow_json.is_none()))
@@ -395,6 +443,7 @@ fn can_submit(root: &Root) -> bool {
         && !root.ui.launch_notes.values().any(rune::TextEdit::is_composing)
         && has_instruction(root)
         && root.app.models.submission_blocker().is_none()
+        && tier_issue(root).is_none()
         && permissions::issue(root).is_none()
         && model::issue(root).is_none()
 }
@@ -632,7 +681,7 @@ fn popup(root: &Root, menu: Menu) -> El {
         .anchored_in("work-home")
         .w(width)
         .min_h(0.0)
-        .max_h(if matches!(menu, Menu::Model | Menu::Effort) {
+        .max_h(if matches!(menu, Menu::Model | Menu::Effort | Menu::Tier) {
             308.0
         } else {
             236.0
@@ -674,11 +723,12 @@ fn tier_details(tier: Tier) -> (&'static str, &'static str, &'static str) {
         Tier::Standard => ("work-tier-standard", "tier-one", "普通任务"),
         Tier::Boost => ("work-tier-boost", "tier-two", "兼顾预算和质量"),
         Tier::Workflow => ("work-tier-workflow", "branch", "脚本编排多代理并发"),
+        Tier::Swarm => ("work-tier-swarm", "swarm", "团队分工，交叉核验"),
         Tier::Pro => ("work-tier-pro", "tier-three", "已锁定"),
     }
 }
 
-fn tier_button(root: &Root, width: f32) -> El {
+fn tier_button(root: &Root) -> El {
     let t = tokens::tokens();
     let selected = mode(root);
     let controls = match root.ui.workspace.menu {
@@ -693,10 +743,6 @@ fn tier_button(root: &Root, width: f32) -> El {
         || name.to_owned(),
         |r| format!("{name} · {}", route::brief(r)),
     );
-    let label = match route {
-        Some(r) if width < route::FULL_WIDTH => route::brief(r),
-        _ => &title,
-    };
     let mut button = row()
         .key(TIER)
         .role("button")
@@ -726,7 +772,7 @@ fn tier_button(root: &Root, width: f32) -> El {
             },
         ))
         .child(
-            text(label)
+            text(&title)
                 .font(TextStyle::new(13.0, 450.0).lh(18.0))
                 .color(t.text_secondary)
                 .min_w(0.0)
@@ -744,7 +790,7 @@ fn tier_button(root: &Root, width: f32) -> El {
 
 fn tier_options(root: &Root, mut list: El) -> El {
     let t = tokens::tokens();
-    for (index, tier) in [Tier::Standard, Tier::Boost, Tier::Workflow, Tier::Pro]
+    for (index, tier) in [Tier::Standard, Tier::Boost, Tier::Workflow, Tier::Swarm, Tier::Pro]
         .into_iter()
         .enumerate()
     {
@@ -837,35 +883,21 @@ fn tier_options(root: &Root, mut list: El) -> El {
 
 fn writing_area(root: &Root, width: f32) -> El {
     let compact = width < 528.0;
-    let inset = if compact { tokens::S2 } else { tokens::S4 };
+    let inset = tokens::writing_gutter(width);
     let t = tokens::tokens();
-    let title = text_input(
-        &root.ui.new_work_title,
-        TextStyle::new(17.0, 500.0).lh(25.0),
-    )
-    .key("new-work-title")
-    .single_line()
-    .label("任务名称，选填")
-    .placeholder("任务名称（选填）", t.text_tertiary)
-    .w_full()
-    .h(30.0)
-    .color(t.text)
-    .no_focus_ring()
-    .on_edit(|root: &mut Root| &mut root.ui.new_work_title)
-    .on_submit(|_: &mut Root, tx: &mut rune::Tx| tx.focus(PROMPT, false));
-    let prompt = text_input(
-        &root.ui.new_work_prompt,
-        TextStyle::new(15.0, 400.0).lh(24.0),
-    )
-    .label(crate::ui::composer::input_label(root, "任务指令", "启动任务"))
-    .return_inserts_newline(root.app.prefs.display.send_key.enter_newline())
-    .w_full()
-    .min_w(0.0)
-    .placeholder("描述要完成的事，以及你希望拿到的结果…", t.text_tertiary)
-    .color(t.text)
-    .no_focus_ring()
-    .on_edit(|root: &mut Root| &mut root.ui.new_work_prompt)
-    .on_submit(|root: &mut Root, _| submit(root));
+    let style = TextStyle::new(15.0, 400.0).lh(24.0);
+    let lines = if compact { 3 } else { 4 };
+    let prompt = text_input(&root.ui.new_work_prompt, style)
+        .min_h(lines as f32 * style.line_px())
+        .label(crate::ui::composer::input_label(root, "任务指令", "启动任务"))
+        .return_inserts_newline(root.app.prefs.display.send_key.enter_newline())
+        .w_full()
+        .min_w(0.0)
+        .color(t.text)
+        .caret_blink(false)
+        .no_focus_ring()
+        .on_edit(|root: &mut Root| &mut root.ui.new_work_prompt)
+        .on_submit(|root: &mut Root, _| submit(root));
     let prompt = Field::Launch.bind(root, prompt);
     let mut paper = col()
         .key("new-work-form")
@@ -885,11 +917,9 @@ fn writing_area(root: &Root, width: f32) -> El {
                 .w_full()
                 .min_w(0.0)
                 .px(5.0)
-                .gap(9.0)
-                .child(title)
                 .child(Field::Launch.with_badge(
                     root,
-                    auto_grow(prompt, if compact { 3 } else { 4 }, 8).key("task-viewport"),
+                    auto_grow(prompt, lines, 8).key("task-viewport"),
                 )),
         );
     if let Some(status) = crate::ui::editor::receiving(root) {
@@ -920,7 +950,7 @@ fn writing_area(root: &Root, width: f32) -> El {
         paper = paper.child(review.key("work-start-review").px(6.0));
     }
     if online(root)
-        && let Some(reason) = permissions::issue(root).or_else(|| model::issue(root))
+        && let Some(reason) = tier_issue(root).or_else(|| permissions::issue(root)).or_else(|| model::issue(root))
     {
         paper = paper.child(
             widgets::caption(reason)
@@ -960,7 +990,7 @@ fn footer(root: &Root, width: f32) -> El {
             .px(12.0)
             .gap(6.0)
             .items_center()
-            .radius(11.0)
+            .radius(tokens::RADIUS_MD)
             .focus_ring(2.0, 2.0, t.iris_b)
             .fill(if enabled {
                 t.accent_text
@@ -981,7 +1011,6 @@ fn footer(root: &Root, width: f32) -> El {
         }
     };
     let controls = row()
-        .key("work-launch")
         .w_full()
         .min_w(0.0)
         .h(34.0)
@@ -992,28 +1021,114 @@ fn footer(root: &Root, width: f32) -> El {
                 .key("work-attach")
                 .on_press(crate::ui::editor::choose_work_files),
         );
-    let (controls, extra) = if launch(root).planning {
-        let label = widgets::caption("Standard · 只读")
+    let launch = launch(root);
+    let (controls, access, tier_width, access_width) = if launch.planning {
+        let access = widgets::caption("Standard · 只读")
             .key("work-plan-mode")
             .role("status")
             .label("本次规划使用 Standard，只读")
             .help("移除 /plan 后恢复原来的档位和权限")
             .color(t.text_secondary)
             .px(6.0);
-        (controls.child(label), 0.0)
+        (controls, access, 0.0, 114.0)
     } else {
+        let tier_width = match (launch.tier, launch.route) {
+            (Tier::Workflow, _) => 176.0,
+            (Tier::Boost, Some(_)) => 152.0,
+            _ => 108.0,
+        };
         (
-            controls.child(tier_button(root, width)).child(permissions::trigger(root, width)),
-            route::extra_width(root, width) + permissions::extra_width(width),
+            controls.child(tier_button(root)),
+            permissions::trigger(root),
+            tier_width,
+            permissions::TRIGGER_WIDTH,
         )
     };
-    model::controls(root, controls, width - 32.0 - extra)
-    .child(el().grow(1.0))
-    .child(action)
+    let row_space = width - 32.0 - tier_width;
+    let model_space = row_space - access_width - 118.0;
+    if model_space < model::MIN_CONTROLS_W {
+        return col()
+            .key("work-launch")
+            .w_full()
+            .gap(4.0)
+            .child(model::controls(root, controls, row_space))
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .child(access)
+                    .child(el().grow(1.0))
+                    .child(action),
+            );
+    }
+    model::controls(root, controls.key("work-launch").child(access), model_space)
+        .child(el().grow(1.0))
+        .child(action)
+}
+
+fn task_name_control(root: &Root) -> El {
+    let t = tokens::tokens();
+    let title = &root.ui.new_work_title;
+    let style = TextStyle::new(14.0, 450.0).lh(20.0);
+    if root.ui.workspace.naming {
+        return text_input(title, style)
+            .key(TITLE)
+            .single_line()
+            .label("任务名称，选填")
+            .min_w(0.0)
+            .grow(1.0)
+            .h(30.0)
+            .px(6.0)
+            .py(5.0)
+            .radius(tokens::RADIUS_SM)
+            .color(t.text)
+            .fill(t.card)
+            .focus_ring(1.0, 0.0, t.iris_b)
+            .caret_blink(false)
+            .on_edit(|root: &mut Root| &mut root.ui.new_work_title)
+            .on_focus_change(|root: &mut Root, focused, _| root.ui.workspace.naming = focused)
+            .on_submit(|_: &mut Root, tx: &mut rune::Tx| tx.focus(PROMPT, false));
+    }
+
+    let name = title.text.trim();
+    let control = if name.is_empty() {
+        icons::control("pencil", "为任务命名", true)
+    } else {
+        row()
+            .role("button")
+            .label(format!("编辑任务名称，{name}"))
+            .focusable(true)
+            .items_center()
+            .min_w(0.0)
+            .grow(1.0)
+            .h(30.0)
+            .px(6.0)
+            .gap(10.0)
+            .radius(tokens::RADIUS_SM)
+            .hover(t.press_overlay)
+            .child(
+                text(name)
+                    .key("work-name-text")
+                    .font(style)
+                    .color(t.text)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate_middle_with(rune::MiddleTruncate::tail(4))
+                    .help_when_truncated(name),
+            )
+            .child(icons::icon("pencil", 16.0, t.text))
+    };
+    control
+        .key("work-name")
+        .press_on_return()
+        .on_press(|root: &mut Root, tx: &mut rune::Tx| {
+            root.ui.workspace.naming = true;
+            tx.focus_when_shown(TITLE, false);
+        })
 }
 
 fn heading(root: &Root, width: f32) -> El {
-    let t = tokens::tokens();
     let chat_name;
     let project = if shell::restoring_chat(root) {
         "正在恢复会话…"
@@ -1029,21 +1144,16 @@ fn heading(root: &Root, width: f32) -> El {
     } else {
         "独立任务"
     };
-    row()
+    let mut bar = row()
         .key("work-heading")
         .w_full()
+        .min_w(0.0)
         .items_center()
-        .gap(8.0)
-        .child(
-            text("新建任务")
-                .font(crate::ui::kit::serif(
-                    if width < 480.0 { 25.0 } else { 30.0 },
-                    42.0,
-                    550.0,
-                ))
-                .color(t.text),
-        )
-        .child(el().grow(1.0))
+        .gap(6.0);
+    if !root.ui.workspace.naming && root.ui.new_work_title.text.trim().is_empty() {
+        bar = bar.child(el().key("work-heading-space").grow(1.0));
+    }
+    bar.child(task_name_control(root))
         .child(project_button(root, project, (width * 0.48).min(300.0)))
 }
 
@@ -1116,11 +1226,7 @@ fn work_row(root: &Root, work: &WorkRecord) -> El {
             {
                 root.ui.workspace.list_for = None;
                 root.ui.workspace.menu = None;
-                if in_conversation(root) {
-                    shell::open_work(root, &id);
-                } else {
-                    shell::open_work_in_panel(root, &id);
-                }
+                shell::open_work(root, &id);
             }
         })
 }
@@ -1266,15 +1372,21 @@ pub(super) fn work_conversation_visible(root: &Root) -> bool {
     in_conversation(root) || in_panel_conversation(root)
 }
 
-/// When the right-panel Work tab is visible and exactly one Work exists in
-/// scope, automatically select it so the user enters its conversation directly.
+pub(super) fn steering_visible(root: &Root) -> bool {
+    in_panel_conversation(root) || inline_steering(root)
+}
+
 pub(in crate::ui) fn sync_panel_selection(root: &mut Root) -> bool {
-    if in_conversation(root)
+    if !online(root)
+        || in_conversation(root)
         || root.app.prefs.right_collapsed
         || root.app.nav.right_tab != crate::app::RightTab::Work
         || root.ui.workspace.list_for == Some(root.app.works.selection_generation())
         || root.app.works.selected.is_some()
+        || root.app.works.loading
+        || root.app.works.error.is_some()
         || root.app.works.next_after_id.is_some()
+        || root.app.works.detail_loading
         || root.app.works.detail_failed
         || root.app.works.detail_too_large.is_some()
     {
@@ -1283,7 +1395,7 @@ pub(in crate::ui) fn sync_panel_selection(root: &mut Root) -> bool {
     let single = {
         let mut iter = visible_panel_work_iter(root);
         match (iter.next(), iter.next()) {
-            (Some(only), None) if !only.compact => Some(only.id.clone()),
+            (Some(only), None) => Some(only.id.clone()),
             _ => None,
         }
     };
@@ -1295,13 +1407,13 @@ pub(in crate::ui) fn sync_panel_selection(root: &mut Root) -> bool {
 }
 
 pub(super) fn pending_approval<'a>(root: &'a Root, work: &WorkRecord) -> Option<&'a crate::api::dto::PendingApprovalView> {
-    if !matches!(work.status, WorkStatus::Queued | WorkStatus::Running | WorkStatus::WaitingApproval) {
-        return None;
-    }
-    root.app.visible_approvals().iter().find(|item| {
-        item.work_id.as_ref() == Some(&work.id)
-            && item.chat_id.as_ref().is_none_or(|id| Some(id) == work.parent_chat_id.as_ref())
-    })
+    root.app.visible_approvals().iter().find(|item| approval_for(work, item))
+}
+
+fn approval_for(work: &WorkRecord, item: &crate::api::dto::PendingApprovalView) -> bool {
+    matches!(work.status, WorkStatus::Queued | WorkStatus::Running | WorkStatus::WaitingApproval)
+        && item.work_id.as_ref() == Some(&work.id)
+        && item.chat_id.as_ref().is_none_or(|id| Some(id) == work.parent_chat_id.as_ref())
 }
 
 pub(super) fn inline_steering(root: &Root) -> bool {
@@ -1318,8 +1430,7 @@ pub fn view(root: &Root, width: f32, height: f32) -> El {
         return conversation::view(root, width, height);
     }
     let t = tokens::tokens();
-    let pad = if width < 600.0 { 20.0 } else { 36.0 };
-    let measure = (width - 2.0 * pad).min(tokens::WRITING_W);
+    let measure = tokens::writing_width(width);
     let compact = measure < 528.0;
     let showing_list = !root.app.prefs.right_collapsed
         && root.app.nav.right_tab == crate::app::RightTab::Work
@@ -1328,8 +1439,7 @@ pub fn view(root: &Root, width: f32, height: f32) -> El {
             || root.ui.workspace.list_for == Some(root.app.works.selection_generation()));
     let mut body = col()
         .key("work-home-column")
-        .w_full()
-        .max_w(tokens::WRITING_W)
+        .w(measure)
         .pt(if height < 710.0 || compact {
             24.0
         } else {
@@ -1342,10 +1452,17 @@ pub fn view(root: &Root, width: f32, height: f32) -> El {
         body = body.child(
             col().w_full().gap(8.0)
                 .child(text(format!("补充指令 · {which}")).font(tokens::section()).color(t.text).truncate())
-                .child(crate::ui::right_panel::injection::view(root,work,root.app.works.selection_generation(),360.0))
+                .child(crate::ui::right_panel::injection::view(root, work, root.app.works.selection_generation(), measure))
         );
     }
-    body = body.child(heading(root, measure)).child(writing_area(root, measure));
+    body = body.child(
+        col()
+            .key("work-composer")
+            .w_full()
+            .gap(8.0)
+            .child(heading(root, measure))
+            .child(writing_area(root, measure)),
+    );
     let has_context = (!root.app.nav.temporary && root.app.chat.chat_id.is_some())
         || root.app.nav.work_project_id.is_some();
     let has_results = !root.app.visible_works().is_empty() || root.app.works.error.is_some();
@@ -1388,7 +1505,6 @@ pub fn view(root: &Root, width: f32, height: f32) -> El {
         .min_h(0.0)
         .grow(1.0)
         .items_center()
-        .px(pad)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
@@ -1449,6 +1565,7 @@ mod tests {
         }]);
         for (tier, effective, route) in [
             (Tier::Boost, Tier::Boost, Some(BoostRoute::Investigator)),
+            (Tier::Swarm, Tier::Swarm, None),
             (Tier::Pro, Tier::Standard, None),
         ] {
             root.app.prefs.display.work_execution_tier = tier;
@@ -1481,6 +1598,11 @@ mod tests {
                 assert!(same_draft(&root, &ordinary));
                 assert!(!same_draft(&root, &plan));
                 assert_eq!(ordinary.execution_tier, Some(effective));
+                if tier == Tier::Swarm && body == "整理变更" {
+                    assert!(!accepts_request(&root, &ordinary));
+                    root.app.health.as_mut().unwrap().work_swarm = true;
+                    assert!(accepts_request(&root, &ordinary));
+                }
                 let mut locked = ordinary.clone();
                 locked.execution_tier = Some(Tier::Pro);
                 assert!(!accepts_request(&root, &locked));

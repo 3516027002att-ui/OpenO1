@@ -4,6 +4,7 @@ use axum::Json;
 use axum::extract::State;
 use openo1_storage::ModelProviderKind;
 use openo1_storage::UpsertModelBinding;
+use openo1_storage::UpsertModelProfile;
 use openo1_storage::UpsertModelProvider;
 use serde::Deserialize;
 use serde_json::Value;
@@ -36,10 +37,12 @@ pub async fn get_health(State(state): State<DaemonState>) -> ApiResult<Json<Valu
         "chat_annotation_snapshots": true,
         "chat_typing_lease": true,
         "chat_interrupt_turn_id": true,
+        "chat_cancel_work_ids": true,
         "chat_branch_notifications": true,
         "temporary_chat_in_memory": true,
         "chat_compact": true,
         "work_dynamic_workflow": true,
+        "work_swarm": true,
         "artifact_library": true,
         "library_v2": true,
         "openui_v1": true,
@@ -149,6 +152,41 @@ pub async fn delete_model_provider(
     Ok(Json(json!({ "deleted": true, "id": id })))
 }
 
+/// `PUT /v1/models/providers/{id}/models/{model_id}`
+pub async fn upsert_model_profile(
+    State(state): State<DaemonState>,
+    ApiPath((provider_id, model_id)): ApiPath<(String, String)>,
+    ApiJson(input): ApiJson<UpsertModelProfile>,
+) -> ApiResult<Json<Value>> {
+    let profile = state
+        .runtime
+        .upsert_model_profile(&provider_id, &model_id, input)
+        .await?;
+    Ok(Json(json!({ "profile": profile })))
+}
+
+/// `DELETE /v1/models/providers/{id}/models/{model_id}`
+pub async fn delete_model_profile(
+    State(state): State<DaemonState>,
+    ApiPath((provider_id, model_id)): ApiPath<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let deleted = state
+        .runtime
+        .delete_model_profile(&provider_id, &model_id)
+        .await?;
+    if !deleted {
+        return Err(ApiError::not_found(
+            "model_profile",
+            format!("{provider_id}:{model_id}"),
+        ));
+    }
+    Ok(Json(json!({
+        "deleted": true,
+        "provider_id": provider_id,
+        "model_id": model_id,
+    })))
+}
+
 /// `POST /v1/models/providers/{id}/test`
 pub async fn test_model_provider(
     State(state): State<DaemonState>,
@@ -165,7 +203,8 @@ pub async fn test_model_provider(
 /// `GET /v1/models/bindings`
 pub async fn list_model_bindings(State(state): State<DaemonState>) -> ApiResult<Json<Value>> {
     let bindings = state.runtime.list_model_bindings().await?;
-    Ok(Json(json!({ "bindings": bindings })))
+    let resolved = state.runtime.resolved_model_bindings().await;
+    Ok(Json(json!({ "bindings": bindings, "resolved": resolved })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -185,7 +224,8 @@ pub async fn put_model_bindings(
         PutBindingsPayload::Single(one) => vec![one],
     };
     let bindings = state.runtime.put_model_bindings(list).await?;
-    Ok(Json(json!({ "bindings": bindings })))
+    let resolved = state.runtime.resolved_model_bindings().await;
+    Ok(Json(json!({ "bindings": bindings, "resolved": resolved })))
 }
 
 /// `DELETE /v1/models/bindings/{role}`
@@ -203,7 +243,8 @@ pub async fn delete_model_binding(
         return Err(ApiError::not_found("model_binding", role));
     }
     state.runtime.model_pool().reload().await?;
-    Ok(Json(json!({ "deleted": true, "role": role })))
+    let resolved = state.runtime.resolved_model_bindings().await;
+    Ok(Json(json!({ "deleted": true, "role": role, "resolved": resolved })))
 }
 
 #[cfg(test)]
@@ -282,6 +323,73 @@ mod tests {
             openo1_heraclitus::dynamic_workflow::default_max_concurrent_agents()
         );
 
+        runtime.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn model_profile_routes_handle_slash_ids_and_mask_secrets() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let runtime = openo1_runtime::OpenO1Runtime::open_in_dir(home.path()).await?;
+        let security = crate::security::SecurityConfig::new("test-token", 0, vec![]);
+        let state = crate::DaemonState::new(runtime.clone(), security, 0, CancellationToken::new());
+        let app = crate::build_router(state);
+
+        let provider = runtime
+            .storage()
+            .settings()
+            .upsert_model_provider(serde_json::from_value(json!({
+                "name": "openrouter",
+                "dialect": "open_ai_compatible",
+                "base_url": "https://openrouter.ai/api/v1",
+                "models": ["deepseek/deepseek-v4"]
+            }))?)
+            .await?;
+        let uri = format!(
+            "/v1/models/providers/{}/models/deepseek%2Fdeepseek-v4",
+            provider.id
+        );
+        let put_req = Request::builder()
+            .method(Method::PUT)
+            .uri(&uri)
+            .header(header::HOST, "localhost")
+            .header(header::ORIGIN, "http://localhost")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "override_api_key": "sk-super-secret-value-42",
+                    "supports_vision": true,
+                    "reasoning_replay_mode": "tool_history"
+                })
+                .to_string(),
+            ))?;
+        let put_res = app.clone().oneshot(put_req).await?;
+        assert_eq!(put_res.status(), StatusCode::OK);
+        let raw = String::from_utf8(to_bytes(put_res.into_body(), 16384).await?.to_vec())?;
+        assert!(!raw.contains("sk-super-secret-value-42"), "secret must never be echoed");
+        let parsed: Value = serde_json::from_str(&raw)?;
+        assert_eq!(parsed["profile"]["model_id"], "deepseek/deepseek-v4");
+        assert_eq!(parsed["profile"]["has_override_api_key"], true);
+        assert_eq!(parsed["profile"]["reasoning_replay_mode"], "tool_history");
+
+        let del_req = Request::builder()
+            .method(Method::DELETE)
+            .uri(&uri)
+            .header(header::HOST, "localhost")
+            .header(header::ORIGIN, "http://localhost")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())?;
+        let del_res = app.clone().oneshot(del_req).await?;
+        assert_eq!(del_res.status(), StatusCode::OK);
+        assert!(
+            runtime
+                .storage()
+                .settings()
+                .get_model_profile(&provider.id, "deepseek/deepseek-v4")
+                .await?
+                .is_none()
+        );
         runtime.shutdown().await?;
         Ok(())
     }

@@ -269,7 +269,7 @@ fn build_tree(root: &Root, width: f32) -> El {
         .label(tokens::body(), t.text_secondary, t.accent_text)
         .chevron_colors(t.text_tertiary, t.accent_text)
         .hover(t.press_overlay)
-        .radius(7.0)
+        .radius(tokens::RADIUS_SM)
         .gap(5.0);
     style.row_height = 30.0;
     style.indent = if width < 360.0 { 10.0 } else { 14.0 };

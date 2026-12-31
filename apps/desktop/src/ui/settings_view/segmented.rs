@@ -128,6 +128,6 @@ impl Preference {
                 .on_press(move |root: &mut Root| self.apply(root, index == 1));
             group = group.child(control);
         }
-        setting(label, None, group)
+        setting(label, group, false)
     }
 }
