@@ -240,7 +240,7 @@ fn inspector_profiles_preserve_text_and_manual_widths_across_tabs_and_restart() 
             inside(&rt, "panel-swap", "chrome");
             let swap_r = rect(&rt, "panel-swap");
             let panel_r = rect(&rt, "stage-panel");
-            assert!(swap_r[0] + swap_r[2] <= panel_r[0] + 0.5, "panel-swap must sit left of stage-panel");
+            assert!(panel_r[0] + panel_r[2] <= swap_r[0] + 0.5, "panel-swap must sit right of stage-panel");
             assert!(rt.overflow_warnings().is_empty(), "{tab}: {:?}", rt.overflow_warnings());
         }
         rt.update(|root, _| {
@@ -379,8 +379,8 @@ fn opening_workspace_never_swaps_chat_and_sidebar_collapse_hides_toggle_into_log
             reachable(&rt, "panel-swap");
             inside(&rt, "panel-swap", "chrome");
             assert!(
-                rect(&rt, "panel-swap")[0] + rect(&rt, "panel-swap")[2] <= rect(&rt, "stage-panel")[0] + 0.5,
-                "panel-swap must stay left of stage-panel at {width}@{scale}"
+                rect(&rt, "stage-panel")[0] + rect(&rt, "stage-panel")[2] <= rect(&rt, "panel-swap")[0] + 0.5,
+                "panel-swap must stay right of stage-panel at {width}@{scale}"
             );
             if rt.presented("sidebar").is_none() && rt.presented("sidebar-rail").is_none() {
                 let logo_r = rect(&rt, "sidebar-expand-logo");
@@ -1619,10 +1619,10 @@ fn panel_swap_stays_beside_stage_panel_toggles_without_expanding_and_disables_wh
         let mut rt = Runtime::new(root, view, tokens::WINDOW_SIZE, Env::new(false, 1.0));
         settle(&mut rt);
 
-        // Visible immediately left of stage-panel even while panel is closed.
+        // Visible immediately right of stage-panel even while panel is closed.
         reachable(&rt, "panel-swap");
         inside(&rt, "panel-swap", "chrome");
-        assert!(rect(&rt, "panel-swap")[0] + rect(&rt, "panel-swap")[2] <= rect(&rt, "stage-panel")[0] + 0.5);
+        assert!(rect(&rt, "stage-panel")[0] + rect(&rt, "stage-panel")[2] <= rect(&rt, "panel-swap")[0] + 0.5);
         assert!(rt.presented("right-header").is_none());
 
         // Clicking swap while closed toggles preference and collapses sidebar WITHOUT opening panel.

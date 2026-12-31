@@ -356,9 +356,9 @@ pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) ->
         );
     }
     let (left, right) = if panel_on_left {
-        (left.child(swap).child(panel), right)
+        (left.child(panel).child(swap), right)
     } else {
-        (left, right.child(swap).child(panel))
+        (left, right.child(panel).child(swap))
     };
     let nav = row()
         .key("stage-header")
