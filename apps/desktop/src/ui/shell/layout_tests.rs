@@ -1637,6 +1637,43 @@ fn panel_swap_stays_beside_stage_panel_toggles_without_expanding_and_disables_wh
         settle(&mut rt);
         assert!(rt.presented("panel-swap").is_some());
         disabled_button(&rt, "panel-swap", "窗口较窄时无法切换工作面板位置");
+
+        // Clicking swap with an open panel (including wide Workspace) must NEVER move or bounce panel-swap.
+        let mut insets = rune::ChromeInsets::default();
+        insets.trailing = 138.0;
+        insets.height = 52.0;
+        rt.set_chrome_insets(insets);
+        for (width, tab) in [
+            (1280.0, RightTab::Work),
+            (1280.0, RightTab::Editor),
+            (1080.0, RightTab::Editor),
+            (1000.0, RightTab::Work),
+        ] {
+            rt.update(|root, _| {
+                root.app.prefs.right_collapsed = false;
+                root.app.prefs.sidebar_collapsed = false;
+                root.app.prefs.display.panel_swapped = false;
+                root.app.nav.right_tab = tab;
+            });
+            rt.set_viewport((width, 760.0), 1.0);
+            settle(&mut rt);
+            let before = rect(&rt, "panel-swap");
+            rt.click("panel-swap");
+            for frame in 0..20 {
+                rt.frame(1.0 / 60.0);
+                let now = rect(&rt, "panel-swap");
+                assert!(
+                    (now[0] - before[0]).abs() <= 0.5 && (now[1] - before[1]).abs() <= 0.5,
+                    "panel-swap moved at {width} {tab:?} frame {frame}: before={before:?} now={now:?}"
+                );
+            }
+            settle(&mut rt);
+            let after = rect(&rt, "panel-swap");
+            assert!(
+                (after[0] - before[0]).abs() <= 0.5 && (after[1] - before[1]).abs() <= 0.5,
+                "panel-swap settled elsewhere at {width} {tab:?}: before={before:?} after={after:?}"
+            );
+        }
     });
 }
 

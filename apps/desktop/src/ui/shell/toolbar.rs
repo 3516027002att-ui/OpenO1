@@ -111,10 +111,15 @@ fn brand(root: &Root, width: f32, layout: Layout, inset: f32) -> El {
     bar.fill(t.bg).pl(inset + 10.0).pr(10.0).child(expand_logo)
 }
 
-fn chrome_metrics(layout: Layout, insets: rune::ChromeInsets) -> (f32, f32, f32, bool) {
+fn chrome_metrics(
+    layout: Layout,
+    insets: rune::ChromeInsets,
+    controls_w: f32,
+) -> (f32, f32, f32, bool) {
     let total = layout.left + layout.stage + layout.panel;
     // Size the two sides of the switcher independently. Caption buttons,
-    // history, a long conversation title and badges must never move the tabs.
+    // panel controls, history, a long conversation title and badges must never
+    // move the tabs or the fixed right-edge panel controls.
     let leading = if layout.left > 0.0 {
         layout.left + insets.leading
     } else {
@@ -125,7 +130,7 @@ fn chrome_metrics(layout: Layout, insets: rune::ChromeInsets) -> (f32, f32, f32,
     } else {
         layout.left + layout.stage * 0.5
     };
-    let end = total - insets.trailing - 12.0;
+    let end = total - insets.trailing - 12.0 - controls_w;
     let compact = center - leading < 236.0 || end - center < 242.0;
     let tab = if compact { 66.0 } else { 88.0 };
     // Clamp only when caption or leading chrome physically invades the switcher.
@@ -141,7 +146,15 @@ fn chrome_metrics(layout: Layout, insets: rune::ChromeInsets) -> (f32, f32, f32,
 
 pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) -> El {
     let t = tokens::tokens();
-    let (leading, before, after, compact) = chrome_metrics(layout, insets);
+    let closed = root.app.prefs.right_collapsed;
+    // Reserve the right-edge [stage-panel, panel-swap] slot outside stage-header
+    // so swapping panels or collapsing the sidebar never shifts or bounces them.
+    let base_controls_w = 33.0 + 4.0 + 28.0 + 4.0;
+    let (_, _, base_after, _) = chrome_metrics(layout, insets, base_controls_w);
+    let show_panel_label = closed && base_after >= 132.0;
+    let panel_label_w = if show_panel_label { 59.0 } else { 0.0 };
+    let controls_w = base_controls_w + panel_label_w;
+    let (leading, before, after, compact) = chrome_metrics(layout, insets, controls_w);
     let tab = if compact { 66.0 } else { 88.0 };
     let history = &root.ui.shell.history;
     let epoch = root.app.conn.daemon_generation;
@@ -176,14 +189,9 @@ pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) ->
     }
     let total = layout.left + layout.stage + layout.panel;
     let swap_disabled = layout.drawer || total < tokens::PANEL_FOCUS_BELOW;
-    let pair_w = 42.0 + 32.0;
     let chrome_on_right = layout.left == 0.0 && after >= 64.0;
     let chrome_on_left = layout.left == 0.0 && !chrome_on_right;
-    let panel_on_left = after < if chrome_on_right { 64.0 + pair_w } else { pair_w - 4.0 };
-    let mut space = after
-        - if panel_on_left { 0.0 } else { pair_w }
-        - if chrome_on_right { 64.0 } else { 0.0 };
-    let closed = root.app.prefs.right_collapsed;
+    let mut space = after - if chrome_on_right { 64.0 } else { 0.0 };
     let in_chat = root.app.nav.screen == Screen::Chat && root.app.has_chat_surface();
     let approvals = root.app.visible_approvals().len();
     let failed = root.app.approval_list_failed && root.app.conn.phase == ConnPhase::Ready;
@@ -268,7 +276,6 @@ pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) ->
         .fill(t.bg.mix(t.warn, 0.12));
         if space >= 32.0 {
             right = right.child(button);
-            space -= if full { 110.0 } else { 32.0 };
         } else {
             // Caption buttons can take the entire trailing edge. Let the
             // leading title shrink instead of moving the centered switcher.
@@ -301,18 +308,46 @@ pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) ->
     } else {
         "将工作面板移到左侧（并收起侧栏）"
     };
-    let swap = icons::control("swap", swap_label, !swap_disabled)
-        .key("panel-swap")
-        .checked(swapped && !swap_disabled)
-        .on_press(move |root: &mut Root| {
-            if swap_disabled {
-                return;
-            }
-            let next = !root.app.prefs.display.panel_swapped;
-            root.app.prefs.display.panel_swapped = next;
-            super::collapse_sidebar(root);
-            adapter::display::save(root);
-        });
+    let swap = {
+        let base = el()
+            .key("panel-swap")
+            .role("button")
+            .label(swap_label)
+            .help(swap_label)
+            .focusable(!swap_disabled)
+            .size(28.0, 28.0)
+            .radius(tokens::RADIUS_SM)
+            .center()
+            .child(icons::icon(
+                "swap",
+                16.0,
+                if swap_disabled {
+                    t.text.alpha(0.32)
+                } else {
+                    t.text
+                },
+            ));
+        // Omit layout spring motion so panel-swap stays rock-steady at the trailing edge.
+        let button = base
+            .checked(swapped && !swap_disabled)
+            .on_press(move |root: &mut Root| {
+                if swap_disabled {
+                    return;
+                }
+                let next = !root.app.prefs.display.panel_swapped;
+                root.app.prefs.display.panel_swapped = next;
+                super::collapse_sidebar(root);
+                adapter::display::save(root);
+            });
+        if swap_disabled {
+            button.disabled(true)
+        } else {
+            button
+                .hover(t.text.alpha(0.06))
+                .press(t.press_overlay)
+                .press_scale(motion::PRESS_SCALE)
+        }
+    };
     let label = if closed {
         "打开工作面板"
     } else {
@@ -348,18 +383,21 @@ pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) ->
             },
         ))
         .on_press(toggle_right);
-    if closed && space >= 68.0 {
+    if show_panel_label {
         panel = panel.child(
             text("工作面板")
                 .font(rune::TextStyle::new(13.0, 450.0))
                 .color(t.text_secondary),
         );
     }
-    let (left, right) = if panel_on_left {
-        (left.child(panel).child(swap), right)
-    } else {
-        (left, right.child(panel).child(swap))
-    };
+    let panel_controls = row()
+        .key("chrome-panel-controls")
+        .h_full()
+        .pl(4.0)
+        .gap(4.0)
+        .items_center()
+        .child(panel)
+        .child(swap);
     let nav = row()
         .key("stage-header")
         .h_full()
@@ -379,6 +417,7 @@ pub(super) fn chrome(root: &Root, layout: Layout, insets: rune::ChromeInsets) ->
         .fill(t.bg)
         .child(brand(root, leading, layout, insets.leading))
         .child(nav)
+        .child(panel_controls)
 }
 
 fn item(
